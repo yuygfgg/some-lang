@@ -1,0 +1,129 @@
+extern "C" fn some_qt_test_pointer(kind: i32, x: f64, y: f64) -> bool no_park no_affinity;
+extern "C" fn some_qt_test_click_in(key: u64, name: &[u8]) -> bool no_affinity;
+extern "C" fn some_qt_test_show_window(key: u64, visible: bool) -> bool no_affinity;
+extern "C" fn some_qt_test_has_window(key: u64, title: &[u8]) -> bool no_affinity;
+extern "C" fn some_qt_test_activate(name: &[u8]) -> bool no_affinity;
+extern "C" fn some_qt_test_has_name(name: &[u8], button: bool) -> bool no_affinity;
+extern "C" fn some_qt_test_slider_value(name: &[u8], result: &mut f64) -> bool no_affinity;
+extern "C" fn some_qt_test_edit(data: &[u8], cursor: usize, preedit: bool) -> bool no_affinity;
+extern "C" fn some_qt_test_editor(value: &[u8], selected: bool) -> bool no_affinity;
+extern "C" fn some_qt_test_wheel(x: f64, y: f64, dy: i32) -> bool no_park no_affinity;
+extern "C" fn some_qt_test_key(key: i32, mods: u32) -> bool no_park no_affinity;
+extern "C" fn some_qt_test_resize(width: i32, height: i32) -> bool no_park no_affinity;
+extern "C" fn some_qt_test_close_window(key: u64) -> bool no_park no_affinity;
+extern "C" fn some_qt_test_capture_in(key: u64, path: &[u8]) -> bool no_affinity;
+extern "C" fn some_qt_test_capture(path: &[u8]) -> bool no_affinity;
+extern "C" fn some_qt_test_changed(x: i32, y: i32, width: i32, height: i32) -> bool no_affinity;
+
+export fn pointer(kind: i32, x: f64, y: f64) -> bool {
+    unsafe { some_qt_test_pointer(kind, x, y) }
+}
+
+export fn click_in(key: u64, name: &[u8]) -> bool {
+    unsafe { some_qt_test_click_in(key, name) }
+}
+
+export fn click(name: &[u8]) -> bool { click_in(0, name) }
+
+export fn show_window(key: u64, visible: bool) -> bool {
+    unsafe { some_qt_test_show_window(key, visible) }
+}
+
+export fn has_window(key: u64, title: &[u8]) -> bool {
+    unsafe { some_qt_test_has_window(key, title) }
+}
+
+export fn activate(name: &[u8]) -> bool {
+    unsafe { some_qt_test_activate(name) }
+}
+
+export fn has_label(name: &[u8]) -> bool {
+    unsafe { some_qt_test_has_name(name, false) }
+}
+
+export fn has_button(name: &[u8]) -> bool {
+    unsafe { some_qt_test_has_name(name, true) }
+}
+
+// Read exactly one slider from the committed accessibility snapshot.
+export fn slider_value(name: &[u8]) -> Option<f64> {
+    let @result = 0.0;
+    if (unsafe { some_qt_test_slider_value(name, &mut result) }) { Option::Some(result) }
+    else { Option::None }
+}
+
+export fn commit(data: &[u8]) -> bool {
+    unsafe { some_qt_test_edit(data, 0, false) }
+}
+
+export fn preedit(data: &[u8], cursor: usize) -> bool {
+    unsafe { some_qt_test_edit(data, cursor, true) }
+}
+
+export fn editor(value: &[u8], selected: bool) -> bool {
+    unsafe { some_qt_test_editor(value, selected) }
+}
+
+export fn wheel(x: f64, y: f64, dy: i32) -> bool {
+    unsafe { some_qt_test_wheel(x, y, dy) }
+}
+
+export fn key(key: i32, mods: u32) -> bool {
+    unsafe { some_qt_test_key(key, mods) }
+}
+
+export fn resize(width: i32, height: i32) -> bool {
+    unsafe { some_qt_test_resize(width, height) }
+}
+
+export fn close_window(key: u64) -> bool { unsafe { some_qt_test_close_window(key) } }
+
+export fn close() -> bool { close_window(0) }
+
+export fn capture_in(key: u64, path: &[u8]) -> bool {
+    unsafe { some_qt_test_capture_in(key, path) }
+}
+
+export fn capture(path: &[u8]) -> bool {
+    unsafe { some_qt_test_capture(path) }
+}
+
+export fn changed(x: i32, y: i32, width: i32, height: i32) -> bool {
+    unsafe { some_qt_test_changed(x, y, width, height) }
+}
+
+extern "C" fn some_qt_document_state(text: &[u8], anchor: usize, cursor: usize) -> bool no_affinity;
+extern "C" fn some_qt_document_range(first: usize, end: usize, reveal: bool) -> bool no_affinity;
+extern "C" fn some_qt_document_glyph(offset: usize, clicks: i32) -> bool no_affinity;
+extern "C" fn some_qt_document_repeat_cut() -> bool no_affinity;
+
+export fn document_state(text: &[u8], anchor: usize, cursor: usize) -> bool {
+    unsafe { some_qt_document_state(text, anchor, cursor) }
+}
+
+export fn select_text(first: usize, end: usize) -> bool {
+    unsafe { some_qt_document_range(first, end, false) }
+}
+
+export fn reveal_text(first: usize, end: usize) -> bool {
+    unsafe { some_qt_document_range(first, end, true) }
+}
+
+export fn glyph_visible(offset: usize) -> bool {
+    unsafe { some_qt_document_glyph(offset, 0) }
+}
+
+export fn click_text(offset: usize, count: i32) -> bool {
+    unsafe { some_qt_document_glyph(offset, count) }
+}
+
+export fn repeat_cut() -> bool { unsafe { some_qt_document_repeat_cut() } }
+
+extern "C" fn some_qt_test_drop_file(path: &[u8]) -> bool no_affinity;
+export fn drop_file(path: &[u8]) -> bool { unsafe { some_qt_test_drop_file(path) } }
+
+extern "C" fn some_qt_test_selection(text: &[u8]) -> bool no_affinity;
+
+export fn selection(text: &[u8]) -> bool {
+    unsafe { some_qt_test_selection(text) }
+}

@@ -1,0 +1,117 @@
+import view;
+import view/platform as p;
+import /math as math;
+
+// The player owns playback time. A captured drag previews a new position
+// locally until release, so decoder notifications cannot reset the thumb.
+struct Timeline { preview: Option<i64>; }
+
+fn clamp(time: i64, duration: i64) -> i64 {
+    if (time < 0) { 0 } else if (time > duration) { duration } else { time }
+}
+
+fn target(event: &Interaction, duration: i64) -> i64 {
+    let r = (*event).bounds;
+    let fraction = ((*event).input.x - r.x - 8.0) / (r.w - 16.0);
+    if (fraction <= 0.0) { return 0; }
+    if (fraction >= 1.0) { return duration; }
+    (fraction * (duration as f64)) as i64
+}
+
+fn seek_step() -> i64 { 5000 }
+
+fn playback_range(drawing: &Drawing, data: &[i64]) -> p::ValueRange {
+    p::ValueRange { minimum: 0.0, maximum: data[1] as f64,
+        current: data[0] as f64, step: seek_step() as f64 }
+}
+
+fn seek(input: p::Input, position: i64, duration: i64) -> Option<Signal> {
+    let @key = input.key;
+    if (input.kind == 17) {
+        if (key == 2) {
+            if (!math::is_finite(input.x)) { return Option::None; }
+            let ms = if (input.x <= 0.0) { 0 } else if (input.x >= duration as f64) { duration }
+                else { input.x as i64 };
+            return Option::Some(Signal::Value(ms));
+        }
+        key = match (key) { 3 => 6, 4 => 5, _ => { return Option::None; }, };
+    }
+    let step = if ((input.mods & 1) != 0) { 1000 } else { seek_step() };
+    let next = match (key) {
+        5 => position - step,
+        6 => if (step < duration - position) { position + step } else { duration },
+        9 => 0, 10 => duration, _ => { return Option::None; },
+    };
+    Option::Some(Signal::Value(clamp(next, duration)))
+}
+
+impl interact(s: &mut Timeline, event: &Interaction, data: &[i64]) -> Reply {
+    let @reply = idle();
+    let duration = data[1];
+    let key = match ((*event).phase) { Phase::Key => true, _ => false, };
+    if (duration <= 0 || (!key && (*event).bounds.w <= 16.0)) {
+        (*s).preview = Option::None;
+        return move reply;
+    }
+    let dragging = match ((*s).preview) { Option::Some(_) => true, _ => false, };
+    match ((*event).phase) {
+        Phase::Down => {
+            reply.focus = true;
+            reply.capture = Capture::Drag;
+            reply.redraw = true;
+            (*s).preview = Option::Some(target(event, duration));
+        },
+        Phase::Move => {
+            if (!dragging) { return move reply; }
+            (*s).preview = Option::Some(target(event, duration));
+            reply.redraw = true;
+        },
+        Phase::Up => {
+            if (!dragging) { return move reply; }
+            (*s).preview = Option::None;
+            reply.signal = Option::Some(Signal::Value(target(event, duration)));
+            reply.redraw = true;
+        },
+        Phase::Cancel => {
+            (*s).preview = Option::None;
+            reply.redraw = true;
+        },
+        Phase::Key => { reply.signal = seek((*event).input, data[0], duration); },
+        Phase::Activate => { reply.signal = Option::Some(Signal::Press); },
+        _ => {},
+    }
+    move reply
+}
+
+fn pill(scene: &mut p::Scene, rect: p::Rect, color: u32) -> void {
+    let @d = p::draw(1, rect, color);
+    d.radius = rect.h * 0.5;
+    push(&mut (*scene).commands, d);
+}
+
+impl draw_widget(s: &mut Timeline, drawing: &Drawing, data: &[i64], scene: &mut p::Scene) {
+    let r = (*drawing).bounds;
+    let width = r.w - 16.0;
+    if (width <= 0.0) { return; }
+    let (position, dragging) = match ((*s).preview) {
+        Option::Some(ms) => (ms, true),
+        _ => (data[0], false),
+    };
+    let fraction = if (data[1] > 0) { (clamp(position, data[1]) as f64) / (data[1] as f64) } else { 0.0 };
+    let x = r.x + 8.0;
+    let y = r.y + r.h * 0.5;
+    let h = if (dragging || (*drawing).hovered) { 6.0 } else { 4.0 };
+    let radius = if (dragging) { 8.0 } else { 6.0 };
+    let accent = (*drawing).theme.accent;
+    let track = ((*drawing).theme.foreground & 0x00ffffff) | 0x52000000;
+    pill(scene, p::rect(x, y - 0.5 * h, width, h), track);
+    pill(scene, p::rect(x, y - 0.5 * h, width * fraction, h), accent);
+    pill(scene, p::rect(x + width * fraction - radius, y - radius, 2.0 * radius, 2.0 * radius), accent);
+}
+
+export fn timeline<M>(position_ms: i64, duration_ms: i64) -> Custom<M> {
+    let state = Timeline { preview: Option::None };
+    let duration = if (duration_ms > 0) { duration_ms } else { 0 };
+    custom::<M>(0x74696d65, "Playback position", boxed(move state), [clamp(position_ms, duration), duration])
+        .range(playback_range).width(layout::Length::Fill).height(34).rounded(6)
+}

@@ -1,0 +1,14 @@
+manifest_version = 1
+
+[package]
+name = "gui_player"
+kind = "project"
+
+[project]
+default = "player"
+
+[dependencies.view]
+path = "../../packages/view"
+
+[project.entries]
+player = "player.lang"

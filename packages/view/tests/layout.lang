@@ -1,0 +1,346 @@
+import ../core/layout as l;
+import view/platform as p;
+
+fn near(actual: f64, expected: f64) -> void {
+    if (!(actual >= expected - 0.000001 && actual <= expected + 0.000001)) { abort(); }
+}
+
+fn bounds(actual: p::Rect, x: f64, y: f64, w: f64, h: f64) -> void {
+    near(actual.x, x);
+    near(actual.y, y);
+    near(actual.w, w);
+    near(actual.h, h);
+}
+
+fn hit(specs: &[l::BoxSpec], places: &[l::Placement], x: f64, y: f64, expected: usize) -> void {
+    match (l::hit_test(specs, places, x, y)) {
+        Option::Some(i) => { if (i != expected) { abort(); } },
+        Option::None => { if (expected != len(specs)) { abort(); } },
+    }
+}
+
+fn tile(parent: i64, end: usize, height: f64) -> l::BoxSpec {
+    let @item = l::spec(l::Flow::Leaf, parent, end);
+    item.width = l::Length::Fill;
+    item.height = l::Length::Fixed(height);
+    item.hit = true;
+    item
+}
+
+fn toolbar() -> void {
+    let stack = l::spec(l::Flow::Stack, -1, 8);
+    let @scroll = l::spec(l::Flow::Scroll, 0, 5);
+    scroll.width = l::Length::Fill;
+    scroll.height = l::Length::Fill;
+    scroll.scroll_y = 36.0;
+    let @body = l::spec(l::Flow::Column, 1, 5);
+    body.width = l::Length::Fill;
+    let @row = l::spec(l::Flow::Row, 0, 8);
+    row.width = l::Length::Fill;
+    row.height = l::Length::Fixed(64.0);
+    row.spacing = 12.0;
+    row.padding = l::edges(0.0, 14.0);
+    row.align = l::Align::Center;
+    row.insets = l::Edges { top: 24.0, left: 20.0, right: 20.0, bottom: -1.0 };
+    let @text = l::spec(l::Flow::Leaf, 5, 7);
+    text.width = l::Length::Fill;
+    text.intrinsic_h = 20.0;
+    let @action = tile(5, 8, 36.0);
+    action.width = l::Length::Fixed(104.0);
+    action.radius = 11.0;
+    let @specs = [stack, scroll, body, tile(2, 4, 130.0), tile(2, 5, 200.0), row, text, action];
+    let viewport = p::rect(0.0, 0.0, 480.0, 240.0);
+    let a = l::layout(&specs[..], viewport);
+    bounds(a[5].bounds, 20.0, 24.0, 440.0, 64.0);
+    bounds(a[6].bounds, 34.0, 46.0, 296.0, 20.0);
+    bounds(a[7].bounds, 342.0, 38.0, 104.0, 36.0);
+    bounds(a[3].bounds, 0.0, -36.0, 480.0, 130.0);
+    bounds(a[4].bounds, 0.0, 94.0, 480.0, 200.0);
+    near(a[1].scroll_y, 36.0);
+    near(a[1].max_scroll, 90.0);
+    hit(&specs[..], &a[..], 100.0, 50.0, 3);
+    hit(&specs[..], &a[..], 342.0, 38.0, 3);
+    hit(&specs[..], &a[..], 342.0, 50.0, 7);
+    hit(&specs[..], &a[..], 446.0, 50.0, 3);
+    hit(&specs[..], &a[..], 400.0, 94.0, 4);
+    hit(&specs[..], &a[..], 400.0, 240.0, 8);
+    specs[1].scroll_y = 200.0;
+    let b = l::layout(&specs[..], viewport);
+    near(b[1].scroll_y, 90.0);
+    bounds(b[7].bounds, 342.0, 38.0, 104.0, 36.0);
+    hit(&specs[..], &b[..], 100.0, 50.0, 4);
+}
+
+fn flexible_bases() -> void {
+    let row = l::spec(l::Flow::Row, -1, 4);
+    let @specs = [row, tile(0, 2, 10.0), tile(0, 3, 10.0), tile(0, 4, 10.0)];
+    let viewport = p::rect(0.0, 0.0, 300.0, 20.0);
+    specs[1].min_w = 50.0;
+    specs[2].max_w = 80.0;
+    let a = l::layout(&specs[..], viewport);
+    bounds(a[1].bounds, 0.0, 0.0, 110.0, 10.0);
+    bounds(a[2].bounds, 110.0, 0.0, 80.0, 10.0);
+    bounds(a[3].bounds, 190.0, 0.0, 110.0, 10.0);
+
+    // The first round exceeds both a maximum and a minimum.
+    specs[1].min_w = 95.0;
+    specs[2].max_w = 60.0;
+    specs[3].grow = 2.0;
+    let b = l::layout(&specs[..], viewport);
+    near(b[1].bounds.w, 95.0);
+    near(b[2].bounds.w, 60.0);
+    near(b[3].bounds.w, 145.0);
+
+    specs[1].width = l::Length::Auto;
+    specs[1].intrinsic_w = 120.0;
+    specs[1].min_w = 110.0;
+    specs[2].width = l::Length::Auto;
+    specs[2].intrinsic_w = 100.0;
+    specs[2].shrink = 2.0;
+    specs[2].max_w = -1.0;
+    specs[3].width = l::Length::Fixed(20.0);
+    let narrow = p::rect(0.0, 0.0, 180.0, 20.0);
+    let c = l::layout(&specs[..], narrow);
+    near(c[1].bounds.w, 110.0);
+    near(c[2].bounds.w, 50.0);
+    near(c[3].bounds.w, 20.0);
+    specs[2].min_w = 70.0;
+    let d = l::layout(&specs[..], narrow);
+    bounds(d[3].bounds, 180.0, 0.0, 20.0, 10.0);
+    hit(&specs[..], &d[..], 184.0, 5.0, 4);
+
+    let @bases = [l::spec(l::Flow::Column, -1, 3), tile(0, 2, 4.0), tile(0, 3, 9.0)];
+    bases[1].basis = 40.0;
+    bases[1].grow = 1.0;
+    bases[2].basis = 60.0;
+    bases[2].grow = 3.0;
+    let e = l::layout(&bases[..], p::rect(0.5, 0.25, 80.0, 200.0));
+    bounds(e[1].bounds, 0.5, 0.25, 80.0, 65.0);
+    bounds(e[2].bounds, 0.5, 65.25, 80.0, 135.0);
+}
+
+fn fragments_and_overlays() -> void {
+    let @root = l::spec(l::Flow::Column, -1, 8);
+    root.padding = l::edges(10.0, 5.0);
+    root.spacing = 5.0;
+    root.align = l::Align::End;
+    root.justify = l::Align::Center;
+    let @small = tile(2, 4, 10.0);
+    small.width = l::Length::Fixed(20.0);
+    let @overlay = tile(0, 8, 0.0);
+    overlay.insets = l::Edges { top: 10.0, right: 10.0, bottom: 10.0, left: 10.0 };
+    let specs = [
+        root, tile(0, 2, 10.0), l::spec(l::Flow::Fragment, 0, 6), small,
+        l::spec(l::Flow::Fragment, 2, 6), tile(4, 6, 20.0),
+        l::spec(l::Flow::Fragment, 0, 7), overlay,
+    ];
+    let a = l::layout(&specs[..], p::rect(0.0, 0.0, 110.0, 120.0));
+    bounds(a[1].bounds, 5.0, 35.0, 100.0, 10.0);
+    bounds(a[3].bounds, 85.0, 50.0, 20.0, 10.0);
+    bounds(a[5].bounds, 5.0, 65.0, 100.0, 20.0);
+    bounds(a[7].bounds, 15.0, 20.0, 80.0, 80.0);
+    hit(&specs[..], &a[..], 90.0, 55.0, 7);
+    hit(&specs[..], &a[..], 96.0, 55.0, 3);
+}
+
+fn clip_chain() -> void {
+    let root = l::spec(l::Flow::Stack, -1, 4);
+    let @clip = l::spec(l::Flow::Stack, 0, 4);
+    clip.width = l::Length::Fixed(50.0);
+    clip.height = l::Length::Fixed(50.0);
+    clip.offset_x = 10.0;
+    clip.offset_y = 10.0;
+    clip.clip = true;
+    clip.radius = 20.0;
+    let @child = l::spec(l::Flow::Stack, 1, 4);
+    child.width = l::Length::Fixed(100.0);
+    child.height = l::Length::Fixed(100.0);
+    child.offset_x = -10.0;
+    child.clip = true;
+    let specs = [root, clip, child, tile(2, 4, 100.0)];
+    let a = l::layout(&specs[..], p::rect(0.0, 0.0, 200.0, 200.0));
+    bounds(a[3].bounds, 0.0, 10.0, 100.0, 100.0);
+    bounds(a[3].clip, 10.0, 10.0, 50.0, 50.0);
+    hit(&specs[..], &a[..], 5.0, 20.0, 4);
+    hit(&specs[..], &a[..], 12.0, 12.0, 4);
+    hit(&specs[..], &a[..], 30.0, 10.0, 3);
+    hit(&specs[..], &a[..], 60.0, 30.0, 4);
+}
+
+fn text_reflow() -> void {
+    let @scroll = l::spec(l::Flow::Scroll, -1, 5);
+    scroll.scroll_y = -20.0;
+    let @row = l::spec(l::Flow::Row, 0, 4);
+    row.width = l::Length::Fill;
+    row.height = l::Length::Fill;
+    row.padding = l::edges(4.0, 9.5);
+    row.spacing = 5.0;
+    let @text = l::spec(l::Flow::Leaf, 1, 3);
+    text.intrinsic_w = 210.0;
+    text.intrinsic_h = 16.0;
+    let @badge = tile(1, 4, 12.0);
+    badge.width = l::Length::Fixed(32.0);
+    let @specs = [scroll, row, text, badge, tile(0, 5, 22.0)];
+    let viewport = p::rect(0.0, 0.0, 126.0, 60.0);
+    let first = l::layout(&specs[..], viewport);
+    near(first[2].bounds.w, 70.0);
+    near(first[1].bounds.h, 24.0);
+    near(first[4].bounds.y, 24.0);
+    near(first[0].max_scroll, 0.0);
+    specs[2].intrinsic_h = 48.0;
+    let next = l::layout(&specs[..], viewport);
+    near(next[2].bounds.w, 70.0);
+    near(next[1].bounds.h, 56.0);
+    near(next[4].bounds.y, 56.0);
+    near(next[0].scroll_y, 0.0);
+    near(next[0].max_scroll, 18.0);
+}
+
+fn popup_size() -> void {
+    let @anchor = l::spec(l::Flow::Stack, -1, 7);
+    anchor.clip = true;
+    let @popup = l::spec(l::Flow::Stack, 0, 6);
+    popup.insets.top = 20.0;
+    popup.insets.left = 10.0;
+    popup.padding = l::edges(4.0, 6.0);
+    popup.clip = true;
+    let @group = l::spec(l::Flow::Column, 1, 6);
+    group.spacing = 8.0;
+    let @line = tile(3, 5, 20.0);
+    line.intrinsic_w = 154.0;
+    let @specs = [anchor, popup, group, l::spec(l::Flow::Fragment, 2, 6),
+        line, tile(3, 6, 28.0), tile(0, 7, 500.0)];
+    let regular = l::layout(&specs[..], p::rect(0.0, 0.0, 80.0, 24.0));
+    bounds(regular[1].bounds, 10.0, 20.0, 70.0, 4.0);
+    let viewport = p::rect(2.5, 3.5, 200.0, 100.0);
+    let wide = l::popup_layout(&specs[..], 1, viewport);
+    if (len(&wide[..]) != 5) { abort(); }
+    bounds(wide[0].bounds, 2.5, 3.5, 166.0, 64.0);
+    bounds(wide[2].clip, 2.5, 3.5, 166.0, 64.0);
+    bounds(wide[3].bounds, 8.5, 7.5, 154.0, 20.0);
+    bounds(wide[4].bounds, 8.5, 35.5, 154.0, 28.0);
+    let narrow = l::popup_layout(&specs[..], 1, p::rect(0.0, 0.0, 90.0, 50.0));
+    bounds(narrow[0].bounds, 0.0, 0.0, 90.0, 50.0);
+    bounds(narrow[3].bounds, 6.0, 4.0, 78.0, 20.0);
+    bounds(narrow[4].clip, 0.0, 0.0, 90.0, 50.0);
+    specs[1].width = l::Length::Fixed(210.0);
+    specs[1].max_w = 184.0;
+    let fixed = l::popup_layout(&specs[..], 1, viewport);
+    bounds(fixed[0].bounds, 2.5, 3.5, 184.0, 64.0);
+}
+
+fn first_lines() -> void {
+    let @column = l::spec(l::Flow::Column, -1, 8);
+    column.align = l::Align::Baseline;
+    column.justify = l::Align::Baseline;
+    let @row = l::spec(l::Flow::Row, 0, 7);
+    row.align = l::Align::Baseline;
+    row.padding = l::edges(3.0, 0.0);
+    row.clip = true;
+    let @high = l::spec(l::Flow::Leaf, 1, 3);
+    high.intrinsic_w = 20.0;
+    high.intrinsic_h = 20.0;
+    high.baseline = 15.0;
+    let fragment = l::spec(l::Flow::Fragment, 1, 6);
+    let @low = l::spec(l::Flow::Leaf, 3, 5);
+    low.intrinsic_w = 18.0;
+    low.intrinsic_h = 30.0;
+    low.padding.top = 2.0;
+    low.padding.bottom = 3.0;
+    low.baseline = 8.0;
+    low.hit = true;
+    let @blank = tile(3, 6, 34.0);
+    blank.width = l::Length::Fixed(12.0);
+    let @overlay = tile(1, 7, 120.0);
+    overlay.insets.top = 1.0;
+    overlay.baseline = 100.0;
+    overlay.hit = false;
+    let @specs = [column, row, high, fragment, low, blank, overlay, tile(0, 8, 10.0)];
+    let viewport = p::rect(0.0, 0.0, 200.0, 120.0);
+    let a = l::layout(&specs[..], viewport);
+    // The first child needs 15 units above the line. The second needs
+    // 25 below it. The overlay and the fragment add no height.
+    bounds(a[1].bounds, 0.0, 0.0, 50.0, 46.0);
+    bounds(a[2].bounds, 0.0, 3.0, 20.0, 20.0);
+    bounds(a[4].bounds, 20.0, 8.0, 18.0, 35.0);
+    bounds(a[5].bounds, 38.0, 3.0, 12.0, 34.0);
+    near(a[6].bounds.y, 4.0);
+    near(a[7].bounds.y, 46.0);
+
+    // The first run now centers in the allocated height. Clip the part
+    // of its sibling that extends below the row.
+    specs[1].height = l::Length::Fixed(54.0);
+    specs[2].height = l::Length::Fill;
+    specs[2].center_text = true;
+    let b = l::layout(&specs[..], viewport);
+    bounds(b[2].bounds, 0.0, 3.0, 20.0, 48.0);
+    bounds(b[4].bounds, 20.0, 22.0, 18.0, 35.0);
+    hit(&specs[..], &b[..], 25.0, 53.0, 4);
+    hit(&specs[..], &b[..], 25.0, 54.0, 7);
+}
+
+fn scroll_axes() -> void {
+    let @port = l::spec(l::Flow::ScrollX, -1, 4);
+    port.padding = l::edges(10.0, 10.0);
+    port.spacing = 6.0;
+    port.scroll_x = 72.0;
+    port.scroll_y = 17.0;
+    let @first = tile(0, 2, 22.0);
+    first.width = l::Length::Auto;
+    first.intrinsic_w = 78.0;
+    first.basis = 4.0;
+    let @second = tile(0, 3, 24.0);
+    second.intrinsic_w = 50.0;
+    let @fixed = tile(0, 4, 8.0);
+    fixed.insets.top = 0.0;
+    fixed.width = l::Length::Fixed(8.0);
+    let @specs = [port, first, second, fixed];
+    let r = p::rect(3.0, 5.0, 120.0, 80.0);
+    let a = l::layout(&specs[..], r);
+    // An unbounded axis uses the measured bases, even for Fill or an
+    // explicit flex basis. The overlay remains pinned to the viewport.
+    near(a[0].max_scroll_x, 34.0);
+    near(a[0].scroll_x, 34.0);
+    near(a[0].scroll_y, 0.0);
+    bounds(a[1].bounds, -21.0, 15.0, 78.0, 22.0);
+    bounds(a[2].bounds, 63.0, 15.0, 50.0, 24.0);
+    bounds(a[3].bounds, 13.0, 15.0, 8.0, 8.0);
+    hit(&specs[..], &a[..], 4.0, 30.0, 1);
+    hit(&specs[..], &a[..], 2.0, 30.0, 4);
+    hit(&specs[..], &a[..], 66.0, 30.0, 2);
+
+    specs[0].flow = l::Flow::ScrollBoth;
+    specs[0].scroll_x = -1.0;
+    specs[0].scroll_y = 500.0;
+    specs[1].intrinsic_w = 320.0;
+    specs[1].max_w = 300.0;
+    specs[1].height = l::Length::Fixed(150.0);
+    let b = l::layout(&specs[..], r);
+    near(b[0].max_scroll_x, 200.0);
+    near(b[0].scroll_x, 0.0);
+    near(b[0].max_scroll, 120.0);
+    near(b[0].scroll_y, 120.0);
+    bounds(b[1].bounds, 13.0, -105.0, 300.0, 150.0);
+    bounds(b[2].bounds, 13.0, 51.0, 300.0, 24.0);
+    specs[0].scroll_x = 90.0;
+    let c = l::layout(&specs[..], r);
+    bounds(c[2].bounds, -77.0, 51.0, 300.0, 24.0);
+    bounds(c[3].bounds, 13.0, 15.0, 8.0, 8.0);
+    let wide = l::layout(&specs[..], p::rect(0.0, 0.0, 480.0, 400.0));
+    near(wide[0].max_scroll_x, 0.0);
+    near(wide[0].max_scroll, 0.0);
+    bounds(wide[2].bounds, 10.0, 166.0, 460.0, 24.0);
+}
+
+fn main() -> void {
+    scroll_axes();
+    first_lines();
+    toolbar();
+    flexible_bases();
+    fragments_and_overlays();
+    clip_chain();
+    text_reflow();
+    popup_size();
+    let empty = l::layout(&[], p::rect(0.0, 0.0, 0.0, 0.0));
+    if (len(&empty[..]) != 0) { abort(); }
+}

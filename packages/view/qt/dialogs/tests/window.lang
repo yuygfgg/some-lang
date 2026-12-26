@@ -1,0 +1,57 @@
+import /bytes as bytes;
+import /env as env;
+import /wait as w;
+import view/qt/dialogs as d;
+import view/platform as p;
+import view/qt as qt;
+
+fn next_event(b: &qt::Qt, kind: i32) -> p::Event {
+    while (true) {
+        match (p::poll(b)) {
+            Option::Some(e) => {
+                if (e.input.kind == kind) { return move e; }
+                if (e.input.kind == 13 || e.input.kind == 14) { abort(); }
+            },
+            Option::None => {
+                let signal = w::event();
+                p::arm(b, &signal);
+                w::wait(&signal);
+            },
+        }
+    }
+    abort()
+}
+
+fn ui(b: &qt::Qt) -> void {
+    let _ = next_event(b, 1);
+    if (d::open_file(42, "No window") != 0 || d::open_file(0, &[255]) != 0 ||
+        d::save_file(0, "Save", "a/b") != 0 || d::choose_directory(0, &[0]) != 0) { abort(); }
+    let ids = [d::open_file(0, "Open"), d::save_file(0, "Save", "Draft"), d::choose_directory(0, "Choose")];
+    let @previous: u64 = 0;
+    for (id in move ids) {
+        if (id <= previous) { abort(); }
+        previous = id;
+        let e = next_event(b, 22);
+        match (d::response(id, &e)) {
+            Option::Some(d::Response::Failed(message)) => {
+                if (len(message) == 0 || e.input.window != 0) { abort(); }
+            },
+            _ => abort(),
+        }
+    }
+    p::finish(b);
+}
+
+fn main() -> void {
+    match (env::var("QT_QPA_PLATFORM")) {
+        Result::Ok(Option::Some(value)) => {
+            if (!bytes::equal(&value[..], "offscreen")) { abort(); }
+        },
+        _ => abort(),
+    }
+    let b = qt::backend();
+    let child = spawn(|| with (window = &b) ui(window));
+    p::serve(&b, "Offscreen file dialog", 160, 100);
+    join(move child);
+    if (d::save_file(0, "Save", "Draft") != 0) { abort(); }
+}

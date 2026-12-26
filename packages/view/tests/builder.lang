@@ -1,0 +1,38 @@
+import view;
+import ../core/actions as a;
+
+enum Msg { Open(i64), Close }
+gen rows(ids: &[i64]) -> View<Msg> {
+    for (id in ids) {
+        yield row([
+            text("File").into_view(),
+            button("Open").on_press(Msg::Open(*id)).style(primary).into_view(),
+        ]).into_view();
+    }
+}
+fn view(ids: &[i64]) -> View<Msg> {
+    column([
+        scrollable(column(rows(ids)).into_view()).into_view(),
+        button(image("folder.png").into_view()).style(secondary).on_press(Msg::Close).into_view(),
+    ]).into_view()
+}
+fn first(y: f64) -> Msg { Msg::Close }
+fn second(y: f64) -> Msg { Msg::Open(y as i64) }
+fn main() -> void {
+    let @port = scrollable(button("Go").on_press(Msg::Open(7)).into_view())
+        .on_scroll(first).on_scroll(second).into_view();
+    if (len(&port.bindings[..]) != 2) { abort(); }
+    match (a::dispatch(&mut port.bindings[..], 0, Signal::Scroll(50.0))) {
+        Option::Some(Msg::Open(50)) => {}, _ => abort(),
+    }
+    match (a::dispatch(&mut port.bindings[..], 1, Signal::Press)) {
+        Option::Some(Msg::Open(7)) => {}, _ => abort(),
+    }
+    let ids = [7, 9];
+    let @v = view(&ids[..]);
+    if (v.root.span != 11) { abort(); }
+    match (a::dispatch(&mut v.bindings[..], 1, Signal::Press)) {
+        Option::Some(Msg::Open(9)) => {},
+        _ => abort(),
+    }
+}

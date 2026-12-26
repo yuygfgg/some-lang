@@ -1,8 +1,9 @@
 //! Parse command options once, before selecting a source or project entry.
 
-use super::DumpMode;
+use super::{DumpMode, DEFAULT_CLI_INSTRUCTION_LIMIT};
 use crate::native::{BuildOptions, LinkInputs};
 use crate::package::Selection;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 pub(super) fn proof_check<'a>(
@@ -50,6 +51,7 @@ pub(super) struct Invocation {
     pub meta_checks: bool,
     pub run_checks: bool,
     pub interpreter: Interpreter,
+    pub instruction_limit: u64,
 }
 
 impl Invocation {
@@ -61,6 +63,7 @@ impl Invocation {
         let mut meta_checks = false;
         let mut run_checks = true;
         let mut interpreter = None;
+        let mut instruction_limit = None;
         let mut file = None;
         let mut output = None;
         let mut args = args.iter().copied();
@@ -89,6 +92,14 @@ impl Invocation {
                 }
                 "--no-run-checks" if matches!(command, Some(Command::Run)) && run_checks => {
                     run_checks = false
+                }
+                "--instruction-limit"
+                    if matches!(command, Some(Command::Run)) && instruction_limit.is_none() =>
+                {
+                    let limit = value()?.parse::<NonZeroU64>().map_err(|_| {
+                        format!("{arg} requires a positive integer up to {}", u64::MAX)
+                    })?;
+                    instruction_limit = Some(limit.get());
                 }
                 "--std-root" if selection.std_root.is_none() => {
                     selection.std_root = Some(value()?.into())
@@ -174,6 +185,7 @@ impl Invocation {
             meta_checks,
             run_checks,
             interpreter: interpreter.unwrap_or(Interpreter::Rust),
+            instruction_limit: instruction_limit.unwrap_or(DEFAULT_CLI_INSTRUCTION_LIMIT),
         }))
     }
 }

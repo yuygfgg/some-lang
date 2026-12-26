@@ -1,0 +1,10 @@
+import view;
+import view/qt as qt;
+import ./count as count;
+
+fn main() -> void {
+    let backend = qt::backend();
+    let result = application(count::boot, count::update, count::screen)
+        .title("Counter").size(420, 300).run(&backend);
+    match (result) { Result::Ok(_) => {}, Result::Err(_) => abort(), }
+}

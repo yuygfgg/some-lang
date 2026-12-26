@@ -1,0 +1,94 @@
+import /bytes as bytes;
+import view;
+import ./count as count;
+
+export struct Model {
+    points: i64;
+    visible: bool;
+    board_mode: WindowMode;
+    confirming: bool;
+    done: bool;
+}
+
+export enum Msg { Score(count::Msg), Toggle, Present(WindowMode), Confirm, Cancel, Discard }
+
+fn boot() -> Model {
+    Model { points: 0, visible: true, board_mode: WindowMode::Normal, confirming: false, done: false }
+}
+
+fn update(m: &mut Model, msg: Msg) -> void {
+    match (msg) {
+        Msg::Score(step) => count::update(&mut (*m).points, step),
+        Msg::Toggle => {
+            (*m).visible = !(*m).visible;
+            (*m).board_mode = WindowMode::Normal;
+        },
+        Msg::Present(state) => { (*m).board_mode = state; },
+        Msg::Confirm => { (*m).confirming = true; },
+        Msg::Cancel => { (*m).confirming = false; },
+        Msg::Discard => { (*m).done = true; },
+    }
+}
+
+fn close_request(m: &Model, key: u64) -> Option<Msg> {
+    if (key == 41) { return Option::Some(Msg::Toggle); }
+    if ((*m).points == 0) { return Option::None; }
+    Option::Some(Msg::Confirm)
+}
+
+export fn observe(m: &Model, event: &platform::Event) -> Option<Msg> {
+    if ((*event).input.window != 41) { return Option::None; }
+    match (window_state(event)) {
+        Option::Some(state) => Option::Some(Msg::Present(state)),
+        _ => Option::None,
+    }
+}
+
+fn finished(m: &Model) -> bool { (*m).done }
+
+fn caption(m: &Model) -> Array<u8> {
+    if ((*m).points == 0) { bytes::copy("Score controls") } else { bytes::copy("Score controls *") }
+}
+
+fn score(step: count::Msg) -> Msg { Msg::Score(step) }
+
+fn controls(m: &Model) -> View<Msg> {
+    if ((*m).confirming) {
+        return column([
+            text("Discard the score?").size(22).bold().into_view(),
+            row([
+                button("Continue").on_press(Msg::Cancel).style(secondary).into_view(),
+                button("Discard").on_press(Msg::Discard).into_view(),
+            ]).spacing(12).into_view(),
+        ]).spacing(20).align_x(layout::Align::Center).align_y(layout::Align::Center).into_view();
+    }
+    let action = if ((*m).visible) { "Hide board" } else { "Show board" };
+    column([
+        count::screen(&(*m).points).map(score).height(layout::Length::Fill),
+        button(action).style(secondary).on_press(Msg::Toggle).into_view(),
+    ]).padding(24).align_x(layout::Align::Center).into_view()
+}
+
+fn board(m: &Model) -> Array<Window<Msg>> {
+    if (!(*m).visible) { return []; }
+    let label = if ((*m).points == 0) { "Scoreboard" } else { "Scoreboard *" };
+    let (action, next) = match ((*m).board_mode) {
+        WindowMode::Fullscreen => ("Restore", WindowMode::Normal),
+        _ => ("Full screen", WindowMode::Fullscreen),
+    };
+    let body = column([
+        text("POINTS").size(16).bold().foreground(0xffadbaf3).into_view(),
+        text_owned(count::digits((*m).points)).size(112).bold().into_view(),
+        row([
+            button("Add point").on_press(Msg::Score(count::Msg::Increment)).into_view(),
+            button(action).on_press(Msg::Present(next)).style(secondary).into_view(),
+        ]).spacing(12).into_view(),
+    ]).spacing(18).align_x(layout::Align::Center).align_y(layout::Align::Center)
+        .theme(dark_theme()).fill(0xff15171e).into_view();
+    [window(41, label, 480, 340, move body).min_size(300, 280).mode((*m).board_mode)]
+}
+
+export fn app() -> Application<Model, Msg, void> {
+    application(boot, update, controls).title("Score controls").size(380, 320).min_size(320, 300)
+        .windows(board).on_event(observe).window_title(caption).on_close(close_request).exit_when(finished)
+}

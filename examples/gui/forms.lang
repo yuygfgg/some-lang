@@ -1,0 +1,74 @@
+import view;
+import view/controls as c;
+import view/qt as qt;
+import /unwrap;
+
+export struct Reader { dark: bool; fixed: bool; numbers: bool; page: i64; }
+export enum Msg { Theme, Font(bool), Numbers, Page(i64) }
+
+export fn boot() -> Reader { Reader { dark: false, fixed: false, numbers: true, page: 2 } }
+
+export fn update(m: &mut Reader, msg: Msg) -> void {
+    match (msg) {
+        Msg::Theme => { (*m).dark = !(*m).dark; },
+        Msg::Font(fixed) => { (*m).fixed = fixed; },
+        Msg::Numbers => { (*m).numbers = !(*m).numbers; },
+        Msg::Page(page) => { (*m).page = page; },
+    }
+}
+
+fn turn(signal: Signal) -> Msg {
+    match (move signal) { Signal::Value(n) => Msg::Page(n), _ => abort(), }
+}
+
+fn passage(page: i64) -> (&[u8], &[u8]) {
+    match (page) {
+        1 => ("1 / 5", "Our boat left before sunrise. The town was still a string of lights along the hill."),
+        2 => ("2 / 5", "A line of white buoys marked the channel. Beyond the last one, the water turned green."),
+        3 => ("3 / 5", "By noon we could see the island. A single pine leaned away from the open sea."),
+        4 => ("4 / 5", "We rowed the last few yards in silence. A heron stepped down from the stone pier."),
+        _ => ("5 / 5", "At dusk the light came on in the tower. We watched its beam cross the bay."),
+    }
+}
+
+fn preview(m: &Reader, t: Theme) -> View<Msg> {
+    let (number, body) = passage((*m).page);
+    let counter = if ((*m).numbers) { number } else { "" };
+    let font = theme().monospace((*m).fixed);
+    let title: View<Msg> = text("Island passage").bold().size(17).width(layout::Length::Fill).into_view();
+    column([
+        row([
+            move title,
+            text(counter).size(14).foreground(t.secondary).into_view(),
+        ]).width(layout::Length::Fill).align_y(layout::Align::Baseline).spacing(10).into_view(),
+        text(body).theme(font).size(19).wrap().width(layout::Length::Fill)
+            .constraints(0.0, 92.0, -1.0, -1.0).into_view(),
+        c::progress("Reading progress", 0, 5, (*m).page),
+    ]).width(layout::Length::Fill).spacing(16).padding(20).style(c::card).into_view()
+}
+
+export fn screen(m: &Reader) -> View<Msg> {
+    let t = if ((*m).dark) { c::dark() } else { c::light() };
+    let body = column([
+        row([
+            text("Reading room").bold().size(23).wrap().width(layout::Length::Fill).into_view(),
+            c::switch("Dark mode", (*m).dark).on_press(Msg::Theme).into_view(),
+        ]).align_y(layout::Align::Center).width(layout::Length::Fill).into_view(),
+        preview(m, t),
+        row([
+            text("Page").size(15).bold().width(62).into_view(),
+            c::slider("Page", 1, 5, (*m).page, 1).on_action(turn).into_view(),
+        ]).width(layout::Length::Fill).align_y(layout::Align::Center).into_view(),
+        row([
+            c::radio("System", !(*m).fixed).on_press(Msg::Font(false)).into_view(),
+            c::radio("Monospace", (*m).fixed).on_press(Msg::Font(true)).into_view(),
+        ]).spacing(12).into_view(),
+        c::checkbox("Show page numbers", (*m).numbers).on_press(Msg::Numbers).into_view(),
+    ]).spacing(16).padding(24).width(layout::Length::Fill).into_view();
+    scrollable(move body).theme(t).fill(t.background).into_view()
+}
+
+fn main() -> void {
+    let backend = qt::backend();
+    application(boot, update, screen).title("Reading room").size(440, 430).run(&backend).unwrap();
+}

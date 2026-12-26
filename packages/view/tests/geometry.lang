@@ -1,0 +1,47 @@
+import view;
+import view/headless as h;
+import view/platform as p;
+import ../core/tree as t;
+import ../core/geometry as g;
+import ../core/scene as s;
+import ../core/layout as l;
+import /string as str;
+enum Msg { Go, Edit(str::String) }
+fn edited(s: str::String) -> Msg { Msg::Edit(move s) }
+fn main() -> void {
+    let v = column([
+        row([
+            text("Swatches").width(l::Length::Fill).size(20).into_view(),
+            button("Shuffle").width(104).height(36).on_press(Msg::Go).into_view(),
+        ]).spacing(12).padding([0,14]).height(64).align_y(l::Align::Center).width(l::Length::Fill).into_view(),
+        text_input("name", "abc").on_input(edited).into_view(),
+    ]).into_view();
+    let @window = t::empty();
+    let _ = t::reconcile(&mut window, move v, light_theme());
+    window.nodes[4].state.editor.cursor = 1;
+    let viewport = p::rect(20.0, 0.0, 440.0, 320.0);
+    let b = h::backend([]);
+    let @text = match (g::measure_text(&b, &mut window, viewport)) {
+        Result::Ok(x) => move x, Result::Err(_) => abort(),
+    };
+    let frame = g::arrange(&mut window, &mut text, 1, viewport, 0);
+    let @status = s::status();
+    status.focus = window.nodes[4].id;
+    let scene = s::record_scene(&mut window, &frame, &text, status, viewport, 0xffeeeeee);
+    if (len(&scene.nodes[..]) != 3 || scene.nodes[2].cursor != 1 || scene.nodes[2].anchor != 3) { abort(); }
+    // The reversed selection uses offsets in the field, even though other
+    // labels precede it in the pool. No endpoint measurement is necessary.
+    if (h::stats(&b).measured != 3) { abort(); }
+    let @marked = false;
+    for (i in 0..len(&scene.commands[..])) {
+        let mark = scene.commands[i];
+        if (mark.op == 14) {
+            let run = scene.commands[i + 1];
+            if (mark.offset != 1 || mark.length != 2 || mark.flags != 0
+                || run.op != 3 || run.resource != status.focus || run.offset == 0) { abort(); }
+            marked = true;
+        }
+    }
+    if (!marked) { abort(); }
+    if (frame.places[3].bounds.x != 342.0 || frame.places[2].bounds.w != 296.0) { abort(); }
+}

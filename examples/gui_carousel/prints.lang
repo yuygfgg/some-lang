@@ -1,0 +1,244 @@
+// The illustrations use an 840 by 470 artboard. Anchor the landscape to
+// the canvas edges, but keep circular suns and pen widths proportional.
+import view/platform/vector as path;
+import view/platform as p;
+import view as v;
+
+struct Paper { r: p::Rect; sx: f64; sy: f64; unit: f64; }
+
+fn box(a: Paper, x: f64, y: f64, w: f64, h: f64) -> p::Rect {
+    p::rect(a.r.x + x * a.sx, a.r.y + y * a.sy, w * a.sx, h * a.sy)
+}
+
+fn fill(out: &mut p::Scene, r: p::Rect, color: u32, radius: f64) -> void {
+    let @shape = p::draw(1, r, color);
+    shape.radius = radius;
+    push(&mut (*out).commands, shape);
+}
+
+fn pen(out: &mut p::Scene, r: p::Rect, color: u32, weight: f64) -> void {
+    let @stroke = p::draw(7, r, color);
+    stroke.size = weight;
+    push(&mut (*out).commands, stroke);
+}
+
+fn disc(out: &mut p::Scene, a: Paper, x: f64, y: f64, radius: f64, color: u32) -> void {
+    let r = radius * a.unit;
+    fill(move out, p::rect(a.r.x + x*a.sx - r, a.r.y + y*a.sy - r, 2.0*r, 2.0*r), color, r);
+}
+
+// One contour follows the skyline and returns along the artboard's base.
+fn ridge(out: &mut p::Scene, a: Paper, color: u32, points: &[(i64, i64)]) -> void {
+    let (left, _) = points[0];
+    let (right, _) = points[len(points) - 1];
+    let @outline = [path::Segment::Move(left as f64, 470.0)];
+    for (point in points) {
+        let (x, y) = *point;
+        push(&mut outline, path::Segment::Line(x as f64, y as f64));
+    }
+    push(&mut outline, path::Segment::Line(right as f64, 470.0));
+    push(&mut outline, path::Segment::Close);
+    path::push_transform(&mut *out, path::Affine {
+        xx: a.sx, xy: 0.0, yx: 0.0, yy: a.sy, dx: a.r.x, dy: a.r.y,
+    });
+    path::fill(&mut *out, &outline[..], color);
+    path::pop_transform(move out);
+}
+
+fn cloud(out: &mut p::Scene, a: Paper, x: f64, y: f64, length: f64) -> void {
+    fill(&mut *out, box(a, x, y, length, 4.0), 0x70fff4ce, 2.0*a.unit);
+    fill(move out, box(a, x + length*0.37, y + 9.0, 0.45*length, 2.0), 0x80fff4ce, a.unit);
+}
+
+fn flock(out: &mut p::Scene, a: Paper, x: f64, y: f64, ink: u32) -> void {
+    for (i in 0..3) {
+        let span = 8.0 - (i as f64)*1.6;
+        let left = x + (i as f64)*23.0;
+        let top = if (i == 1) { y - 12.0 } else { y + (i as f64)*3.0 };
+        pen(&mut *out, box(a, left, top, span, span*0.6), ink, 2.0*a.unit);
+        pen(&mut *out, box(a, left + span, top + span*0.6, span, -span*0.8), ink, 2.0*a.unit);
+    }
+}
+
+fn pine(out: &mut p::Scene, a: Paper, x: f64, base: f64, h: f64, ink: u32) -> void {
+    let peak = base - h;
+    pen(&mut *out, box(a, x, peak, 0.0, h), ink, h*0.049*a.unit);
+    for (i in 1..6) {
+        let n = i as f64;
+        let w = (0.044 + n*0.024)*h;
+        let y = peak + (n - 0.75)*0.133*h;
+        let width = h*(0.036 + 0.012*n)*a.unit;
+        pen(&mut *out, box(a, x, y, -w, h*0.21), ink, width);
+        pen(&mut *out, box(a, x, y, w, h*0.21), ink, width);
+    }
+}
+
+fn alpine(out: &mut p::Scene, a: Paper) -> void {
+    fill(&mut *out, a.r, 0xfff3a47e, 0.0);
+    fill(&mut *out, box(a, 0.0, 135.0, 840.0, 200.0), 0xffffba86, 0.0);
+    disc(&mut *out, a, 526.0, 139.0, 98.0, 0x47ffe49c);
+    disc(&mut *out, a, 526.0, 139.0, 76.0, 0xffffe9ab);
+    cloud(&mut *out, a, 110.0, 116.0, 157.0);
+    cloud(&mut *out, a, 570.0, 94.0, 130.0);
+    flock(&mut *out, a, 296.0, 75.0, 0xff974f48);
+    ridge(&mut *out, a, 0xffde785c, &[
+        (0, 206), (112, 154), (169, 184), (244, 146), (375, 211), (470, 164), (550, 181),
+        (676, 117), (840, 215),
+    ]);
+    ridge(&mut *out, a, 0xffab4f4a, &[
+        (0, 278), (156, 218), (212, 244), (390, 100), (455, 163), (501, 150), (635, 251),
+        (840, 176),
+    ]);
+    ridge(&mut *out, a, 0xff743f50, &[
+        (390, 100), (455, 163), (501, 150), (635, 251),
+    ]);
+    ridge(&mut *out, a, 0xffffd6aa, &[
+        (299, 174), (390, 100), (455, 163),
+    ]);
+    ridge(&mut *out, a, 0xffab4f4a, &[
+        (299, 174), (347, 156), (358, 161), (380, 137), (385, 173), (412, 141), (460, 170),
+        (531, 217),
+    ]);
+    ridge(&mut *out, a, 0xff743f50, &[
+        (305, 302), (412, 141), (455, 163), (501, 150), (635, 251),
+    ]);
+    ridge(&mut *out, a, 0xff573c54, &[
+        (0, 165), (94, 221), (205, 232), (335, 292), (467, 224), (585, 273), (742, 173),
+        (840, 147),
+    ]);
+    ridge(&mut *out, a, 0xff30515a, &[
+        (0, 237), (110, 272), (215, 284), (315, 312), (468, 281), (613, 258), (726, 217),
+        (840, 195),
+    ]);
+    for (i in 0..10) {
+        let x = 610.0 + 25.0*(i as f64);
+        let h = 24.0 + ((i*23%37) as f64);
+        pine(&mut *out, a, x, 313.0 - 0.21*(x - 610.0), h, 0xff213f48);
+    }
+    ridge(&mut *out, a, 0xff213f48, &[
+        (0, 279), (163, 321), (315, 334), (508, 311), (660, 278), (840, 236),
+    ]);
+    pine(&mut *out, a, 644.0, 374.0, 119.0, 0xff102f36);
+    pine(&mut *out, a, 772.0, 348.0, 201.0, 0xff102f36);
+    pine(&mut *out, a, 713.0, 396.0, 160.0, 0xff102f36);
+    pine(&mut *out, a, 810.0, 335.0, 114.0, 0xff102f36);
+    ridge(move out, a, 0xff102f36, &[
+        (0, 320), (102, 337), (272, 341), (382, 366), (529, 368), (674, 352), (840, 284),
+    ]);
+}
+
+fn lighthouse(out: &mut p::Scene, a: Paper) -> void {
+    let ink: u32 = 0xff17435a;
+    fill(&mut *out, box(a, 605.0, 153.0, 35.0, 118.0), 0xfffff0d2, 0.0);
+    fill(&mut *out, box(a, 628.0, 153.0, 12.0, 118.0), 0xffd9bea1, 0.0);
+    fill(&mut *out, box(a, 605.0, 177.0, 35.0, 25.0), 0xffe26348, 0.0);
+    fill(&mut *out, box(a, 605.0, 222.0, 35.0, 25.0), 0xffe26348, 0.0);
+    fill(&mut *out, box(a, 598.0, 144.0, 49.0, 11.0), ink, a.unit*2.0);
+    fill(&mut *out, box(a, 610.0, 120.0, 25.0, 24.0), ink, 0.0);
+    fill(&mut *out, box(a, 614.0, 124.0, 17.0, 18.0), 0xffffdf67, 0.0);
+    fill(&mut *out, box(a, 605.0, 115.0, 35.0, 8.0), ink, a.unit*3.0);
+    pen(&mut *out, box(a, 622.0, 100.0, 0.0, 17.0), ink, a.unit*3.0);
+    disc(&mut *out, a, 622.0, 100.0, 3.5, ink);
+    for (i in 0..3) {
+        let y = 166.0 + 45.0 * (i as f64);
+        fill(&mut *out, box(a, 616.0, y, 5.0, 7.0), ink, 0.0);
+    }
+}
+
+fn coast(out: &mut p::Scene, a: Paper) -> void {
+    fill(&mut *out, a.r, 0xff7fc4cf, 0.0);
+    fill(&mut *out, box(a, 0.0, 160.0, 840.0, 160.0), 0xffa2d9d7, 0.0);
+    disc(&mut *out, a, 342.0, 141.0, 82.0, 0xfffee4a6);
+    cloud(&mut *out, a, 67.0, 104.0, 115.0);
+    cloud(&mut *out, a, 388.0, 143.0, 124.0);
+    flock(&mut *out, a, 465.0, 92.0, 0xff1d6270);
+    ridge(&mut *out, a, 0xff4d98a5, &[
+        (0, 122), (92, 176), (147, 183), (264, 234), (430, 234), (543, 188), (619, 214),
+        (786, 165), (840, 141),
+    ]);
+    ridge(&mut *out, a, 0xff297183, &[
+        (0, 171), (89, 201), (208, 228), (212, 255), (589, 252), (708, 223), (840, 174),
+    ]);
+    fill(&mut *out, box(a, 0.0, 231.0, 840.0, 240.0), 0xff178c9c, 0.0);
+    for (i in 0..11) {
+        let w = 115.0 - 8.0*(i as f64);
+        let left = 338.0 - w*0.5 + (((i*31)%43) as f64) - 20.0;
+        fill(&mut *out, box(a, left, 231.0 + 7.0*(i as f64), w, 3.0), 0xffedda99, a.unit);
+    }
+    for (i in 0..15) {
+        let x = ((i*91)%510) as f64;
+        let y = 237.0 + ((i*39)%104) as f64;
+        fill(&mut *out, box(a, x, y, 62.0, 2.0), 0x885ce3cd, a.unit);
+    }
+    lighthouse(&mut *out, a);
+    ridge(&mut *out, a, 0xff194e68, &[
+        (337, 411), (417, 309), (499, 285), (554, 253), (641, 259), (714, 221), (840, 227),
+    ]);
+    ridge(&mut *out, a, 0xff123f57, &[
+        (491, 391), (568, 360), (659, 283), (709, 271), (772, 234), (840, 208),
+    ]);
+    ridge(&mut *out, a, 0xff0f5263, &[
+        (0, 272), (87, 300), (155, 300), (262, 345), (411, 383), (562, 356), (681, 334),
+        (840, 340),
+    ]);
+    ridge(move out, a, 0xff0d3245, &[
+        (0, 323), (115, 355), (229, 352), (348, 390), (566, 371), (729, 303), (840, 260),
+    ]);
+}
+
+fn cactus(out: &mut p::Scene, a: Paper, x: f64, base: f64, h: f64) -> void {
+    let ink: u32 = 0xff512537;
+    let width = a.unit*h*0.084;
+    pen(&mut *out, box(a, x, base - h, 0.0, h), ink, width);
+    pen(&mut *out, box(a, x - 0.18*h, base - 0.7*h, 0.0, 0.27*h), ink, width*0.72);
+    pen(&mut *out, box(a, x - 0.18*h, base - 0.43*h, 0.18*h, 0.05*h), ink, width*0.72);
+    pen(&mut *out, box(a, x + 0.14*h, base - 0.81*h, 0.0, 0.24*h), ink, width*0.72);
+    pen(move out, box(a, x + 0.14*h, base - 0.57*h, -0.14*h, 0.04*h), ink, width*0.72);
+}
+
+fn desert(out: &mut p::Scene, a: Paper) -> void {
+    fill(&mut *out, a.r, 0xffffc875, 0.0);
+    disc(&mut *out, a, 520.0, 176.0, 123.0, 0xffffe8a4);
+    disc(&mut *out, a, 520.0, 176.0, 93.0, 0xfffff3c4);
+    cloud(&mut *out, a, 101.0, 126.0, 163.0);
+    cloud(&mut *out, a, 554.0, 149.0, 155.0);
+    flock(&mut *out, a, 317.0, 94.0, 0xff984b38);
+    ridge(&mut *out, a, 0xffed9356, &[
+        (0, 206), (105, 225), (197, 188), (295, 194), (308, 122), (374, 126), (388, 189),
+        (409, 201), (420, 215), (574, 234), (840, 166),
+    ]);
+    ridge(&mut *out, a, 0xffd36440, &[
+        (0, 172), (93, 194), (129, 239), (208, 256), (337, 223), (386, 242), (511, 244),
+        (553, 179), (569, 168), (578, 112), (625, 112), (631, 175), (684, 243), (840, 217),
+    ]);
+    ridge(&mut *out, a, 0xffa34c41, &[
+        (625, 112), (631, 175), (684, 243), (761, 263), (840, 227),
+    ]);
+    ridge(&mut *out, a, 0xffb64e3d, &[
+        (0, 299), (143, 285), (276, 258), (368, 301), (497, 283), (620, 302), (717, 270),
+        (840, 243),
+    ]);
+    ridge(&mut *out, a, 0xff883d3d, &[
+        (0, 251), (84, 278), (216, 306), (342, 350), (438, 351), (543, 328), (762, 296),
+        (840, 311),
+    ]);
+    cactus(&mut *out, a, 682.0, 348.0, 168.0);
+    cactus(&mut *out, a, 761.0, 351.0, 95.0);
+    cactus(&mut *out, a, 552.0, 383.0, 68.0);
+    ridge(move out, a, 0xff512537, &[
+        (0, 315), (128, 339), (255, 337), (456, 376), (546, 347), (731, 322), (840, 281),
+    ]);
+}
+
+export fn landscape(id: i64, d: &v::Drawing, out: &mut p::Scene) -> void {
+    let r = (*d).bounds;
+    if (r.w <= 0.0 || r.h <= 0.0) { return; }
+    let sx = r.w / 840.0;
+    let sy = r.h / 470.0;
+    let page = Paper { r: r, sx: sx, sy: sy, unit: if (sx < sy) { sx } else { sy } };
+    match (id) {
+        1 => alpine(move out, page),
+        2 => coast(move out, page),
+        _ => desert(move out, page),
+    }
+}

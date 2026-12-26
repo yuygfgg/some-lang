@@ -94,6 +94,7 @@ must also be available when the program runs.
 | --- | --- |
 | `some-lang check examples/println.lang` | Check syntax, types, ownership and proofs. |
 | `some-lang run examples/println.lang` | Check the program and execute it in the Rust interpreter. |
+| `some-lang run --instruction-limit 2000000 examples/row_pipeline.lang` | Allow up to two million interpreter instructions for this run. |
 | `some-lang run --interpreter lean lean/Tests/assertions/main.lang` | Check the program and execute pure MIR in the embedded Lean interpreter. |
 | `some-lang check lean/Examples/Count.lean` | Check the named Lean file with the compiler's MIR bindings. |
 | `some-lang check std/os/os.ffi.lean` | Check the Lean shadows against the C declarations in `std/os/os.lang`. |
@@ -446,7 +447,13 @@ An abort skips destructors and preserves output already written.
 See [how to read a diagnostic](../skills/some-lang/references/13-projects.md#134-locating-errors-from-diagnostics)
 to trace a failure to its source.
 
-`R002` reports an analysis limit. The default budgets include 16 million
-stored facts and 128 million fact visits per analysis. `R004` reports an
-execution limit. The interpreter allows 500,000 instructions per run.
+`R002` reports an analysis limit. The default budgets include 64 million
+stored facts, 512 million fact visits and 4 million work items per analysis.
+
+`R004` reports an execution limit. Both interpreters allow 500,000
+instructions per run by default. Check for an unintended loop before
+raising this limit.
+Use `run --instruction-limit N` to set a finite budget for one run. Pass
+a positive decimal integer that fits in 64 unsigned bits. This option
+preserves runtime checks and has no effect on native builds.
 [Compile-time execution](meta.md#execution-and-limits) has separate limits.

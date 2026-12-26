@@ -1,0 +1,14 @@
+manifest_version = 1
+
+[package]
+name = "gui_player_tests"
+kind = "project"
+
+[dependencies.view]
+path = "../../../packages/view"
+[dependencies.view_qt_driver]
+path = "../../../packages/view/qt/tests"
+
+[project.entries]
+captions = "captions.lang"
+smoke = "smoke.lang"

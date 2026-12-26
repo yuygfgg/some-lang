@@ -1,0 +1,30 @@
+import ../core/timers as timers;
+
+fn stamp(now: u64) -> u64 { now }
+fn alternate(now: u64) -> u64 { now + 1 }
+
+fn main() -> void {
+    let empty = timers::clock::<u64>();
+    let @first = timers::clock::<u64>();
+    timers::add(&mut first, &empty, 10, 1, 100, stamp);
+    timers::add(&mut first, &empty, 10, 2, 200, stamp);
+    let @timer = timers::clock::<u64>();
+    // Reorder without resetting either deadline. Replace one callback.
+    timers::add(&mut timer, &first, 90, 2, 200, alternate);
+    timers::add(&mut timer, &first, 90, 1, 100, stamp);
+    match (timers::due(&mut timer, 110)) { Option::Some(110) => {}, _ => abort(), }
+    match (timers::due(&mut timer, 210)) { Option::Some(211) => {}, _ => abort(), }
+    match (timers::due(&mut timer, 210)) { Option::Some(210) => {}, _ => abort(), }
+    match (timers::due(&mut timer, 210)) { Option::None => {}, _ => abort(), }
+    // A late wake serves the earliest deadline first and skips missed periods.
+    match (timers::due(&mut timer, 492)) { Option::Some(492) => {}, _ => abort(), }
+    match (timers::due(&mut timer, 492)) { Option::Some(493) => {}, _ => abort(), }
+    match (timers::deadline(&timer)) { Option::Some(510) => {}, _ => abort(), }
+    let @changed = timers::clock::<u64>();
+    timers::add(&mut changed, &timer, 500, 2, 100, stamp);
+    match (timers::deadline(&changed)) { Option::Some(600) => {}, _ => abort(), }
+    let @end = timers::clock::<u64>();
+    timers::add(&mut end, &empty, 0xfffffffffffffffe, 9, 1, stamp);
+    let _ = timers::due(&mut end, 0xffffffffffffffff);
+    match (timers::deadline(&end)) { Option::None => {}, _ => abort(), }
+}

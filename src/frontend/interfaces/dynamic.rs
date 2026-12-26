@@ -15,7 +15,23 @@ pub(crate) struct DynamicViews {
     views: Vec<View>,
     indices: BTreeMap<String, usize>,
     layouts: BTreeMap<String, Layout>,
-    conversions: BTreeSet<(usize, usize)>,
+    conversions: BTreeSet<(usize, usize, Conversion)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Conversion {
+    Narrow,
+    Borrow,
+}
+
+impl Conversion {
+    fn name(self, source: usize, dest: usize) -> String {
+        let op = match self {
+            Self::Narrow => "as",
+            Self::Borrow => "borrow",
+        };
+        format!("<dyn:{source}:{op}:{dest}>")
+    }
 }
 
 // All instantiations of an interface share the enum and its variant numbers.
@@ -259,6 +275,14 @@ fn view_syntax(ty: &Type) -> Option<(Storage, &PathType)> {
             Some((Storage::borrow(*mutable), path))
         }
         _ => None,
+    }
+}
+
+pub(super) fn borrow_mode(ty: &Type) -> Option<RefMode> {
+    match view_syntax(ty)?.0 {
+        Storage::Owned => None,
+        Storage::Shared => Some(RefMode::Shared),
+        Storage::Exclusive => Some(RefMode::Exclusive),
     }
 }
 
@@ -520,17 +544,8 @@ impl DynamicViews {
             }
             let (src, dst) = (&self.views[source], &self.views[index]);
             dst.storage.check_source(src.storage, expr.span)?;
-            if !reg.view_contains(
-                (&src.interface, &src.arguments),
-                (&dst.interface, &dst.arguments),
-                expr.span,
-            )? {
-                return Err(error(
-                    expr.span,
-                    "the source interface does not guarantee the requested interface view",
-                ));
-            }
-            self.convert(expr, source, index);
+            self.check_subset(source, index, expr.span, reg)?;
+            self.convert(expr, source, index, Conversion::Narrow);
             return Ok(true);
         }
         let view = &mut self.views[index];
@@ -576,37 +591,77 @@ impl DynamicViews {
         Ok(true)
     }
 
-    fn convert(&mut self, expr: &mut Expr, source: usize, dest: usize) {
-        self.conversions.insert((source, dest));
+    fn check_subset(
+        &self,
+        source: usize,
+        dest: usize,
+        span: Span,
+        reg: &Registry,
+    ) -> Result<(), Diagnostic> {
+        let (src, dst) = (&self.views[source], &self.views[dest]);
+        if source != dest
+            && !reg.view_contains(
+                (&src.interface, &src.arguments),
+                (&dst.interface, &dst.arguments),
+                span,
+            )?
+        {
+            return Err(error(
+                span,
+                "the source interface does not guarantee the requested interface view",
+            ));
+        }
+        Ok(())
+    }
+
+    fn convert(&mut self, expr: &mut Expr, source: usize, dest: usize, kind: Conversion) {
+        self.conversions.insert((source, dest, kind));
         let span = expr.span;
         *expr = call(
-            var(&format!("<dyn:{source}:as:{dest}>"), span),
+            var(&kind.name(source, dest), span),
             vec![argument(take(expr), false)],
             span,
         );
     }
 
-    /// Match the tag behind the box and lend the active payload to the caller.
+    /// Borrow a box payload or reborrow a reference stored in a dynamic view.
+    /// The generated conversion receives a loan of the tag in both cases.
     pub(super) fn borrow_payload(
         &mut self,
-        expr: &mut Expr,
+        value: Expr,
+        owner: &Type,
         result: &Type,
         assumptions: &[GenericParam],
         reg: &Registry,
-    ) -> Result<(), Diagnostic> {
-        let TypeKind::Reference { target, .. } = &result.kind else {
-            return Ok(());
+    ) -> Result<Expr, Diagnostic> {
+        let source = self
+            .register(boxed_payload(owner).unwrap_or(owner), assumptions, reg)?
+            .expect("dynamic owner");
+        let dest = self
+            .register(result, assumptions, reg)?
+            .expect("borrowed interface");
+        self.check_subset(source, dest, value.span, reg)?;
+        let storage = self.views[source].storage;
+        let mutable = self.views[dest].storage == Storage::Exclusive;
+        let mut temps = super::build::Temporaries::default();
+        let mut loan = if storage == Storage::Owned {
+            let op = if mutable {
+                UnaryOp::RefMut
+            } else {
+                UnaryOp::Ref
+            };
+            unary(op, unary(UnaryOp::Deref, value))
+        } else {
+            self.views[dest].storage.check_source(storage, value.span)?;
+            let op = if mutable {
+                UnaryOp::ReborrowView
+            } else {
+                UnaryOp::Ref
+            };
+            unary(op, temps.place("<view>", value))
         };
-        if matches!(target.kind, TypeKind::Dyn(_)) {
-            let source = self
-                .register(target, assumptions, reg)?
-                .expect("owned interface");
-            let dest = self
-                .register(result, assumptions, reg)?
-                .expect("borrowed interface");
-            self.convert(expr, source, dest);
-        }
-        Ok(())
+        self.convert(&mut loan, source, dest, Conversion::Borrow);
+        Ok(temps.finish(loan))
     }
 
     pub(crate) fn dispatch(
@@ -704,7 +759,7 @@ impl DynamicViews {
         // conversions. Keep tag ordinals stable as new members are discovered.
         loop {
             let mut changed = false;
-            for &(src, dst) in &self.conversions {
+            for &(src, dst, _) in &self.conversions {
                 let source = &self.views[src];
                 let receivers: Vec<_> = source
                     .members
@@ -721,7 +776,7 @@ impl DynamicViews {
                 break;
             }
         }
-        for &(src, dst) in &self.conversions {
+        for &(src, dst, conversion) in &self.conversions {
             let (from, to) = (&self.views[src], &self.views[dst]);
             let span = to.syntax.span;
             let layout = &self.layouts[&from.name];
@@ -737,9 +792,19 @@ impl DynamicViews {
                         .position(|r| same_type(r, ty))
                         .unwrap();
                     let v = var("<receiver>", span);
-                    let v = match (from.storage, to.storage) {
-                        (Storage::Owned, Storage::Shared) | (Storage::Shared, _) => v,
-                        (Storage::Exclusive, Storage::Shared) => {
+                    let v = match (conversion, from.storage, to.storage) {
+                        // Matching a borrowed reference view lends a reference
+                        // to its reference. Reborrow the concrete receiver.
+                        (Conversion::Borrow, Storage::Shared | Storage::Exclusive, dst) => {
+                            let op = if dst == Storage::Exclusive {
+                                UnaryOp::RefMut
+                            } else {
+                                UnaryOp::Ref
+                            };
+                            unary(op, unary(UnaryOp::Deref, unary(UnaryOp::Deref, v)))
+                        }
+                        (_, Storage::Owned, Storage::Shared) | (_, Storage::Shared, _) => v,
+                        (_, Storage::Exclusive, Storage::Shared) => {
                             unary(UnaryOp::Ref, unary(UnaryOp::Deref, v))
                         }
                         _ => unary(UnaryOp::Move, v),
@@ -749,7 +814,7 @@ impl DynamicViews {
                 .collect();
             let name = "<source>";
             let f = FnDef {
-                name: format!("<dyn:{src}:as:{dst}>"),
+                name: conversion.name(src, dst),
                 selector: None,
                 foreign: None,
                 name_span: span,
@@ -759,7 +824,7 @@ impl DynamicViews {
                     name_span: span,
                     mutable: false,
                     vacant: false,
-                    ty: if from.storage == Storage::Owned && to.storage != Storage::Owned {
+                    ty: if conversion == Conversion::Borrow {
                         to.storage.wrap(from.erased.clone(), span)
                     } else {
                         from.erased.clone()

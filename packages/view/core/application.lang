@@ -1,0 +1,300 @@
+import /collections as c;
+import /bytes as bytes;
+import /wait as wait;
+import view/platform as p;
+import ./builder as b;
+import ./desktop as desktop;
+import ./jobs as jobs;
+import ./subscription as sub;
+import ./timers as timers;
+import ./style as s;
+
+export import ./errors;
+export import ./window;
+
+export struct Application<S, M, R> {
+    private boot: fn() -> S;
+    private update: fn(&mut S, M) -> R;
+    private view: fn(&S) -> b::View<M>;
+    private subscribe: fn(&S) -> Array<sub::Subscription<M>>;
+    private observer: fn(&S, &p::Event) -> Option<M>;
+    private extra: fn(&S) -> Array<Window<M>>;
+    private caption: Option<fn(&S) -> Array<u8>>;
+    private close: fn(&S, u64) -> Option<M>;
+    private exit: fn(&S) -> bool;
+    private title: Array<u8>;
+    private spec: p::WindowSpec;
+    private mode: fn(&S) -> WindowMode;
+    private theme: Option<s::Theme>;
+}
+
+fn no_windows<S, M>(model: &S) -> Array<Window<M>> { array() }
+fn accept_close<S, M>(model: &S, key: u64) -> Option<M> { Option::None }
+fn normal<S>(model: &S) -> WindowMode { WindowMode::Normal }
+fn stay<S>(model: &S) -> bool { false }
+fn inactive<S, M>(model: &S) -> Array<sub::Subscription<M>> { array() }
+fn ignore<S, M>(model: &S, event: &p::Event) -> Option<M> { Option::None }
+
+export fn application<S, M, R>(boot: fn() -> S, update: fn(&mut S, M) -> R, view: fn(&S) -> b::View<M>) -> Application<S, M, R> {
+    Application { boot: move boot, update: move update, view: move view,
+        subscribe: inactive::<S, M>, observer: ignore::<S, M>, extra: no_windows::<S, M>,
+        caption: Option::None, close: accept_close::<S, M>, exit: stay::<S>, title: bytes::copy("some-lang"),
+        spec: p::window_spec(800, 560), mode: normal::<S>, theme: Option::None }
+}
+
+export fn title<S, M, R>(@app: Application<S, M, R>, title: &[u8]) -> Application<S, M, R> = .title {
+    app.title = bytes::copy(title);
+    move app
+}
+
+export fn windows<S, M, R>(@app: Application<S, M, R>, describe: fn(&S) -> Array<Window<M>>) -> Application<S, M, R> = .windows {
+    app.extra = move describe;
+    move app
+}
+
+export fn window_title<S, M, R>(@app: Application<S, M, R>, describe: fn(&S) -> Array<u8>) -> Application<S, M, R> = .window_title {
+    app.caption = Option::Some(move describe);
+    move app
+}
+
+export fn on_close<S, M, R>(@app: Application<S, M, R>, close: fn(&S, u64) -> Option<M>) -> Application<S, M, R> = .on_close {
+    app.close = move close;
+    move app
+}
+
+export fn exit_when<S, M, R>(@app: Application<S, M, R>, exit: fn(&S) -> bool) -> Application<S, M, R> = .exit_when {
+    app.exit = move exit;
+    move app
+}
+
+export fn window_size<S, M, R>(@app: Application<S, M, R>, width: i32, height: i32) -> Application<S, M, R> = .size {
+    app.spec.width = width;
+    app.spec.height = height;
+    move app
+}
+
+export fn min_size<S, M, R>(@app: Application<S, M, R>, width: i32, height: i32) -> Application<S, M, R> = .min_size {
+    app.spec.min_width = width;
+    app.spec.min_height = height;
+    move app
+}
+
+export fn max_size<S, M, R>(@app: Application<S, M, R>, width: i32, height: i32) -> Application<S, M, R> = .max_size {
+    app.spec.max_width = width;
+    app.spec.max_height = height;
+    move app
+}
+
+export fn window_mode<S, M, R>(@app: Application<S, M, R>, state: fn(&S) -> WindowMode) -> Application<S, M, R> = .window_mode {
+    app.mode = move state;
+    move app
+}
+
+export fn window_theme<S, M, R>(@app: Application<S, M, R>, theme: s::Theme) -> Application<S, M, R> = .window_theme {
+    app.theme = Option::Some(theme);
+    move app
+}
+
+export fn on_event<S, M, R>(@app: Application<S, M, R>, observer: fn(&S, &p::Event) -> Option<M>) -> Application<S, M, R> = .on_event {
+    app.observer = move observer;
+    move app
+}
+
+export fn subscription<S, M, R>(@app: Application<S, M, R>, source: fn(&S) -> sub::Subscription<M>) -> Application<S, M, R> = .subscription {
+    app.subscribe = |m| with (get = move source) [get(m)];
+    move app
+}
+
+export fn subscriptions<S, M, R>(@app: Application<S, M, R>, source: fn(&S) -> Array<sub::Subscription<M>>) -> Application<S, M, R> = .subscriptions {
+    app.subscribe = move source;
+    move app
+}
+
+fn receive<B: p::Backend>(backend: &B) -> p::Event {
+    while (true) {
+        match (p::poll(backend)) {
+            Option::Some(event) => { return move event; },
+            Option::None => {
+                let ready = wait::event();
+                p::arm(backend, &ready);
+                wait::wait(&ready);
+            },
+        }
+    }
+    abort()
+}
+
+// Validate every ID before starting or retiring a reader.
+fn refresh<M>(timer: &mut timers::Clock<M>, now: u64, sources: Array<sub::Subscription<M>>,
+    group: &mut TaskGroup, inbox: &mut jobs::Inbox<M>) -> Result<void, RunError> {
+    let @next = timers::clock::<M>();
+    let @readers = array::<jobs::Listener<M>>();
+    let @ids = c::set::<i64>();
+    for (source in move sources) {
+        match (move source) {
+            sub::Subscription::None => {},
+            sub::Subscription::Timer(id, ms, tick) => {
+                if (ms == 0) { return Result::Err(RunError::InvalidPeriod(id)); }
+                if (!c::set_insert(&mut ids, id)) { return Result::Err(RunError::DuplicateSubscription(id)); }
+                timers::add(&mut next, &*timer, now, id, ms, move tick);
+            },
+            sub::Subscription::Reader(id, read) => {
+                if (!c::set_insert(&mut ids, id)) { return Result::Err(RunError::DuplicateSubscription(id)); }
+                push(&mut readers, jobs::Listener { id: id, read: move read });
+            },
+        }
+    }
+    jobs::listen(group, inbox, move readers);
+    *timer = move next;
+    Result::Ok(())
+}
+
+// Only the UI worker mutates the model. Release it before enrolling a job.
+fn apply<S, M, R: jobs::Effect<M>>(app: &mut Application<S, M, R>, model: &mut S,
+    msg: M, group: &mut TaskGroup, inbox: &mut jobs::Inbox<M>, timer: &mut timers::Clock<M>, now: u64) -> Result<void, RunError> {
+    let job = (*app).update(&mut *model, move msg);
+    jobs::launch(move job, &mut *group, &*inbox);
+    refresh(timer, now, (*app).subscribe(&*model), group, inbox)
+}
+
+fn drive<B: p::Backend, S, M, R: jobs::Effect<M>>(backend: &B, @app: Application<S, M, R>,
+    group: &mut TaskGroup, inbox: &mut jobs::Inbox<M>) -> Result<S, RunError> {
+    let ready = receive(backend);
+    if (ready.input.kind != 1 || ready.input.window != 0) { return Result::Err(RunError::Platform); }
+    let @now = ready.input.time_ms;
+    let @desk = desktop::desktop::<M>(clone(&app.title), app.theme, ready.input);
+    let @timer = timers::clock::<M>();
+    let @model = app.boot();
+    match (app.observer(&model, &ready)) {
+        Option::Some(m) => apply(&mut app, &mut model, move m, &mut *group, &mut *inbox, &mut timer, now)?,
+        _ => refresh(&mut timer, now, app.subscribe(&model), &mut *group, &mut *inbox)?,
+    }
+    let @prefer_worker = true;
+    // A build owns one set of bindings. Keep them for local events and
+    // renew them before accepting input for the next model revision.
+    while (!app.exit(&model)) {
+        let caption = match (&mut app.caption) {
+            Option::Some(f) => Option::Some((*f)(&model)),
+            _ => Option::None,
+        };
+        desktop::rebuild(backend, &mut desk, now, move caption, app.mode(&model),
+            app.view(&model), app.extra(&model))?;
+        let @rebuild = false;
+        while (!rebuild) {
+            desktop::submit(backend, &mut desk, now, timers::deadline(&timer))?;
+            // Alternate queues when both producers have pending work.
+            if (prefer_worker) {
+                match (jobs::poll(&*inbox)) {
+                    Option::Some(m) => {
+                        apply(&mut app, &mut model, move m, &mut *group, &mut *inbox, &mut timer, now)?;
+                        rebuild = true;
+                        prefer_worker = false;
+                        continue;
+                    },
+                    _ => {},
+                }
+            }
+            let @event = match (desktop::poll(backend, &mut desk)) {
+                Option::Some(event) => move event,
+                Option::None => {
+                    if (prefer_worker) {
+                        let wake = wait::event();
+                        jobs::arm(&*inbox, &wake);
+                        p::arm(backend, &wake);
+                        wait::wait(&wake);
+                    }
+                    prefer_worker = true;
+                    continue;
+                },
+            };
+            prefer_worker = true;
+            if (event.input.kind == 14) { return Result::Err(RunError::Platform); }
+            let i = match (desktop::route(&desk, &mut event.input)) {
+                Option::Some(index) => index,
+                _ => { continue; },
+            };
+            if (event.input.time_ms > now) { now = event.input.time_ms; }
+            if (event.input.kind == 13) {
+                if (event.input.key == 0) {
+                    match (app.close(&model, event.input.window)) {
+                        Option::Some(m) => {
+                            apply(&mut app, &mut model, move m, &mut *group, &mut *inbox, &mut timer, now)?;
+                            rebuild = true;
+                            continue;
+                        },
+                        _ => {},
+                    }
+                }
+                if (event.input.window == 0) {
+                    desktop::cancel(&mut desk);
+                    return Result::Ok(move model);
+                }
+                desktop::dismiss(backend, &mut desk, i)?;
+                continue;
+            }
+            if (event.input.kind == 1 || event.input.kind == 15) { rebuild = true; }
+            let messages = desktop::dispatch(backend, &mut desk, i, &event);
+            for (m in move messages) {
+                apply(&mut app, &mut model, move m, &mut *group, &mut *inbox, &mut timer, now)?;
+                rebuild = true;
+            }
+            if (event.input.kind == 12) {
+                while (true) {
+                    let m = match (timers::due(&mut timer, now)) {
+                        Option::Some(message) => move message,
+                        _ => { break; },
+                    };
+                    apply(&mut app, &mut model, move m, &mut *group, &mut *inbox, &mut timer, now)?;
+                    rebuild = true;
+                }
+            }
+            match (app.observer(&model, &event)) {
+                Option::Some(m) => {
+                    apply(&mut app, &mut model, move m, &mut *group, &mut *inbox, &mut timer, now)?;
+                    rebuild = true;
+                },
+                _ => {},
+            }
+        }
+    }
+    desktop::cancel(&mut desk);
+    Result::Ok(move model)
+}
+
+fn ui_task<B: p::Backend, S, M, R: jobs::Effect<M>>(backend: &B, app: Application<S, M, R>) -> Result<S, RunError> {
+    let @group = task_group();
+    let @inbox = jobs::inbox::<M>();
+    let result = drive(backend, move app, &mut group, &mut inbox);
+    jobs::stop(&mut inbox);
+    join_group(move group);
+    move result
+}
+
+fn keep<S>(result: Result<S, RunError>) -> Result<S, RunError> { move result }
+fn discard<S>(result: Result<S, RunError>) -> Result<void, RunError> {
+    let _ = (move result)?;
+    Result::Ok(())
+}
+
+// Only the root calls serve. The normal run path drops the model on the
+// UI worker while the platform can still release resources.
+fn start<B: p::Backend + Sync, S, M, R: jobs::Effect<M>, O>(app: Application<S, M, R>,
+    backend: &B, complete: fn(Result<S, RunError>) -> Result<O, RunError>) -> Result<O, RunError> {
+    let title = clone(&app.title);
+    let spec = app.spec;
+    let child = spawn(|| with (b = backend, application = move app, complete = move complete) {
+        let result = complete(ui_task(b, move application));
+        p::finish(b);
+        move result
+    });
+    p::serve_window(backend, &title[..], spec);
+    join(move child)
+}
+
+export fn run_model<B: p::Backend + Sync, S, M, R: jobs::Effect<M>>(app: Application<S, M, R>, backend: &B) -> Result<S, RunError> = .run_model {
+    start(move app, backend, keep::<S>)
+}
+
+export fn run<B: p::Backend + Sync, S, M, R: jobs::Effect<M>>(app: Application<S, M, R>, backend: &B) -> Result<void, RunError> = .run {
+    start(move app, backend, discard::<S>)
+}

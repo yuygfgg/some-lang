@@ -1,0 +1,348 @@
+// A document owns the text and its history. Public offsets count UTF-8
+// bytes with one LF per hard break. Serialization restores file endings.
+import /bytes as bytes;
+import /math as math;
+import /utf8 as utf8;
+import ./document_tree as tree;
+
+export struct Selection { anchor: usize; cursor: usize; }
+export struct Change { start: usize; removed: usize; inserted: usize; }
+
+struct State { selection: Selection; version: u64; }
+struct Step {
+    start: usize;
+    stop: usize;
+    restore: Array<tree::Line>;
+    before: State;
+    after: State;
+}
+
+struct Layout { width: f64; size: f64; flags: u32; estimate: f64; }
+
+export struct Document {
+    private text: tree::Tree;
+    private ending: tree::Ending;
+    private layout: Layout;
+    private current: State;
+    private saved: u64;
+    private revision: u64;
+    private change: Change;
+    private undo: Array<Step>;
+    private redo: Array<Step>;
+    private typing: Option<u64>;
+}
+
+export struct Buffer { id: i64; data: Shared<Document>; }
+
+export fn buffer(id: i64, d: Document) -> Buffer {
+    Buffer { id: id, data: shared(move d) }
+}
+
+impl clone(b: &Buffer) -> Buffer {
+    Buffer { id: (*b).id, data: retain(&(*b).data) }
+}
+
+fn caret(at: usize) -> Selection { Selection { anchor: at, cursor: at } }
+
+fn line(text: &[u8], ending: tree::Ending) -> tree::Line {
+    let @data = array::<u8>();
+    bytes::append(&mut data, text);
+    tree::Line { text: move data, ending: ending }
+}
+
+// Parsing a file retains mixed line endings. An ordinary edit uses the
+// document's preferred ending for every new paragraph break.
+fn parse(data: &[u8], preferred: Option<tree::Ending>) -> Result<Array<tree::Line>, utf8::Utf8Error> {
+    let @lines = array::<tree::Line>();
+    let @first: usize = 0;
+    let @i: usize = 0;
+    while (i < len(data)) {
+        let start = i;
+        let code = if (data[i] < 128) {
+            i += 1;
+            data[start] as u32
+        } else {
+            let (c, width) = utf8::decode(data, i)?;
+            i += width;
+            c
+        };
+        let ending = match (code) {
+            10 => tree::Ending::Lf,
+            13 => if (i < len(data) && data[i] == 10) {
+                i += 1;
+                tree::Ending::CrLf
+            } else { tree::Ending::Cr },
+            0x85 => tree::Ending::NextLine,
+            0x2028 => tree::Ending::Line,
+            0x2029 => tree::Ending::Paragraph,
+            _ => { continue; },
+        };
+        let e = match (preferred) { Option::Some(e) => e, _ => ending, };
+        push(&mut lines, line(&data[first..start], e));
+        first = i;
+    }
+    push(&mut lines, line(&data[first..], tree::Ending::Lf));
+    Result::Ok(move lines)
+}
+
+fn build(lines: Array<tree::Line>) -> Document {
+    let ending = lines[0].ending;
+    Document { text: tree::build(move lines), ending: ending,
+        layout: Layout { width: 0.0, size: 0.0, flags: 0, estimate: 1.0 },
+        current: State { selection: caret(0), version: 0 }, saved: 0, revision: 0,
+        change: Change { start: 0, removed: 0, inserted: 0 },
+        undo: array(), redo: array(), typing: Option::None }
+}
+
+export fn empty() -> Document { build([line("", tree::Ending::Lf)]) }
+
+export fn from(data: &[u8]) -> Result<Document, utf8::Utf8Error> {
+    Result::Ok(build(parse(data, Option::None)?))
+}
+
+export fn count(d: &Document) -> usize { tree::count(&(*d).text) }
+export fn length(d: &Document) -> usize { tree::length(&(*d).text) }
+
+fn row(d: &Document, i: usize) -> tree::Position {
+    if (i >= count(d)) { abort(); }
+    tree::seek(&(*d).text, tree::Target::Row(i))
+}
+
+fn position(d: &Document, offset: usize) -> tree::Position {
+    tree::seek(&(*d).text, tree::Target::Offset(offset))
+}
+
+export fn start(d: &Document, i: usize) -> usize {
+    if (i == count(d)) { length(d) } else { row(d, i).start }
+}
+
+export fn locate(d: &Document, offset: usize) -> usize { position(d, offset).row }
+
+fn text(d: &Document, p: tree::Position) -> &[u8] { &(*tree::line(&(*d).text, p)).text[..] }
+
+export fn paragraph(d: &Document, i: usize) -> &[u8] { text(d, row(d, i)) }
+
+fn boundary(d: &Document, at: usize) -> bool {
+    if (at > length(d)) { return false; }
+    let p = position(d, at);
+    let data = text(d, p);
+    let i = at - p.start;
+    i == len(data) || (data[i] & 0xc0) != 0x80
+}
+
+export fn slice(d: &Document, first: usize, end: usize) -> Array<u8> {
+    if (first > end || !boundary(d, first) || !boundary(d, end)) { abort(); }
+    tree::read(&(*d).text, first, end, false)
+}
+
+export fn serialize(d: &Document) -> Array<u8> {
+    tree::read(&(*d).text, 0, length(d), true)
+}
+
+export fn selection(d: &Document) -> Selection { (*d).current.selection }
+
+export fn select(d: &mut Document, anchor: usize, cursor: usize) -> bool {
+    if (!boundary(&*d, anchor) || !boundary(&*d, cursor)) { return false; }
+    (*d).current.selection = Selection { anchor: anchor, cursor: cursor };
+    (*d).typing = Option::None;
+    true
+}
+
+export fn revision(d: &Document) -> u64 { (*d).revision }
+export fn last_change(d: &Document) -> Change { (*d).change }
+export fn modified(d: &Document) -> bool { (*d).current.version != (*d).saved }
+
+export fn mark_saved(d: &mut Document) -> void {
+    (*d).saved = (*d).current.version;
+    (*d).typing = Option::None;
+}
+
+export fn can_undo(d: &Document) -> bool { len(&(*d).undo[..]) != 0 }
+export fn can_redo(d: &Document) -> bool { len(&(*d).redo[..]) != 0 }
+
+fn byte_count(lines: &[tree::Line]) -> usize {
+    let @total = len(lines) - 1;
+    for (item in lines) { total += len(&(*item).text[..]); }
+    total
+}
+
+// Keep unchanged prefixes and suffixes out of the undo log. The tree owns
+// the new full paragraphs and the inverse step owns only displaced bytes.
+fn splice(d: &mut Document, first: usize, end: usize, @lines: Array<tree::Line>,
+    before: State, after: State) -> Step {
+    let a = position(&*d, first);
+    let b = position(&*d, end);
+    let left = first - a.start;
+    let right = end - b.start;
+    let inserted = byte_count(&lines[..]);
+    let last = len(&lines[..]) - 1;
+    let @prefix = line(&text(&*d, a)[..left], lines[0].ending);
+    bytes::append(&mut prefix.text, &lines[0].text[..]);
+    lines[0] = move prefix;
+    bytes::append(&mut lines[last].text, &text(&*d, b)[right..]);
+    lines[last].ending = (*tree::line(&(*d).text, b)).ending;
+    let @old = tree::exchange(&mut (*d).text, a.row, b.row - a.row + 1, move lines);
+    let tail = b.row - a.row;
+    let stop = line(&old[tail].text[..right], old[tail].ending);
+    old[tail] = move stop;
+    let start = line(&old[0].text[left..], old[0].ending);
+    old[0] = move start;
+    (*d).revision += 1;
+    (*d).change = Change { start: first, removed: end - first, inserted: inserted };
+    (*d).current = after;
+    Step { start: first, stop: first + inserted, restore: move old, before: after, after: before }
+}
+
+fn same(d: &Document, first: usize, end: usize, lines: &[tree::Line]) -> bool {
+    if (end - first != byte_count(lines)) { return false; }
+    let a = position(d, first);
+    let b = position(d, end);
+    if (len(lines) != b.row - a.row + 1) { return false; }
+    for (i in 0..len(lines)) {
+        let existing = paragraph(d, a.row + i);
+        let lo = if (i == 0) { first - a.start } else { 0 };
+        let hi = if (a.row+i == b.row) { end - b.start } else { len(existing) };
+        if (!bytes::equal(&existing[lo..hi], &lines[i].text[..])) { return false; }
+    }
+    true
+}
+
+fn coalesce(d: &Document, time: Option<u64>, first: usize) -> bool {
+    let n = len(&(*d).undo[..]);
+    if (n == 0 || (*d).undo[n-1].stop != first) { return false; }
+    match (((*d).typing, time)) {
+        (Option::Some(prev), Option::Some(now)) => now >= prev && now - prev <= 750,
+        _ => false,
+    }
+}
+
+fn edit(d: &mut Document, first: usize, end: usize, insertion: &[u8], time: Option<u64>) -> bool {
+    if (first > end || !boundary(&*d, first) || !boundary(&*d, end)) { return false; }
+    let lines = match (parse(insertion, Option::Some((*d).ending))) {
+        Result::Ok(lines) => move lines,
+        _ => { return false; },
+    };
+    let stop = first + byte_count(&lines[..]);
+    if (same(&*d, first, end, &lines[..])) {
+        (*d).current.selection = caret(stop);
+        (*d).typing = Option::None;
+        return false;
+    }
+    let typing = if (first == end && len(&lines[..]) == 1) { time } else { Option::None };
+    let merge = coalesce(&*d, typing, first);
+    let before = (*d).current;
+    let after = State { selection: caret(stop), version: (*d).revision + 1 };
+    let step = splice(&mut *d, first, end, move lines, before, after);
+    clear(&mut (*d).redo);
+    let n = len(&(*d).undo[..]);
+    if (merge) {
+        (*d).undo[n-1].stop = stop;
+        (*d).undo[n-1].before = after;
+    } else {
+        if (n == 256) { let _ = remove(&mut (*d).undo, 0); }
+        push(&mut (*d).undo, move step);
+    }
+    (*d).typing = typing;
+    true
+}
+
+export fn replace(d: &mut Document, first: usize, end: usize, insertion: &[u8]) -> bool {
+    edit(move d, first, end, insertion, Option::None)
+}
+
+export fn type_text(d: &mut Document, data: &[u8], time_ms: u64) -> bool {
+    let s = selection(&*d);
+    let (a, b) = if (s.anchor <= s.cursor) { (s.anchor, s.cursor) } else { (s.cursor, s.anchor) };
+    edit(move d, a, b, data, Option::Some(time_ms))
+}
+
+fn replay(d: &mut Document, step: Step) -> Step {
+    (*d).typing = Option::None;
+    splice(move d, step.start, step.stop, move step.restore, step.before, step.after)
+}
+
+export fn undo(d: &mut Document) -> bool {
+    let n = len(&(*d).undo[..]);
+    if (n == 0) { return false; }
+    let step = remove(&mut (*d).undo, n - 1);
+    let inverse = replay(&mut *d, move step);
+    push(&mut (*d).redo, move inverse);
+    true
+}
+
+export fn redo(d: &mut Document) -> bool {
+    let n = len(&(*d).redo[..]);
+    if (n == 0) { return false; }
+    let step = remove(&mut (*d).redo, n - 1);
+    let inverse = replay(&mut *d, move step);
+    push(&mut (*d).undo, move inverse);
+    true
+}
+
+export fn reset_heights(d: &mut Document, estimate: f64) -> void {
+    if (!(estimate > 0.0) || !math::is_finite(estimate * (count(&*d) as f64))) { abort(); }
+    (*d).layout.estimate = estimate;
+    tree::reset(&mut (*d).text, estimate);
+}
+
+export fn configure(d: &mut Document, width: f64, size: f64, flags: u32, estimate: f64) -> void {
+    let prev = (*d).layout;
+    if (prev.width == width && prev.size == size && prev.flags == flags && prev.estimate == estimate) { return; }
+    (*d).layout = Layout { width: width, size: size, flags: flags, estimate: estimate };
+    reset_heights(move d, estimate);
+}
+
+export fn top(d: &Document, i: usize) -> f64 {
+    if (i == count(d)) { tree::extent(&(*d).text) } else { row(d, i).top }
+}
+
+export fn height(d: &Document, i: usize) -> f64 {
+    tree::height(&(*d).text, row(d, i))
+}
+
+export fn measured(d: &Document, i: usize) -> bool {
+    tree::measured(&(*d).text, row(d, i))
+}
+
+export fn set_height(d: &mut Document, i: usize, h: f64) -> void {
+    if (i >= count(&*d) || !(h > 0.0) || !math::is_finite(h + tree::extent(&(*d).text))) { return; }
+    tree::set_height(&mut (*d).text, i, h);
+}
+
+export fn at_y(d: &Document, y: f64) -> usize {
+    tree::seek(&(*d).text, tree::Target::Y(y)).row
+}
+
+// Stream a literal match across paragraphs. Partial matches survive hard
+// breaks without allocating a flat copy of the document.
+fn advance(needle: &[u8], prefixes: &[usize], @matched: usize, byte: u8) -> usize {
+    while (matched > 0 && needle[matched] != byte) { matched = prefixes[matched-1]; }
+    if (needle[matched] == byte) { matched + 1 } else { matched }
+}
+
+export fn find(d: &Document, needle: &[u8], from: usize) -> Option<Selection> {
+    if (len(needle) == 0 || !boundary(d, from)) { return Option::None; }
+    match (utf8::validate(needle)) { Result::Err(_) => { return Option::None; }, _ => {}, }
+    let @prefixes: Array<usize> = [0];
+    for (i in 1..len(needle)) {
+        let n = advance(needle, &prefixes[..], prefixes[i-1], needle[i]);
+        push(&mut prefixes, n);
+    }
+    let p = position(d, from);
+    let @matched: usize = 0;
+    let @stop = from;
+    for (i in p.row..count(d)) {
+        let data = paragraph(d, i);
+        let first = if (i == p.row) { from - p.start } else { 0 };
+        let limit = if (i + 1 == count(d)) { len(data) } else { len(data) + 1 };
+        for (j in first..limit) {
+            let byte: u8 = if (j < len(data)) { data[j] } else { 10 };
+            matched = advance(needle, &prefixes[..], matched, byte);
+            stop += 1;
+            if (matched == len(needle)) {
+                return Option::Some(Selection { anchor: stop - matched, cursor: stop });
+            }
+        }
+    }
+    Option::None
+}

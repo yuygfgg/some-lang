@@ -1,0 +1,15 @@
+manifest_version = 1
+
+[package]
+name = "gui_editor"
+kind = "project"
+
+[dependencies.view]
+path = "../../packages/view"
+
+[project]
+default = "editor"
+
+[project.entries]
+editor = "main.lang"
+paragraphs = "paragraphs.lang"

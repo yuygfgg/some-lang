@@ -1,0 +1,45 @@
+import ./frame as f;
+import ./geometry as g;
+import ./layout as l;
+
+export struct Step { handle: u64; x: f64; y: f64; }
+
+fn offset(value: f64, limit: f64, start: f64, size: f64, extent: f64) -> f64 {
+    let end = start + size;
+    // A large focusable group can span several screens. If any portion is
+    // visible, keep that portion under the user's pointer.
+    if (size >= extent && start < extent && end > 0.0) { return value; }
+    let delta = if (size >= extent) { if (end <= 0.0) { end - extent } else { start } }
+        else if (start < 0.0) { start } else if (end > extent) { end - extent } else { 0.0 };
+    let target = value + delta;
+    if (target < 0.0) { 0.0 } else if (target > limit) { limit } else { target }
+}
+
+// Walk from the control to the window. Each viewport moves the target
+// inside its own padded area before the next ancestor measures that target.
+// Do not scroll anything when a fixed clip would still hide the control.
+export fn path(frame: &f::Snapshot, at: usize) -> Option<Array<Step>> {
+    let @steps = array::<Step>();
+    let @target = (*frame).places[at].bounds;
+    let @parent = (*frame).specs[at].parent;
+    while (parent >= 0) {
+        let i = parent as usize;
+        let spec = &(*frame).specs[i];
+        let place = (*frame).places[i];
+        if (place.max_scroll > 0.0 || place.max_scroll_x > 0.0) {
+            let area = g::inset(place.bounds, (*spec).padding);
+            let x = offset(place.scroll_x, place.max_scroll_x, target.x - area.x, target.w, area.w);
+            let y = offset(place.scroll_y, place.max_scroll, target.y - area.y, target.h, area.h);
+            if (x != place.scroll_x || y != place.scroll_y) {
+                push(&mut steps, Step { handle: (*frame).handles[i], x: x, y: y });
+                target.x += place.scroll_x - x;
+                target.y += place.scroll_y - y;
+            }
+        }
+        if ((*spec).clip) { target = l::intersect(target, place.bounds); }
+        parent = (*spec).parent;
+    }
+    let visible = l::intersect(target, (*frame).viewport);
+    if (visible.w <= 0.0 || visible.h <= 0.0) { Option::None }
+    else { Option::Some(move steps) }
+}

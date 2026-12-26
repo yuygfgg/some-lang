@@ -1,0 +1,40 @@
+import view;
+import ../core/tree as t;
+import ../core/actions as a;
+
+enum Local { Pick(Box<i64>) }
+enum App { File(Local) }
+fn inject(x: Local) -> App { App::File(move x) }
+gen buttons(ids: &[i64]) -> View<Local> {
+    for (id in ids) {
+        yield button("Open").key(*id).on_press(Local::Pick(boxed(*id))).into_view();
+    }
+}
+fn picker(ids: &[i64]) -> View<App> {
+    column(buttons(ids)).into_view().map(inject)
+}
+fn main() -> void {
+    let @tree = t::empty();
+    let ids = [7, 9];
+    let v = picker(&ids[..]);
+    let _ = match (t::reconcile(&mut tree, move v, light_theme())) {
+        Result::Ok(items) => move items, Result::Err(_) => abort(),
+    };
+    let id = tree.nodes[1].id;
+    tree.nodes[1].state.scroll_y = 5.0;
+    let dup = [9, 9];
+    match (t::reconcile(&mut tree, picker(&dup[..]), light_theme())) {
+        Result::Err(t::BuildError::DuplicateKey(9)) => {},
+        _ => abort(),
+    }
+    if (tree.nodes[1].id != id || tree.nodes[1].state.scroll_y != 5.0) { abort(); }
+    let swapped = [9, 7];
+    let @bindings = match (t::reconcile(&mut tree, picker(&swapped[..]), dark_theme())) {
+        Result::Ok(items) => move items, Result::Err(_) => abort(),
+    };
+    if (tree.nodes[2].id != id || tree.nodes[2].state.scroll_y != 5.0) { abort(); }
+    match (a::dispatch(&mut bindings[..], 1, Signal::Press)) {
+        Option::Some(App::File(Local::Pick(value))) => { if (unbox(move value) != 7) { abort(); } },
+        _ => abort(),
+    }
+}

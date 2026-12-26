@@ -106,6 +106,82 @@ pub(crate) fn overlapping(
 }
 
 impl Registry {
+    /// Check which result variables require an expected type. Skip the
+    /// receiver only when it forwards a constructor that still needs one.
+    pub(super) fn needs_result_context(&self, f: &FnDef, open_input: Option<usize>) -> bool {
+        let needs_hint = |function: &FnDef| {
+            if function.generics.is_empty() {
+                return false;
+            }
+            let mut inputs = BTreeSet::new();
+            for (i, param) in function.params.iter().enumerate() {
+                if Some(i) != open_input {
+                    names_in(&param.ty, &mut inputs);
+                }
+            }
+            if function.generics.iter().any(|p| !p.bounds.is_empty())
+                && self
+                    .extend_determined(&function.generics, &mut inputs)
+                    .is_err()
+            {
+                return false;
+            }
+            let mut result = BTreeSet::new();
+            names_in(&function.result, &mut result);
+            function
+                .generics
+                .iter()
+                .any(|p| result.contains(&p.name) && !inputs.contains(&p.name))
+        };
+        // An implementation can fix a result that the operation leaves open.
+        // Keep the receiver first if any implementation can supply a type.
+        if self.operations.contains_key(&f.name) {
+            return self.impls.get(&f.name).is_some_and(|impls| {
+                !impls.is_empty() && impls.iter().all(|imp| needs_hint(&imp.function))
+            });
+        }
+        needs_hint(f)
+    }
+
+    /// An open constructor still constrains the receiver's nominal type.
+    /// Only supply a hint when all matching heads agree on a complete type.
+    pub(super) fn receiver_hint(
+        &self,
+        op: &FnDef,
+        known: &Bindings,
+        producer: &FnDef,
+    ) -> Option<Type> {
+        let mut hint = None;
+        for imp in self.impls.get(&op.name)? {
+            let receiver = &imp.head[0];
+            if !overlapping(
+                receiver,
+                &imp.function.generics,
+                &producer.result,
+                &producer.generics,
+            ) {
+                continue;
+            }
+            let mut env = Bindings::new();
+            if !imp.head.iter().zip(&op.generics).all(|(pattern, param)| {
+                known
+                    .get(&param.name)
+                    .is_none_or(|ty| match_type(pattern, ty, &imp.vars, &mut env))
+            }) {
+                continue;
+            }
+            if super::expressions::unbound(receiver, &imp.vars, &env) {
+                return None;
+            }
+            let ty = substitute(receiver, &env);
+            if hint.as_ref().is_some_and(|prior| !same_type(prior, &ty)) {
+                return None;
+            }
+            hint = Some(ty);
+        }
+        hint
+    }
+
     fn register_frame_step(&mut self, decl: &ImplDef) -> Result<(), Diagnostic> {
         let op = path_name(&decl.interface);
         let TypeKind::Reference { target: frame, .. } = &decl.function.params[0].ty.kind else {

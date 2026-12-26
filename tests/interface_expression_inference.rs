@@ -363,3 +363,217 @@ fn nested_selectors_pass_callback_types_to_a_constructor_that_clones() {
         b"5",
     );
 }
+
+#[test]
+fn an_open_selector_result_disambiguates_interface_receivers() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        struct Image {}
+        struct View<M> { value: Option<M>; }
+        struct Button<M> { id: i64; value: Option<M>; }
+        fn image() -> Image { Image {} }
+        fn view<M>(x: Image) -> View<M> = .into_view {
+            View { value: Option::None }
+        }
+        interface<C, M> fn button(c: C) -> Button<M>;
+        impl<M> button(c: &[u8]) -> Button<M> {
+            Button { id: 1, value: Option::None }
+        }
+        impl<M> button(c: View<M>) -> Button<M> {
+            Button { id: 2, value: move c.value }
+        }
+        fn bind<M>(@b: Button<M>, m: M) -> Button<M> = .on_press {
+            b.value = Option::Some(move m);
+            move b
+        }
+        fn main() -> void {
+            let b = button(image().into_view()).on_press(boxed(7));
+            out::write_i64(b.id);
+            out::write_i64(button("Open").on_press(9).id);
+        }
+        "#,
+        b"21",
+    );
+}
+
+#[test]
+fn an_open_receiver_does_not_choose_between_same_head_specializations() {
+    let source = r#"
+        struct Image {}
+        struct View<T> { value: Option<T>; }
+        fn view<T>(i: Image) -> View<T> = .into_view { View { value: Option::None } }
+        interface<C> fn pick(c: C) -> i64;
+        impl pick(c: View<i64>) -> i64 { 1 }
+        impl pick(c: View<bool>) -> i64 { 2 }
+        fn main() -> void { let _ = pick(Image {}.into_view()); }
+    "#;
+    let errors = compile_source("ambiguous.lang", source).unwrap_err();
+    assert!(errors.iter().any(|e| e.message.contains("ambiguous impl")));
+}
+
+#[test]
+fn modifiers_preserving_a_bounded_receiver_forward_its_open_head() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        struct Builder<M> { width: i64; message: Option<M>; }
+        interface<C, M> fn make(content: C) -> Builder<M>;
+        impl<M> make(content: &[u8]) -> Builder<M> {
+            Builder { width: 0, message: Option::None }
+        }
+        interface<W> fn size(w: &mut W) -> &mut i64;
+        impl<M> size(w: &mut Builder<M>) { &mut (*w).width }
+        fn width<W: size>(@w: W, n: i64) -> W = .width { *size(&mut w) = n; move w }
+        fn bind<M>(@b: Builder<M>, m: M) -> Builder<M> = .bind {
+            b.message = Option::Some(move m);
+            move b
+        }
+        fn main() -> void {
+            let b = make("open").width(7).width(9).bind(boxed(1));
+            out::write_i64(b.width);
+        }
+        "#,
+        b"9",
+    );
+}
+
+#[test]
+fn callback_results_constrain_open_modifiers_without_reordering_evaluation() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        enum Msg { Edit(i64, i64) }
+        struct Field<M> { n: i64; event: Option<M>; }
+        struct View<M> { event: Option<M>; }
+        fn field<M>() -> Field<M> { Field { n: 0, event: Option::None } }
+        interface<W> fn slot(w: &mut W) -> &mut i64;
+        impl<M> slot(w: &mut Field<M>) { &mut (*w).n }
+        fn set<W: slot>(@w: W, n: i64) -> W = .set { *slot(&mut w) = n; move w }
+        fn listen<M>(@w: Field<M>, f: fn(i64) -> M) -> Field<M> = .on_input {
+            w.event = Option::Some(f(w.n));
+            move w
+        }
+        fn finish<M>(w: Field<M>) -> View<M> = .into_view { View { event: move w.event } }
+        fn empty_message<M>(n: i64) -> Option<M> { Option::None }
+        fn trace(n: i64) -> i64 { out::write_i64(n); n }
+        fn show(v: View<Msg>) -> void {
+            match (move v.event) {
+                Option::Some(Msg::Edit(id, n)) => { out::write_i64(id); out::write_i64(n); },
+                Option::None => abort(),
+            }
+        }
+        fn main() -> void {
+            let a = field().set(trace(4)).set(trace(6))
+                .on_input(|n| with (id = trace(8)) Msg::Edit(id, n)).into_view();
+            let b = field().set(3).on_input((|n| Msg::Edit(1, n))).set(9).into_view();
+            let c = listen(set(field(), 2), |n| Msg::Edit(7, n)).into_view();
+            let d = field().set(4).on_input(empty_message::<Msg>).into_view();
+            let e = listen(set(field(), 5), empty_message::<Msg>);
+            drop d;
+            drop e;
+            show(move a);
+            show(move b);
+            show(move c);
+        }
+        "#,
+        b"468861372",
+    );
+}
+
+#[test]
+fn ordinary_arguments_can_supply_callback_inputs_before_the_receiver_is_complete() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        struct Item<M> { event: Option<M>; }
+        interface<W> fn touch(w: &W) -> void;
+        impl<M> touch(w: &Item<M>) {}
+        fn item<M>() -> Item<M> { Item { event: Option::None } }
+        fn mark<W: touch>(w: W) -> W = .mark { touch(&w); move w }
+        fn attach<M, T>(@w: Item<M>, value: T, f: fn(T) -> M) -> Item<M> = .attach {
+            w.event = Option::Some(f(move value));
+            move w
+        }
+        fn map<M>(w: Item<M>, f: fn(M) -> M) -> Item<M> = .map {
+            match (move w.event) {
+                Option::Some(x) => Item { event: Option::Some(f(move x)) },
+                Option::None => item(),
+            }
+        }
+        fn main() -> void {
+            let a = item().mark().attach(4, |n| n + 1);
+            out::write_i64(match (move a.event) { Option::Some(n) => n, _ => abort() });
+            let b = item().mark().map(|n: i64| n + 1);
+            let _: Item<i64> = move b;
+        }
+        "#,
+        b"5",
+    );
+}
+
+#[test]
+fn known_callback_inputs_specialize_function_items_in_either_order() {
+    let source = r#"
+        import /fmt/raw as out;
+        struct Item<M> { event: Option<M>; }
+        interface<W> fn touch(w: &W) -> void;
+        impl<M> touch(w: &Item<M>) {}
+        fn item<M>() -> Item<M> { Item { event: Option::None } }
+        fn mark<W: touch>(w: W) -> W = .mark { touch(&w); move w }
+        fn listen<M>(@w: Item<M>, f: fn(i64) -> M) -> Item<M> = .listen {
+            w.event = Option::Some(f(7));
+            move w
+        }
+        fn ident<T>(x: T) -> T { move x }
+        interface<C -> M> fn read(c: &C) -> M;
+        impl read<bool>(c: &i64) { *c == 7 }
+        fn derived<C: read<M>, M>(x: C) -> M { read(&x) }
+        fn main() -> void {
+            let a = item().mark().listen(ident);
+            let b = item().listen(ident).mark();
+            let c = item().mark().listen(derived);
+            out::write_i64(match (move a.event) { Option::Some(n) => n, _ => abort() });
+            out::write_i64(match (move b.event) { Option::Some(n) => n, _ => abort() });
+            match (move c.event) { Option::Some(true) => {}, _ => abort() }
+        }
+    "#;
+    run(source, b"77");
+    let invalid = source.replace("ident<T>", "ident<T: read<i64>>");
+    let errors = compile_source("invalid_callback.lang", &invalid).unwrap_err();
+    assert!(errors
+        .iter()
+        .any(|error| error.message.contains("no matching impl")));
+}
+
+#[test]
+fn a_concrete_receiver_still_constrains_a_callback_result() {
+    run(
+        r#"
+        struct Item<M> { value: M; }
+        interface<W> fn touch(w: &W) -> void;
+        impl<M> touch(w: &Item<M>) {}
+        fn item<M>(value: M) -> Item<M> { Item { value: move value } }
+        fn mark<W: touch>(w: W) -> W = .mark { touch(&w); move w }
+        fn listen<M>(w: Item<M>, f: fn(i64) -> M) -> Item<M> = .listen { move w }
+        fn missing<M: Clone>() -> M { abort() }
+        interface<C, M> fn build_item(c: &C) -> Item<M>;
+        impl build_item<u8>(c: &i64) { item(3 as u8) }
+        interface<C -> M> fn read_item(c: &C) -> M;
+        impl read_item<u8>(c: &i64) { 4 }
+        fn derived<C: read_item<M>, M>(c: &C) -> Item<M> { item(read_item(c)) }
+        fn main() -> void {
+            let a = item(4 as u8).mark().listen(|n| 7);
+            let b = item(5 as u8).listen(|n| missing());
+            let seed = 0;
+            let c = build_item(&seed).mark().listen(|n| 8);
+            let d = derived(&seed).mark().listen(|n| 9);
+            let _: Item<u8> = move a;
+            let _: Item<u8> = move b;
+            let _: Item<u8> = move c;
+            let _: Item<u8> = move d;
+        }
+        "#,
+        b"",
+    );
+}

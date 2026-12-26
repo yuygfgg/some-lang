@@ -1,0 +1,68 @@
+import view;
+import view/headless as h;
+import view/platform as p;
+import /unwrap;
+
+enum Msg { Open, Close, Pick(i64), Under, Appearance }
+struct Model { open: bool; chosen: i64; dismissed: i64; dark: bool; }
+
+fn boot() -> Model { Model { open: false, chosen: 0, dismissed: 0, dark: false } }
+
+fn observe(m: &Model, e: &p::Event) -> Option<Msg> {
+    if ((*m).open && (*e).input.kind == 15) { return Option::Some(Msg::Appearance); }
+    Option::None
+}
+
+fn update(m: &mut Model, message: Msg) -> void {
+    match (message) {
+        Msg::Open => { (*m).open = true; },
+        Msg::Close => { (*m).open = false; (*m).dismissed += 1; },
+        Msg::Pick(i) => { (*m).chosen = i; (*m).open = false; },
+        Msg::Under => abort(),
+        Msg::Appearance => { (*m).dark = true; },
+    }
+}
+
+fn menu(open: bool) -> View<Msg> {
+    let anchor = button("Menu").on_press(Msg::Open).width(80).height(34).into_view();
+    if (!open) { return stack([move anchor]).into_view(); }
+    let popup = column([
+        button("First").on_press(Msg::Pick(1)).width(192).height(42).into_view(),
+        button("Second").on_press(Msg::Pick(2)).width(192).height(42).into_view(),
+    ]).padding(8).into_view();
+    popover(move anchor, move popup).on_dismiss(Msg::Close).into_view()
+}
+
+fn screen(m: &Model) -> View<Msg> {
+    let @t = if ((*m).dark) { dark_theme() } else { light_theme() };
+    if ((*m).dark) { t.font_size = 20.0; }
+    stack([
+        button("Under").on_press(Msg::Under).width(layout::Length::Fill)
+            .height(layout::Length::Fill).into_view(),
+        scrollable(menu((*m).open)).theme(t).width(80).height(34).into_view(),
+    ]).into_view()
+}
+
+fn main() -> void {
+    let b = h::backend([
+        h::pointer(4, 30.0, 16.0), h::pointer(5, 30.0, 16.0),
+        // The popup is wider and taller than the clipped scroll port.
+        h::pointer(4, 164.0, 107.0), h::pointer(5, 164.0, 107.0),
+        h::key(7, 2, 0), h::key(8, 2, 0),
+        h::key(7, 4, 0),
+        h::key(7, 2, 0), h::key(8, 2, 0),
+        // Outside press closes the popup without pressing the lower button.
+        h::pointer(4, 324.0, 184.0), h::pointer(5, 324.0, 184.0),
+    ]);
+    let model = application(boot, update, screen).size(360, 230).run_model(&b).unwrap();
+    if (model.open || model.chosen != 2 || model.dismissed != 2) { abort(); }
+    let last = h::last_scene(&b);
+    if (len(&last.nodes[..]) != 2 || (last.nodes[1].flags & 1) == 0) { abort(); }
+    let keys = h::backend([
+        h::key(7, 1, 1), h::key(7, 2, 0), h::key(8, 2, 0),
+        // Change the local theme and text metrics while Second has focus.
+        h::key(7, 1, 1), p::event(15), h::key(7, 2, 0), h::key(8, 2, 0),
+    ]);
+    let by_key = application(boot, update, screen).on_event(observe).size(360, 230).run_model(&keys).unwrap();
+    if (!by_key.dark || by_key.chosen != 2 || by_key.open) { abort(); }
+}

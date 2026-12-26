@@ -1,0 +1,82 @@
+import view;
+import view/platform as p;
+import /bytes as bytes;
+import /math as math;
+
+export fn tile_radius() -> f64 { 12.0 }
+
+export fn rgb(color: u32) -> [u8; 7] {
+    let digits = "0123456789ABCDEF";
+    let @name: [u8; 7] = [35, 0, 0, 0, 0, 0, 0];
+    for (i in 0..6) {
+        let shift = (5 - i) * 4;
+        name[i + 1] = digits[((color >> (shift as u32)) & 15) as usize];
+    }
+    name
+}
+
+fn linear(channel: u32) -> f64 {
+    let value = (channel as f64) / 255.0;
+    if (value <= 0.04045) { value / 12.92 }
+    else { math::pow((value + 0.055) / 1.055, 2.4) }
+}
+
+fn ink(color: u32) -> u32 {
+    let light = 0.2126 * linear((color >> 16) & 255)
+        + 0.7152 * linear((color >> 8) & 255) + 0.0722 * linear(color & 255);
+    if (light > 0.19) { 0xff0c1022 } else { 0xffffffff }
+}
+
+fn shape(scene: &mut p::Scene, rect: p::Rect, fill: u32, radius: f64, stroke: f64) -> void {
+    let @cmd = p::draw(if (stroke > 0.0) { 2 } else { 1 }, rect, fill);
+    cmd.radius = radius;
+    cmd.size = stroke;
+    push(&mut (*scene).commands, cmd);
+}
+
+fn label(scene: &mut p::Scene, r: p::Rect, color: u32, foreground: u32) -> void {
+    let name = rgb(color);
+    let offset = len(&(*scene).bytes[..]);
+    bytes::append(&mut (*scene).bytes, &name[..]);
+    let @cmd = p::draw(3, p::rect(r.x + 12.0, r.y + r.h - 28.0, r.w - 18.0, 20.0), foreground);
+    cmd.offset = offset;
+    cmd.length = len(&name[..]);
+    cmd.size = 13.0;
+    cmd.flags = 9;
+    push(&mut (*scene).commands, cmd);
+}
+
+fn tick(scene: &mut p::Scene, x: f64, y: f64, foreground: u32, fill: u32) -> void {
+    shape(scene, p::rect(x, y, 18.0, 18.0), foreground, 9.0, 0.0);
+    let @first = p::draw(7, p::rect(x + 4.75, y + 9.25, 3.0, 3.0), fill);
+    first.size = 2.0;
+    let @second = p::draw(7, p::rect(x + 7.75, y + 12.25, 5.5, -6.0), fill);
+    second.size = 2.0;
+    push(&mut (*scene).commands, first);
+    push(&mut (*scene).commands, second);
+}
+
+export struct Mark { selected: bool; ring: bool; lifted: bool; }
+
+export fn tile(scene: &mut p::Scene, r: p::Rect, color: u32, t: &Theme, mark: Mark) -> void {
+    if (mark.ring) {
+        shape(scene, p::rect(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0), (*t).focus, tile_radius() + 3.0, 2.0);
+    }
+    if (mark.lifted) {
+        shape(scene, r, (*t).outline, tile_radius(), 1.5);
+        return;
+    }
+    shape(scene, r, color, tile_radius(), 0.0);
+    shape(scene, r, 0x100a1030, tile_radius(), 1.0);
+    let foreground = ink(color);
+    if (r.w >= 82.0 && r.h >= 32.0) { label(scene, r, color, foreground); }
+    if (r.w >= 50.0 && r.h >= 60.0) {
+        let grip = (foreground & 0xffffff) | 0x85000000;
+        for (i in 0..6) {
+            let x = r.x + r.w - 18.0 + ((i % 2) as f64) * 4.5;
+            let y = r.y + 12.0 + ((i / 2) as f64) * 4.5;
+            shape(scene, p::rect(x, y, 2.5, 2.5), grip, 1.25, 0.0);
+        }
+        if (mark.selected) { tick(scene, r.x + 10.0, r.y + 10.0, foreground, color); }
+    }
+}

@@ -25,6 +25,8 @@ mod proofs;
 struct Module {
     names: BTreeMap<String, Vec<Symbol>>,
     aliases: BTreeMap<String, FileId>,
+    // A public signature can use an alias that callers cannot name.
+    private_aliases: BTreeMap<String, FileId>,
     // This module, then the modules whose exports it exposes without an alias.
     visible: Vec<FileId>,
 }
@@ -96,6 +98,7 @@ pub struct Index {
     /// Symbols remain bound to their prelude interfaces even if a local name shadows one.
     operators: BTreeMap<Operator, (FileId, String)>,
     pub references: References,
+    call_receivers: BTreeMap<Span, (FileId, String)>,
     imports: Vec<(Span, FileId)>,
     pub proofs: proofs::Scopes,
 }
@@ -135,15 +138,21 @@ impl Index {
                 let (Some(alias), Some(name_span)) = (&import.alias, import.alias_span) else {
                     continue;
                 };
-                if alias.starts_with('<') || (id != report.entry && !import.exported) {
+                if alias.starts_with('<') {
                     continue;
                 }
-                if let Some(target) = report
+                let target = report
                     .imports
                     .get(&id)
                     .and_then(|edges| edges.get(i))
-                    .filter(|t| t.is_valid())
-                {
+                    .filter(|t| t.is_valid());
+                if id != report.entry && !import.exported {
+                    if let Some(target) = target {
+                        module.private_aliases.insert(alias.clone(), *target);
+                    }
+                    continue;
+                }
+                if let Some(target) = target {
                     module.aliases.insert(alias.clone(), *target);
                 }
                 let mut symbol = Symbol::new(
@@ -188,15 +197,27 @@ impl Index {
             .collect();
         // Transformations may append or reorder declarations and imports.
         imports.sort_by_key(|(span, _)| span.end);
-        Self {
+        let mut index = Self {
             entry: report.entry,
             builtins: builtins(report),
             operators,
             modules,
             references,
+            call_receivers: BTreeMap::new(),
             imports,
             proofs: proofs::Scopes::new(report),
+        };
+        // Calls are in postorder. Each selector can use the preceding result
+        // without tracing the chain again, even in an unfinished expression.
+        for call in &index.references.calls {
+            let Some((end, callee)) = call.receiver(&report.tokens) else {
+                continue;
+            };
+            if let Some((module, name)) = index.call_result(&report.tokens, callee) {
+                index.call_receivers.insert(end, (module, name.to_owned()));
+            }
         }
+        index
     }
 
     pub fn import_at(&self, offset: u32) -> Option<FileId> {
@@ -310,13 +331,7 @@ impl Index {
             return self.marker_candidates(at, name);
         }
         let proof = self.proofs.contains(at);
-        let mut end = before.len();
-        while end >= 2
-            && before[end - 1].kind == TokenKind::ColonColon
-            && before[end - 2].kind.is_ident()
-        {
-            end -= 2;
-        }
+        let end = qualifier_start(before);
         let mut root = self.entry;
         let mut names = Vec::new();
         let mut qualifiers = before[end..].iter().step_by(2).peekable();
@@ -399,20 +414,39 @@ impl Index {
         members
     }
 
+    fn call_result(&self, tokens: &[Token], callee: usize) -> Option<(FileId, &str)> {
+        let symbol = self.resolve(tokens, callee)?;
+        if symbol.returns_receiver {
+            let dot = qualifier_start(&tokens[..callee]).checked_sub(1)?;
+            return self.receiver(&tokens[..dot]);
+        }
+        match symbol.kind {
+            Kind::Function | Kind::Method | Kind::Interface => self.symbol_type(symbol),
+            _ => None,
+        }
+    }
+
     fn receiver(&self, before: &[Token]) -> Option<(FileId, &str)> {
         let token = before.last()?;
         let name = match &token.kind {
             TokenKind::Ident(name) => name,
-            TokenKind::RParen => self
-                .references
-                .receivers
-                .get(&Span::empty(token.span.file, token.span.end))?,
+            TokenKind::RParen => {
+                let end = Span::empty(token.span.file, token.span.end);
+                if let Some((file, name)) = self.call_receivers.get(&end) {
+                    return Some((*file, name));
+                }
+                self.references.receivers.get(&end)?
+            }
             _ => return None,
         };
         let binding = self
             .candidates(&[], token.span.start, Some(name))
             .into_iter()
             .next()?;
+        self.symbol_type(binding)
+    }
+
+    fn symbol_type<'a>(&self, binding: &'a Symbol) -> Option<(FileId, &'a str)> {
         if let Some((module, name)) = &binding.nominal {
             return Some((*module, name));
         }
@@ -427,9 +461,27 @@ impl Index {
             .split("::")
             .filter(|s| !s.is_empty())
             .map(str::trim);
-        let file = path.try_fold(self.entry, |root, alias| self.alias(root, alias))?;
+        let file = path.try_fold(binding.module, |root, alias| {
+            if root == binding.module {
+                if let Some(target) = self.modules.get(&root)?.private_aliases.get(alias) {
+                    return Some(*target);
+                }
+            }
+            self.alias(root, alias)
+        })?;
         Some((file, name.trim()))
     }
+}
+
+fn qualifier_start(before: &[Token]) -> usize {
+    let mut end = before.len();
+    while end >= 2
+        && before[end - 1].kind == TokenKind::ColonColon
+        && before[end - 2].kind.is_ident()
+    {
+        end -= 2;
+    }
+    end
 }
 
 fn visible_modules(root: FileId, report: &Report) -> Vec<FileId> {

@@ -1,0 +1,55 @@
+import /unwrap;
+import view;
+import view/headless as h;
+import view/platform as p;
+import ../document as doc;
+import ../editor as editor;
+
+fn pointer(ms: u64, kind: i32, x: f64, y: f64) -> p::Event {
+    let @e = h::pointer(kind, x, y);
+    e.input.time_ms = ms;
+    move e
+}
+
+fn wheel(ms: u64, pixels: f64) -> p::Event {
+    let @e = pointer(ms, 6, 100.0, 220.0);
+    e.input.dy = pixels;
+    move e
+}
+
+// Sample the model when the pointer leaves the window after each edit.
+fn observe(m: &editor::Model, event: &p::Event) -> Option<editor::Msg> {
+    if ((*event).input.kind == 18) {
+        let d = &(*m).document;
+        if (doc::count(d) != 10000 || doc::can_undo(d)) { abort(); }
+        if ((*event).input.time_ms == 40) {
+            if ((*d).selected != 1 || doc::key(d, 1) != 2) { abort(); }
+        } else if ((*d).selected != 2 || (*m).offset != 400.0) { abort(); }
+    }
+    editor::observe(m, event)
+}
+
+fn main() -> void {
+    let @down = h::key(7, 2, 0);
+    down.input.time_ms = 110;
+    let b = h::delayed([
+        // Paragraph 1 still owns the displayed Delete and Add buttons.
+        // Paragraph 2 is selected but has not reached the display.
+        pointer(11, 4, 100.0, 220.0), pointer(12, 5, 100.0, 220.0),
+        pointer(13, 4, 920.0, 590.0), pointer(14, 5, 920.0, 590.0),
+        pointer(15, 4, 920.0, 48.0), pointer(16, 5, 920.0, 48.0),
+        pointer(40, 18, 0.0, 0.0),
+        // Enter cannot activate another action when the focused row leaves.
+        pointer(51, 4, 100.0, 265.0), pointer(52, 5, 100.0, 265.0),
+        wheel(80, 400.0), move down, h::key(8, 2, 0), pointer(120, 18, 0.0, 0.0),
+        // Add a paragraph at the end. A positive wheel delta cannot pull
+        // the longer document back to the previous frame's lower limit.
+        pointer(131, 4, 280.0, 120.0), pointer(132, 5, 280.0, 120.0),
+        pointer(160, 4, 920.0, 48.0), pointer(161, 5, 920.0, 48.0),
+        wheel(162, 8.0),
+    ], 10);
+    let m = editor::app().on_event(observe).run_model(&b).unwrap();
+    let stats = h::stats(&b);
+    if (stats.submitted != stats.presented || m.offset != 459520.0
+        || m.document.selected != 10000 || doc::count(&m.document) != 10001) { abort(); }
+}

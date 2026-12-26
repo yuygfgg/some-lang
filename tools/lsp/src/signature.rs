@@ -7,7 +7,7 @@ use lsp_types::{
 use some_lang::{
     frontend::{
         ast::{CallExpr, ExprKind, LawCall},
-        token::TokenKind,
+        token::{Token, TokenKind},
     },
     ids::Span,
     source::SourceMap,
@@ -60,6 +60,21 @@ impl From<&LawCall> for CallSite {
 }
 
 impl CallSite {
+    /// For `make().field`, identify the closing parenthesis and the callee.
+    pub fn receiver(&self, tokens: &[Token]) -> Option<(Span, usize)> {
+        let next = tokens.partition_point(|token| token.span.start < self.span.end);
+        if tokens.get(next)?.kind != TokenKind::Dot {
+            return None;
+        }
+        let close = tokens.get(next.checked_sub(1)?)?;
+        if close.kind != TokenKind::RParen || close.span.end != self.span.end {
+            return None;
+        }
+        let callee = tokens.partition_point(|token| token.span.start < self.name.start);
+        (tokens.get(callee)?.span == self.name)
+            .then_some((Span::empty(close.span.file, close.span.end), callee))
+    }
+
     pub fn map_to_source(&mut self, sources: &SourceMap) -> bool {
         let name = sources.original_span(self.name);
         // Calls synthesized by a transformation have no editable callee.

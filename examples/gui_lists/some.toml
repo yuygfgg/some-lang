@@ -1,0 +1,11 @@
+manifest_version = 1
+
+[package]
+name = "gui_lists"
+kind = "project"
+
+[dependencies.view]
+path = "../../packages/view"
+
+[project.entries]
+archive = "main.lang"

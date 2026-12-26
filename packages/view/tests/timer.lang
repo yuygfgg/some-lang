@@ -1,0 +1,44 @@
+import view;
+import view/headless as h;
+import view/platform as p;
+import /unwrap;
+
+enum Msg { Start, Stop, Tick(u64) }
+struct Model { watching: bool; ticks: i64; last: u64; }
+
+fn boot() -> Model { Model { watching: true, ticks: 0, last: 0 } }
+fn update(m: &mut Model, message: Msg) -> void {
+    match (message) {
+        Msg::Start => { (*m).watching = true; },
+        Msg::Stop => { (*m).watching = false; },
+        Msg::Tick(t) => { (*m).ticks += 1; (*m).last = t; },
+    }
+}
+
+fn emit(now: u64) -> Msg { Msg::Tick(now) }
+
+fn source(m: &Model) -> Subscription<Msg> {
+    if ((*m).watching) { return every(7, 100, emit); }
+    no_subscription()
+}
+
+fn screen(m: &Model) -> View<Msg> {
+    if ((*m).watching) { return button("Stop").on_press(Msg::Stop).into_view(); }
+    button("Start").on_press(Msg::Start).into_view()
+}
+
+fn at(kind: i32, now: u64) -> p::Event {
+    let @e = h::pointer(kind, 50.0, 20.0);
+    e.input.time_ms = now;
+    move e
+}
+
+fn main() -> void {
+    let b = h::backend([
+        at(4, 210), at(5, 211),
+        at(4, 410), at(5, 411),
+        at(13, 620),
+    ]);
+    let m = application(boot, update, screen).size(100, 40).subscription(source).run_model(&b).unwrap();
+    if (m.ticks != 4 || m.last != 611 || !m.watching) { abort(); }
+}

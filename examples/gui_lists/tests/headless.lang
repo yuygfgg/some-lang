@@ -1,0 +1,80 @@
+import /bytes as bytes;
+import view;
+import view/headless as h;
+import view/platform as p;
+import ../archive as a;
+
+enum Scenario { Wheel, Jump, Drag }
+
+fn script(test: Scenario) -> Array<p::Event> {
+    match (test) {
+        Scenario::Wheel => {
+            let @scroll = h::pointer(6, 138.0, 164.0);
+            scroll.input.dy = 88.0;
+            [move scroll, h::pointer(4, 138.0, 164.0), h::pointer(5, 138.0, 164.0)]
+        },
+        Scenario::Jump => {
+            let @resize = p::event(2);
+            resize.input.width = 400.0;
+            resize.input.height = 390.0;
+            [
+                h::pointer(4, 688.0, 52.0), h::pointer(5, 688.0, 52.0),
+                h::key(7, 13, 2), h::commit("90000"),
+                h::pointer(4, 800.0, 52.0), h::pointer(5, 800.0, 52.0),
+                h::pointer(4, 560.0, 52.0), h::pointer(5, 560.0, 52.0),
+                h::pointer(4, 890.0, 52.0), h::pointer(5, 890.0, 52.0),
+                move resize,
+            ]
+        },
+        Scenario::Drag => [
+            h::pointer(4, 928.0, 155.0), h::pointer(3, 928.0, 630.0), h::pointer(5, 928.0, 630.0),
+        ],
+    }
+}
+
+fn find(scene: &p::Scene, role: i32, label: &[u8]) -> p::Rect {
+    for (item in &(*scene).nodes[..]) {
+        if ((*item).role != role) { continue; }
+        let start = (*item).offset;
+        if (bytes::equal(&(*scene).bytes[start..start + (*item).length], label)) { return (*item).rect; }
+    }
+    abort()
+}
+
+fn verify(test: Scenario, m: &a::Model, scene: &p::Scene) -> void {
+    match (test) {
+        Scenario::Wheel => {
+            if ((*m).selected != 3 || (*m).offset != 88.0) { abort(); }
+            let first = find(scene, 2, "#3  Willow Creek");
+            let last = find(scene, 2, "#13  North Point");
+            let heading = find(scene, 1, "Station");
+            if (first.y != 142.0 || first.h != 44.0 || last.y != 582.0) { abort(); }
+            if (heading.y < 100.0 || heading.y + heading.h > first.y) { abort(); }
+        },
+        Scenario::Jump => {
+            if (!(*m).dark || !(*m).descending || (*m).selected != 90000 || (*m).offset != 440000.0) { abort(); }
+            if ((*m).width != 400.0 || !bytes::equal(&(*m).query[..], "90000")) { abort(); }
+            let first = find(scene, 2, "#90000  Glen Falls");
+            if (first.y != 108.0 || first.w != 360.0) { abort(); }
+        },
+        Scenario::Drag => {
+            if ((*m).offset != 4400000.0 - 484.0) { abort(); }
+            let last = find(scene, 2, "#100000  Glen Falls");
+            if (last.y != 582.0 || last.h != 44.0) { abort(); }
+        },
+    }
+}
+
+fn main() -> void {
+    for (test in [Scenario::Wheel, Scenario::Jump, Scenario::Drag]) {
+        let backend = h::backend(script(test));
+        let model = match (a::app().run_model(&backend)) {
+            Result::Ok(m) => move m,
+            Result::Err(_) => abort(),
+        };
+        let stats = h::stats(&backend);
+        if (stats.presented != stats.submitted || stats.measured < 60 || stats.measured > 2000) { abort(); }
+        let scene = h::last_scene(&backend);
+        verify(test, &model, &scene);
+    }
+}

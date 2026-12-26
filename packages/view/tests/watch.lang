@@ -1,0 +1,41 @@
+import ../core/jobs as jobs;
+import ../core/work as work;
+import /wait as wait;
+
+fn read(inbox: &jobs::Inbox<Box<i64>>) -> i64 {
+    while (true) {
+        match (jobs::poll(inbox)) {
+            Option::Some(n) => { return unbox(move n); },
+            _ => {
+                let ready = wait::event();
+                jobs::arm(inbox, &ready);
+                wait::wait(&ready);
+            },
+        }
+    }
+    abort()
+}
+
+fn counter() -> fn(&work::Cancellation) -> Option<Box<i64>> {
+    |c| with (n = 0) { n += 1; Option::Some(boxed(n)) }
+}
+
+fn main() -> void {
+    let @group = task_group();
+    let @inbox = jobs::inbox::<Box<i64>>();
+    jobs::listen(&mut group, &mut inbox, [jobs::Listener { id: 7, read: counter() }]);
+    if (read(&inbox) != 1) { abort(); }
+    // Keep the same reader, including its capture, after a rebuild.
+    jobs::listen(&mut group, &mut inbox, [jobs::Listener { id: 7, read: counter() }]);
+    if (read(&inbox) != 2) { abort(); }
+    let pending = wait::event();
+    jobs::arm(&inbox, &pending);
+    wait::wait(&pending);
+    // The third result has already arrived. Even if the same ID comes back,
+    // no pending event from the retired generation can reach the model.
+    jobs::listen(&mut group, &mut inbox, []);
+    jobs::listen(&mut group, &mut inbox, [jobs::Listener { id: 7, read: counter() }]);
+    if (read(&inbox) != 1) { abort(); }
+    jobs::stop(&mut inbox);
+    join_group(move group);
+}

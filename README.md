@@ -53,6 +53,9 @@ examples/build/rule90
 ## Next steps
 
 - Start with [Chapter 1](skills/some-lang/references/01-start.md).
+- Build a [desktop application](examples/gui/README.md) with the
+  [view library](packages/view/README.md). Use the scripted backend to
+  [test a window without Qt](packages/view/headless/README.md).
 - Learn about [program proofs with Lean](skills/some-lang/references/15-proofs.md),
   [external function specifications](docs/lean-ffi.md) and
   [example contracts for standard library functions](lean/Examples/Contracts/README.md).

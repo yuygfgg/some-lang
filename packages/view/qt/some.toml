@@ -1,0 +1,15 @@
+manifest_version = 1
+
+[package]
+name = "view_qt"
+kind = "library"
+
+[some.exports]
+"view/qt" = "qt.lang"
+
+[dependencies.view_platform]
+path = "../platform"
+
+[[native.cmake]]
+path = "CMakeLists.txt"
+target = "view_qt"

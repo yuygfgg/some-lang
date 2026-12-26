@@ -1,0 +1,95 @@
+import view/platform as p;
+import /string as str;
+import /bytes as bytes;
+import ./style as s;
+import ./layout as l;
+
+// A custom widget owns local state. The runtime supplies fresh, owned data
+// from each build. Only signals cross the component's typed message boundary.
+export enum Signal {
+    Press,
+    Input(str::String),
+    Scroll(f64),
+    ScrollXY(f64, f64),
+    Value(i64),
+    Reorder(i64, i64),
+}
+
+export enum Phase { Mount, Refresh, Down, Move, Up, Cancel, Key, Activate, Tick }
+
+// A carousel can turn a pending click into a swipe. A drag owns the motion.
+export enum Capture { None, Click, Drag }
+
+export struct Region {
+    key: i64;
+    bounds: p::Rect;
+    radius: f64;
+    label: Array<u8>;
+}
+
+export fn region(key: i64, bounds: p::Rect, radius: f64) -> Region {
+    Region { key: key, bounds: bounds, radius: radius, label: array() }
+}
+
+export fn name_region(@area: Region, label: &[u8]) -> Region = .named {
+    area.label = bytes::copy(label);
+    move area
+}
+
+export struct Interaction {
+    phase: Phase;
+    bounds: p::Rect;
+    input: p::Input;
+    inside: bool;
+    region: Option<i64>;
+    displayed_range: p::ValueRange;
+    focused: bool;
+    reduced_motion: bool;
+}
+
+export struct Reply {
+    capture: Capture;
+    focus: bool;
+    redraw: bool;
+    size: Option<l::Size>;
+    deadline: Option<u64>;
+    signal: Option<Signal>;
+}
+
+export fn idle() -> Reply {
+    Reply { capture: Capture::None, focus: false, redraw: false,
+        size: Option::None, deadline: Option::None, signal: Option::None }
+}
+
+export struct Drawing {
+    bounds: p::Rect;
+    clip: p::Rect;
+    theme: s::Theme;
+    paint: s::Paint;
+    focused: bool;
+    hovered: bool;
+    pressed: bool;
+}
+
+export interface<W> fn interact(w: &mut W, event: &Interaction, data: &[i64]) -> Reply;
+export interface<W> fn draw_widget(w: &mut W, drawing: &Drawing, data: &[i64], scene: &mut p::Scene) -> void;
+export interface Widget = interact + draw_widget;
+
+struct ButtonState {}
+
+impl interact(w: &mut ButtonState, event: &Interaction, data: &[i64]) -> Reply {
+    let @reply = idle();
+    match ((*event).phase) {
+        Phase::Down => { reply.capture = Capture::Click; reply.focus = true; },
+        Phase::Activate => { reply.signal = Option::Some(Signal::Press); },
+        Phase::Up => {
+            if ((*event).inside) { reply.signal = Option::Some(Signal::Press); }
+        },
+        _ => {},
+    }
+    move reply
+}
+
+impl draw_widget(w: &mut ButtonState, drawing: &Drawing, data: &[i64], scene: &mut p::Scene) -> void {}
+
+export fn button_state() -> Box<dyn Widget> { boxed(ButtonState {}) }

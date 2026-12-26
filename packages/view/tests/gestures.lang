@@ -1,0 +1,66 @@
+import /unwrap;
+import view;
+import view/controls/timeline as media;
+import view/headless as h;
+import view/platform as p;
+
+struct Model { position: i64; seeks: Array<i64>; }
+
+fn boot() -> Model { Model { position: 3000, seeks: array() } }
+
+fn seek(signal: Signal) -> i64 {
+    match (move signal) { Signal::Value(ms) => ms, _ => abort(), }
+}
+
+fn update(model: &mut Model, ms: i64) -> void {
+    (*model).position = ms;
+    push(&mut (*model).seeks, ms);
+}
+
+fn screen(model: &Model) -> View<i64> {
+    let options = carousel_options().interval_ms(0).transition(Transition::Instant);
+    carousel(options, [
+        media::timeline((*model).position, 20000).on_action(seek).into_view(),
+        button("Other page").on_press(-1).into_view(),
+    ]).into_view()
+}
+
+fn exercise(script: Array<p::Event>, expected: &[i64]) -> p::Semantic {
+    let backend = h::backend(move script);
+    let model = application(boot, update, screen).size(216, 34).run_model(&backend).unwrap();
+    if (len(&model.seeks[..]) != len(expected)) { abort(); }
+    for (i in 0..len(expected)) {
+        if (model.seeks[i] != expected[i]) { abort(); }
+    }
+    let last = h::last_scene(&backend);
+    if (len(&last.nodes[..]) != 1) { abort(); }
+    let slider = last.nodes[0];
+    if (slider.role != 5 || (slider.flags & 1) == 0) { abort(); }
+    let r = slider.range;
+    if (r.minimum != 0.0 || r.maximum != 20000.0 || r.step != 5000.0 ||
+        r.current != model.position as f64) { abort(); }
+    slider
+}
+
+fn invoke(id: u64, action: i32, value: f64) -> p::Event {
+    let @event = h::key(17, action, 0);
+    event.input.target = id;
+    event.input.x = value;
+    move event
+}
+
+fn main() -> void {
+    let slider = exercise([
+        // Cross the carousel swipe threshold on a move, then on release alone.
+        h::pointer(4, 25.0, 17.0), h::pointer(3, 130.0, 17.0), h::pointer(5, 158.0, 17.0),
+        h::pointer(4, 49.0, 17.0), h::pointer(5, 240.0, 17.0),
+        // Escape discards a drag before the final release.
+        h::pointer(4, 190.0, 17.0), h::pointer(3, 45.0, 17.0), h::key(7, 4, 0),
+        h::pointer(5, 45.0, 17.0),
+    ], &[15000, 20000]);
+    // Replay the same tree. Each step must use the latest model position.
+    let _ = exercise([
+        invoke(slider.id, 2, 12750.0), invoke(slider.id, 3, 0.0),
+        invoke(slider.id, 3, 0.0), invoke(slider.id, 4, 0.0),
+    ], &[12750, 17750, 20000, 15000]);
+}

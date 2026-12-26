@@ -1,0 +1,26 @@
+import view;
+import view/headless as h;
+import view/platform as p;
+
+enum Msg { Increment(Box<i64>) }
+fn boot() -> i64 { 0 }
+fn update(n: &mut i64, msg: Msg) -> void {
+    match (move msg) { Msg::Increment(step) => { *n += unbox(move step); }, }
+}
+fn screen(n: &i64) -> View<Msg> {
+    container(button("Increment").on_press(Msg::Increment(boxed(1)))
+        .width(120).height(42).into_view())
+        .align_x(layout::Align::Center).align_y(layout::Align::Center).into_view()
+}
+fn main() -> void {
+    let b = h::backend([
+        h::pointer(4, 160.0, 100.0), h::pointer(5, 160.0, 100.0),
+        h::pointer(4, 160.0, 100.0), h::pointer(5, 160.0, 100.0),
+        h::pointer(4, 160.0, 100.0), h::pointer(5, 8.0, 10.0),
+        h::key(7, 2, 0), h::key(8, 2, 0),
+    ]);
+    let result = application(boot, update, screen).title("Counter").size(320, 200).run_model(&b);
+    match (result) { Result::Ok(3) => {}, _ => abort(), }
+    let scene = h::last_scene(&b);
+    if (len(&scene.nodes[..]) != 1 || scene.nodes[0].rect.x != 100.0) { abort(); }
+}

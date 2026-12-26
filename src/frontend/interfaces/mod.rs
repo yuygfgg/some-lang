@@ -110,11 +110,23 @@ fn param_names(f: &FnDef) -> BTreeSet<String> {
 struct Local {
     ty: Option<Type>,
     literal: Option<literals::Literal>,
+    parameter: bool,
 }
 
 impl Local {
     fn new(ty: Option<Type>) -> Self {
-        Self { ty, literal: None }
+        Self {
+            ty,
+            literal: None,
+            parameter: false,
+        }
+    }
+
+    fn parameter(ty: Option<Type>) -> Self {
+        Self {
+            parameter: true,
+            ..Self::new(ty)
+        }
     }
 }
 
@@ -540,7 +552,7 @@ impl Elaborator {
         for p in &mut f.params {
             scope.locals.insert(
                 p.name.clone(),
-                Local::new(Some(substitute(&p.ty, &scope.substitutions))),
+                Local::parameter(Some(substitute(&p.ty, &scope.substitutions))),
             );
             p.ty = self.lower_ty(&p.ty, &scope)?;
         }

@@ -1,0 +1,33 @@
+import view;
+import view/platform as p;
+
+export fn colors() -> Theme {
+    let @t = light_theme();
+    t.background = 0xfff1f0e9;
+    t.surface = 0xfffffef9;
+    t.foreground = 0xff182f34;
+    t.secondary = 0xff54686b;
+    t.accent = 0xff096967;
+    t.hover_accent = 0xff085853;
+    t.down_accent = 0xff064742;
+    t.outline = 0xffd7ddd6;
+    t.focus = 0xffb6472c;
+    t.muted = 0xff788689;
+    t.font_size = 14.0;
+    t
+}
+
+export fn mark(d: &Drawing, out: &mut p::Scene) -> void {
+    let r = (*d).bounds;
+    let ivory: u32 = 0xfff6f4de;
+    let @cover = p::draw(1, p::rect(r.x + 9.0, r.y + 7.0, 22.0, 26.0), ivory);
+    cover.radius = 3.0;
+    push(&mut (*out).commands, cover);
+    let color = (*d).theme.accent;
+    for (i in 0..3) {
+        let y = r.y + 13.0 + (i as f64) * 5.0;
+        let w = if (i == 2) { 8.0 } else { 13.0 };
+        push(&mut (*out).commands, p::draw(1, p::rect(r.x + 13.0, y, w, 2.0), color));
+    }
+    push(&mut (*out).commands, p::draw(1, p::rect(r.x + 24.0, r.y + 21.0, 4.0, 14.0), 0xffe0704c));
+}

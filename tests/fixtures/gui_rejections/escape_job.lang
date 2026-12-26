@@ -1,0 +1,10 @@
+import view;
+
+fn job() -> Command<i64> {
+    let local = 42;
+    perform(|| with (id = &local) *id, |value| value)
+}
+
+fn main() -> void {
+    let work = job();
+}

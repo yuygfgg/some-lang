@@ -1,0 +1,157 @@
+import /algorithm as algorithm;
+import /bytes as bytes;
+import /collections as c;
+
+enum Change {
+    Write(i64, Option<Array<u8>>),
+    Insert(usize, i64, Option<Array<u8>>),
+    Delete(usize),
+    Swap(usize, usize),
+}
+
+struct Step { change: Change; before: usize; after: usize; }
+
+export struct Document {
+    private order: Array<i64>;
+    private edits: c::Map<i64, Array<u8>>;
+    private original: usize;
+    selected: usize;
+    private next_id: i64;
+    private undo: Array<Step>;
+    private redo: Array<Step>;
+}
+
+fn passage(index: usize) -> &[u8] {
+    match (index % 12) {
+        0 => "The first ferry drew a white seam across the sound.",
+        1 => "From the breakwater, we watched the windows on the far shore catch the sun one by one.",
+        2 => "A pair of terns followed the boat until it passed the light.",
+        3 => "At low water the old stone steps came back into view. The last one was green and slippery.",
+        4 => "Someone had left a small blue bucket beside the gate.",
+        5 => "We took the long path up to the signal house and ate lunch on the wall.",
+        6 => "By noon the boats had swung around on their moorings.",
+        7 => "A bell rang twice inside the fog. For a moment the entire harbor went quiet.",
+        8 => "Rain moved across the channel in narrow silver columns.",
+        9 => "On the way back we stopped to mend the latch at the top of the steps.",
+        10 => "The evening tide carried a single red float past the end of the pier.",
+        _ => "When the last boat came in, we folded the chart and turned for home.",
+    }
+}
+
+export fn sample(count: usize) -> Document {
+    if (count == 0) { abort(); }
+    let @order = array::<i64>();
+    for (i in 0..count) { push(&mut order, (i + 1) as i64); }
+    Document { order: move order, edits: c::map(), selected: 0, original: count,
+        next_id: (count as i64) + 1, undo: array(), redo: array() }
+}
+
+export fn count(d: &Document) -> usize { len(&(*d).order[..]) }
+export fn key(d: &Document, index: usize) -> i64 { (*d).order[index] }
+
+// The sample has a repeating source. Materialize only changed paragraphs.
+// Distinguish an edit to an empty string from a paragraph with no edit.
+export fn text(d: &Document, index: usize) -> &[u8] {
+    let id = key(d, index);
+    match (c::map_get(&(*d).edits, id)) {
+        Option::Some(value) => &(*value)[..],
+        _ => if (id as usize <= (*d).original) { passage((id - 1) as usize) } else { "" },
+    }
+}
+
+export fn can_undo(d: &Document) -> bool { len(&(*d).undo[..]) > 0 }
+export fn can_redo(d: &Document) -> bool { len(&(*d).redo[..]) > 0 }
+
+// Each operation returns its inverse. The history owns only displaced text
+// or a removed paragraph. Moving a paragraph keeps its ID and text together.
+fn apply(d: &mut Document, step: Step) -> Step {
+    let inverse = match (move step.change) {
+        Change::Write(id, value) => {
+            let old = match (move value) {
+                Option::Some(text) => c::map_insert(&mut (*d).edits, id, move text),
+                _ => c::map_remove(&mut (*d).edits, id),
+            };
+            Change::Write(id, move old)
+        },
+        Change::Insert(i, id, value) => {
+            let @next = id;
+            for (j in i..len(&(*d).order[..])) {
+                let old = (*d).order[j];
+                (*d).order[j] = next;
+                next = old;
+            }
+            push(&mut (*d).order, next);
+            match (move value) {
+                Option::Some(text) => { let _ = c::map_insert(&mut (*d).edits, id, move text); },
+                _ => {},
+            }
+            Change::Delete(i)
+        },
+        Change::Delete(i) => {
+            let id = remove(&mut (*d).order, i);
+            Change::Insert(i, id, c::map_remove(&mut (*d).edits, id))
+        },
+        Change::Swap(i, j) => {
+            algorithm::swap(&mut (*d).order[..], i, j);
+            Change::Swap(i, j)
+        },
+    };
+    (*d).selected = step.after;
+    Step { change: move inverse, before: step.after, after: step.before }
+}
+
+fn record(d: &mut Document, change: Change, after: usize) -> void {
+    let step = Step { change: move change, before: (*d).selected, after: after };
+    let inverse = apply(&mut *d, move step);
+    clear(&mut (*d).redo);
+    if (len(&(*d).undo[..]) == 100) { let _ = remove(&mut (*d).undo, 0); }
+    push(&mut (*d).undo, move inverse);
+}
+
+export fn undo(d: &mut Document) -> void {
+    let n = len(&(*d).undo[..]);
+    if (n == 0) { return; }
+    let step = remove(&mut (*d).undo, n - 1);
+    let inverse = apply(&mut *d, move step);
+    push(&mut (*d).redo, move inverse);
+}
+
+export fn redo(d: &mut Document) -> void {
+    let n = len(&(*d).redo[..]);
+    if (n == 0) { return; }
+    let step = remove(&mut (*d).redo, n - 1);
+    let inverse = apply(&mut *d, move step);
+    push(&mut (*d).undo, move inverse);
+}
+
+export fn write(d: &mut Document, id: i64, value: Array<u8>) -> void {
+    let i = (*d).selected;
+    if (key(&*d, i) != id) { return; }
+    {
+        let current = text(&*d, i);
+        if (bytes::equal(current, &value[..])) { return; }
+    }
+    record(d, Change::Write(id, Option::Some(move value)), i);
+}
+
+export fn add(d: &mut Document) -> void {
+    let i = (*d).selected + 1;
+    let id = (*d).next_id;
+    (*d).next_id += 1;
+    record(d, Change::Insert(i, id, Option::None), i);
+}
+
+export fn delete(d: &mut Document) -> void {
+    let last = count(&*d) - 1;
+    if (last == 0) { return; }
+    let i = (*d).selected;
+    let next = if (i == last) { i - 1 } else { i };
+    record(d, Change::Delete(i), next);
+}
+
+export fn shift(d: &mut Document, up: bool) -> void {
+    let i = (*d).selected;
+    if ((up && i == 0) || (!up && i + 1 == count(&*d))) { return; }
+    let j = if (up) { i - 1 } else { i + 1 };
+    record(d, Change::Swap(i, j), j);
+}

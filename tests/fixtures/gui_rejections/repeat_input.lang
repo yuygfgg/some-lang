@@ -1,0 +1,10 @@
+import view;
+import /string as str;
+
+fn main() -> void {
+    let @field = text_input("Name", "").on_input(
+        |value| with (data = boxed(42)) move data
+    ).into_view();
+    let first = field.bindings[0].emit(0, Signal::Input(str::new()));
+    let second = field.bindings[0].emit(0, Signal::Input(str::new()));
+}

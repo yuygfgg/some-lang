@@ -1,0 +1,15 @@
+manifest_version = 1
+
+[package]
+name = "renderer_tests"
+kind = "project"
+
+[project.entries]
+pixels = "pixels.lang"
+
+[dependencies.view_platform]
+path = "../../platform"
+
+[[native.cmake]]
+path = "CMakeLists.txt"
+target = "view_qt_pixels"

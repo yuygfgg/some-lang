@@ -8,6 +8,7 @@ use lsp_types::{
 use std::collections::BTreeMap;
 
 mod inputs;
+mod view;
 
 fn check(source: &str, modules: &[(&str, &str)]) -> Snapshot {
     let dir = tempfile::tempdir().unwrap();
@@ -1166,4 +1167,31 @@ export fn number(f: &m::Fragment) -> Result<m::Expansion, m::Error> { m::replace
     assert_eq!(outer.text.trim(), "@(op::number) {}");
     let all = snapshot.expansion(None).unwrap();
     assert!(all.text.contains("42") && !all.text.contains("@("));
+}
+
+#[test]
+fn qualified_calls_follow_type_changes_across_private_imports() {
+    let s = check(
+        "import ./api as a;
+        fn read() -> i64 { a::make().a::keep().a::convert().a::keep().answer }",
+        &[
+            ("types.lang", "export struct First { n: i64; }
+            export struct Second { answer: i64; }"),
+            ("api.lang", "import ./types as t;
+            export fn make() -> t::First { t::First { n: 42 } }
+            export fn keep<T>(value: T) -> T = .keep { move value }
+            export fn convert(value: t::First) -> t::Second = .convert { t::Second { answer: value.n } }"),
+        ],
+    );
+    assert!(s.diagnostics.is_empty(), "{:?}", s.diagnostics);
+    assert_eq!(hover(&s, ".answer"), "answer: i64");
+    assert!(s
+        .definition(after(&s, ".answer"))
+        .unwrap()
+        .uri
+        .path()
+        .ends_with("/types.lang"));
+    assert!(labels(&s, "make().a::").contains(&"convert".to_owned()));
+    assert!(!labels(&s, "convert().a::").contains(&"convert".to_owned()));
+    assert!(!labels(&s, "{ a::").contains(&"t".to_owned()));
 }

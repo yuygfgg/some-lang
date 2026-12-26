@@ -6,6 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::OnceLock;
+
+use super::point_states::Snapshot;
 
 use crate::analysis::boundary::CallMapping;
 use crate::analysis::state::AbstractState;
@@ -310,10 +313,74 @@ fn identity(waiter: &Waiter) -> WaiterIdentity {
     )
 }
 
+/// Solver reads use load() and release expanded facts after applying the
+/// exit. A borrowed public inspection pins its own copy until the next join.
+#[derive(Clone, Debug)]
+struct WaiterRecord {
+    waiter: Waiter,
+    saved: Option<Snapshot>,
+    expanded: OnceLock<Box<Waiter>>,
+}
+
+impl WaiterRecord {
+    fn new(mut waiter: Waiter) -> Self {
+        let saved = Snapshot::take(&mut waiter.suspended_caller);
+        Self {
+            waiter,
+            saved,
+            expanded: OnceLock::new(),
+        }
+    }
+
+    fn size(&self) -> (usize, usize) {
+        match &self.saved {
+            Some(saved) => saved.size(),
+            None => (
+                self.waiter.suspended_caller.fact_count(),
+                self.waiter.suspended_caller.entry_count(),
+            ),
+        }
+    }
+
+    fn load(&self) -> Waiter {
+        let mut waiter = self.waiter.clone();
+        if let Some(saved) = &self.saved {
+            waiter.suspended_caller = saved.load();
+        }
+        waiter
+    }
+
+    fn get(&self) -> &Waiter {
+        if self.saved.is_none() {
+            return &self.waiter;
+        }
+        self.expanded.get_or_init(|| Box::new(self.load()))
+    }
+
+    fn get_mut(&mut self) -> &mut Waiter {
+        if let Some(saved) = self.saved.take() {
+            self.waiter.suspended_caller = self
+                .expanded
+                .take()
+                .map(|w| w.suspended_caller)
+                .unwrap_or_else(|| saved.load());
+        }
+        &mut self.waiter
+    }
+
+    fn join(&mut self, caller: AbstractState) {
+        let existing = self.get_mut();
+        if existing.suspended_caller != caller {
+            existing.suspended_caller = existing.suspended_caller.join(&caller).normalized();
+        }
+        self.saved = Snapshot::take(&mut existing.suspended_caller);
+    }
+}
+
 /// Waiters indexed by structural identity.
 #[derive(Clone, Debug, Default)]
 pub struct WaiterTable {
-    entries: BTreeMap<WaiterId, Waiter>,
+    entries: BTreeMap<WaiterId, WaiterRecord>,
     identities: BTreeMap<WaiterIdentity, WaiterId>,
     counter: IdCounter<WaiterId>,
 }
@@ -334,29 +401,44 @@ impl WaiterTable {
         let key = identity(&waiter);
         if let Some(id) = self.identities.get(&key).copied() {
             if let Some(existing) = self.entries.get_mut(&id) {
-                if existing.suspended_caller != waiter.suspended_caller {
-                    existing.suspended_caller = existing
-                        .suspended_caller
-                        .join(&waiter.suspended_caller)
-                        .normalized();
-                }
+                existing.join(waiter.suspended_caller);
             }
             return Ok((id, false));
         }
         let id = self.counter.alloc()?;
         self.identities.insert(key, id);
-        self.entries.insert(id, waiter);
+        self.entries.insert(id, WaiterRecord::new(waiter));
         Ok((id, true))
+    }
+
+    pub(super) fn load(&self, id: WaiterId) -> Option<Waiter> {
+        Some(self.entries.get(&id)?.load())
+    }
+
+    pub(super) fn size(&self, id: WaiterId) -> Option<(usize, usize)> {
+        Some(self.entries.get(&id)?.size())
+    }
+
+    pub(super) fn site(&self, id: WaiterId) -> (ContextId, ProgramPoint) {
+        let waiter = &self.entries[&id].waiter;
+        (waiter.caller, waiter.call_point)
+    }
+
+    pub(super) fn calls(&self) -> impl Iterator<Item = (ContextId, CallSiteId, ContextId)> + '_ {
+        self.entries.values().map(|record| {
+            let waiter = &record.waiter;
+            (waiter.caller, waiter.call_site, waiter.callee)
+        })
     }
 
     /// Resolve a waiter.
     pub fn get(&self, id: WaiterId) -> Option<&Waiter> {
-        self.entries.get(&id)
+        self.entries.get(&id).map(WaiterRecord::get)
     }
 
     /// Mutably resolve a waiter.
     pub fn get_mut(&mut self, id: WaiterId) -> Option<&mut Waiter> {
-        self.entries.get_mut(&id)
+        self.entries.get_mut(&id).map(WaiterRecord::get_mut)
     }
 
     /// Resolve the ID for an existing structural identity.
@@ -366,7 +448,7 @@ impl WaiterTable {
 
     /// Iterate waiters in ID order.
     pub fn iter(&self) -> impl Iterator<Item = (WaiterId, &Waiter)> {
-        self.entries.iter().map(|(id, waiter)| (*id, waiter))
+        self.entries.iter().map(|(id, waiter)| (*id, waiter.get()))
     }
 
     /// Number of waiters.
@@ -383,7 +465,7 @@ impl WaiterTable {
     pub fn fact_count(&self) -> usize {
         self.entries
             .values()
-            .map(|waiter| waiter.suspended_caller.fact_count())
+            .map(|waiter| waiter.size().0)
             .fold(0_usize, usize::saturating_add)
     }
 

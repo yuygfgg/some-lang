@@ -17,7 +17,18 @@ impl ProgramSolver<'_> {
         let body = &self.bodies[&body_id];
         match body.operation_at(point).unwrap().kind {
             OperationKind::Construct { destination, .. } => {
-                self.check_destructor_at(body, shape, destination, after, None)?;
+                // Construction checks the new receiver alone. Cleanup will
+                // visit its children when their owner goes out of scope.
+                let Some(ty) = shape.place_value_type(destination) else {
+                    return Ok(());
+                };
+                let receiver =
+                    super::super::prepare::unboxed_type(self.types, self.definitions, ty);
+                if matches!(self.types.get(receiver), Some(TypeKind::Nominal { definition, .. })
+                    if self.prepared.destructors.contains_key(definition))
+                {
+                    self.check_destructor_at(body, shape, destination, after.clone(), None)?;
+                }
             }
             // Lowering writes a field with Move. The last write can complete
             // several enclosing records without a Construct instruction.
@@ -67,7 +78,7 @@ impl ProgramSolver<'_> {
             _ => {}
         }
         for place in targets {
-            state = self.check_destructor_at(body, shape, place, &state, Some((context, point)))?;
+            state = self.check_destructor_at(body, shape, place, state, Some((context, point)))?;
         }
         Ok(state)
     }
@@ -77,32 +88,32 @@ impl ProgramSolver<'_> {
         caller: &TypedBody,
         shape: &ContextShape,
         place: PlaceId,
-        state: &AbstractState,
+        state: AbstractState,
         site: Option<(ContextId, ProgramPoint)>,
     ) -> Result<AbstractState, AnalysisFailure> {
         let Some(ty) = shape.place_value_type(place) else {
-            return Ok(state.clone());
+            return Ok(state);
         };
         let mut output = AbstractState::new();
-        for (key, caller_state) in state.iter() {
-            let BaseState::Reachable { may, must } = caller_state else {
+        for (key, caller_state) in state.into_entries() {
+            let BaseState::Reachable { may, must } = &caller_state else {
                 continue;
             };
             let Some((slot, _)) =
                 super::super::transfer::place_slot(shape, caller, may, must, place)
             else {
-                output.insert_join(key.clone(), caller_state.clone());
+                output.insert_join(key, caller_state);
                 continue;
             };
             let current = self.apply_value_destructors(
                 caller.id,
                 shape,
                 vec![(slot, ty)],
-                AbstractState::single(key.clone(), caller_state.clone()),
+                AbstractState::single(key, caller_state),
                 site,
             )?;
-            for (key, base) in current.iter() {
-                output.insert_join(key.clone(), base.clone());
+            for (key, base) in current.into_entries() {
+                output.insert_join(key, base);
             }
         }
         Ok(output)
@@ -139,13 +150,13 @@ impl ProgramSolver<'_> {
     ) -> Result<AbstractState, AnalysisFailure> {
         while let Some((slot, ty)) = pending.pop() {
             if let Some((_, point)) = site {
-                let mut next = AbstractState::new();
-                for (partition, base) in current.iter() {
-                    let effects =
-                        self.apply_container_drop(shape, slot, ty, base, body_id, point)?;
-                    next.insert_join(partition.clone(), effects);
+                // Container cleanup can invalidate Boolean observations.
+                // It leaves partition keys and the loan relation unchanged.
+                for base in current.values_mut() {
+                    if let BaseState::Reachable { may, must } = base {
+                        self.apply_container_drop(shape, slot, ty, may, must, (body_id, point))?;
+                    }
                 }
-                current = next;
             }
             // A box uniquely owns its payload. The handle slot carries the
             // payload fields unless the layout stops at a recursive edge.

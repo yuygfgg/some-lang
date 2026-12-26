@@ -54,6 +54,8 @@ pub struct Symbol {
     pub interface: Option<String>,
     pub exported: bool,
     pub ty: Option<String>,
+    /// A selector such as `fn set<T>(value: T, n: i64) -> T` keeps its receiver.
+    pub returns_receiver: bool,
     /// The compiler's module and type name for an inferred receiver.
     /// A generated name and a written name can have the same display text.
     pub nominal: Option<(FileId, String)>,
@@ -77,6 +79,7 @@ impl Symbol {
             interface: (kind == Kind::Interface).then(|| name.to_owned()),
             exported: false,
             ty: None,
+            returns_receiver: false,
             nominal: None,
             inferred_let: false,
             parameters: Vec::new(),
@@ -320,7 +323,7 @@ impl<'a> Collector<'a> {
                     symbol,
                     &f.generics,
                     &f.params,
-                    &f.result,
+                    Some(&f.result),
                     f.selector.as_ref(),
                     &f.body,
                 );
@@ -331,7 +334,7 @@ impl<'a> Collector<'a> {
                     symbol,
                     &g.generics,
                     &g.params,
-                    &g.yielded,
+                    None,
                     g.selector.as_ref(),
                     &g.body,
                 );
@@ -368,7 +371,7 @@ impl<'a> Collector<'a> {
         mut symbol: Symbol,
         generics: &[ast::GenericParam],
         params: &[ast::Parameter],
-        result: &ast::Type,
+        result: Option<&ast::Type>,
         selector: Option<&ast::ReceiverSelector>,
         body: &ast::Block,
     ) {
@@ -378,7 +381,10 @@ impl<'a> Collector<'a> {
                 ..symbol.span
             })
             .into();
-        symbol.ty = self.annotation(result);
+        let result_param = result.and_then(|ty| type_parameter(ty, generics));
+        if result_param.is_none() {
+            symbol.ty = result.and_then(|ty| self.annotation(ty));
+        }
         symbol.parameters = params
             .iter()
             .map(|p| self.text(p.span).to_owned())
@@ -391,26 +397,38 @@ impl<'a> Collector<'a> {
             method.name_span = selector.name_span;
             method.kind = Kind::Method;
             method.parameters.remove(selector.parameter);
-            method.owner = self.receiver(&params[selector.parameter].ty, generics);
+            let receiver = &params[selector.parameter].ty;
+            if let Some(param) = type_parameter(receiver, generics) {
+                method.returns_receiver = result_param == Some(param);
+            } else {
+                method.owner = self.receiver(receiver);
+            }
             self.add(method);
         }
         self.add(symbol);
     }
 
-    fn receiver(&self, ty: &ast::Type, generics: &[ast::GenericParam]) -> Option<String> {
+    fn receiver(&self, ty: &ast::Type) -> Option<String> {
         match &ty.kind {
-            TypeKind::Reference { target, .. } => self.receiver(target, generics),
-            TypeKind::Path(path) | TypeKind::Dyn(path) => {
-                let name = &path.segments.last()?.name;
-                if path.segments.len() == 1
-                    && ast::GenericParam::with_hidden(generics).any(|param| param.name == *name)
-                {
-                    return None;
-                }
-                Some(name.clone())
-            }
+            TypeKind::Reference { target, .. } => self.receiver(target),
+            TypeKind::Path(path) | TypeKind::Dyn(path) => Some(path.segments.last()?.name.clone()),
             TypeKind::Invalid => None,
             _ => Some(self.text(ty.span).to_owned()),
         }
     }
+}
+
+fn type_parameter<'a>(mut ty: &'a ast::Type, generics: &[ast::GenericParam]) -> Option<&'a str> {
+    while let TypeKind::Reference { target, .. } = &ty.kind {
+        ty = target;
+    }
+    let TypeKind::Path(path) = &ty.kind else {
+        return None;
+    };
+    let [segment] = path.segments.as_slice() else {
+        return None;
+    };
+    ast::GenericParam::with_hidden(generics)
+        .any(|param| param.name == segment.name)
+        .then_some(&segment.name)
 }

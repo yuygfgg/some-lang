@@ -110,6 +110,30 @@ fn files() -> void {
     fs::remove_dir("nested").unwrap();
 }
 
+fn atomic_writes() -> void {
+    fs::write_atomic("alias", "").unwrap();
+    expect(!fs::write_atomic_if_unchanged("save/missing", "", "lost").unwrap());
+    expect(!fs::write_atomic_if_unchanged("dangling", "", "lost").unwrap());
+    let _ = fs::write_atomic("dangling", "lost").unwrap_err();
+    match (fs::symlink_metadata("dangling").unwrap().kind) {
+        fs::FileKind::Symlink => expect(!fs::exists("dangling").unwrap()),
+        _ => abort(),
+    }
+    expect(!fs::write_atomic_if_unchanged("save/link", "a\0x", "lost").unwrap());
+    expect(!fs::write_atomic_if_unchanged("save/link", "a\0", "lost").unwrap());
+    expect(fs::write_atomic_if_unchanged("save/link", "a\0b", "c\0d").unwrap());
+    expect(!fs::write_atomic_if_unchanged("save/link", "a\0b", "lost").unwrap());
+
+    fs::write_atomic("save/new", "x\0y").unwrap();
+    expect(fs::write_atomic_if_unchanged("save/new", "x\0y", "").unwrap());
+    expect(fs::write_atomic_if_unchanged("save/new", "", "\0").unwrap());
+
+    let _ = fs::write_atomic("", "bad").unwrap_err();
+    let _ = fs::write_atomic("save/file\0suffix", "bad").unwrap_err();
+    let _ = fs::write_atomic("save/dir", "bad").unwrap_err();
+    let _ = fs::write_atomic_if_unchanged("save/socket", "", "bad").unwrap_err();
+}
+
 fn hosts() -> void {
     let invalid: [u8; 4] = [58, 58, 49, 0];
     match (net::resolve(&invalid[..], 1)) {
@@ -147,6 +171,7 @@ fn main() -> void {
     offsets();
     buffered();
     files();
+    atomic_writes();
     hosts();
     @(fmt::println) { "ok" };
 }

@@ -1,0 +1,17 @@
+manifest_version = 1
+
+[package]
+name = "view_platform"
+kind = "library"
+
+[some.exports]
+"view/effects" = "effects.lang"
+"view/platform" = "platform.lang"
+"view/platform/vector" = "vector.lang"
+
+[project]
+default = "smoke"
+
+[project.entries]
+smoke = "tests/smoke.lang"
+vector = "tests/vector.lang"

@@ -1,0 +1,67 @@
+struct Alarm<M> {
+    id: i64;
+    period: u64;
+    next: Option<u64>;
+    tick: fn(u64) -> M;
+}
+
+export struct Clock<M> { private alarms: Array<Alarm<M>>; }
+
+export fn clock<M>() -> Clock<M> { Clock { alarms: array() } }
+
+fn after(now: u64, span: u64) -> Option<u64> {
+    let limit: u64 = 0xffffffffffffffff;
+    if (span > limit - now) { Option::None } else { Option::Some(now + span) }
+}
+
+// Keep the schedule while allowing a fresh callback on every build.
+fn first<M>(old: &Clock<M>, id: i64, period: u64, now: u64) -> Option<u64> {
+    for (alarm in &(*old).alarms[..]) {
+        if ((*alarm).id == id && (*alarm).period == period) { return (*alarm).next; }
+    }
+    after(now, period)
+}
+
+export fn add<M>(next: &mut Clock<M>, old: &Clock<M>, now: u64, id: i64, ms: u32,
+    tick: fn(u64) -> M) -> void {
+    let period = ms as u64;
+    let due = first(old, id, period, now);
+    push(&mut (*next).alarms, Alarm { id: id, period: period, next: due, tick: move tick });
+}
+
+// Equal deadlines use declaration order. Reconcile after each delivery
+// so a message can cancel another timer due at the same instant.
+fn earliest<M>(alarms: &[Alarm<M>]) -> Option<(usize, u64)> {
+    let @best: Option<(usize, u64)> = Option::None;
+    for (i in 0..len(alarms)) {
+        match (alarms[i].next) {
+            Option::Some(due) => {
+                match (best) {
+                    Option::Some((j, time)) => { if (due >= time) { continue; } },
+                    _ => {},
+                }
+                best = Option::Some((i, due));
+            },
+            _ => {},
+        }
+    }
+    best
+}
+
+export fn deadline<M>(clock: &Clock<M>) -> Option<u64> {
+    match (earliest(&(*clock).alarms[..])) {
+        Option::Some((i, due)) => Option::Some(due),
+        _ => Option::None,
+    }
+}
+
+export fn due<M>(clock: &mut Clock<M>, now: u64) -> Option<M> {
+    let (i, first) = match (earliest(&(*clock).alarms[..])) {
+        Option::Some(pair) => pair,
+        _ => { return Option::None; },
+    };
+    if (now < first) { return Option::None; }
+    let period = (*clock).alarms[i].period;
+    (*clock).alarms[i].next = after(now, period - (now - first) % period);
+    Option::Some((*clock).alarms[i].tick(now))
+}

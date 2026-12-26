@@ -1,0 +1,29 @@
+import ../core/work as w;
+import ../core/jobs as j;
+import /wait as wait;
+import /unwrap;
+
+fn load() -> Box<i64> { boxed(42) }
+fn done(n: Box<i64>) -> Box<i64> { move n }
+fn long_job(c: &w::Cancellation) -> Box<i64> {
+    if (!w::wait_cancelled(c, 5000)) { abort(); }
+    boxed(99)
+}
+fn main() -> void {
+    let @group = task_group();
+    let @inbox = j::inbox::<Box<i64>>();
+    let ready = wait::event();
+    j::arm(&inbox, &ready);
+    j::launch(w::perform(load, done), &mut group, &inbox);
+    wait::wait(&ready);
+    // Arm a second time after delivery. It must return immediately.
+    let arrived = wait::event();
+    j::arm(&inbox, &arrived);
+    wait::wait(&arrived);
+    let result = j::poll(&inbox).unwrap();
+    if (unbox(move result) != 42) { abort(); }
+    j::launch(w::cancellable(long_job, done), &mut group, &inbox);
+    j::stop(&mut inbox);
+    join_group(move group);
+    match (j::poll(&inbox)) { Option::None => {}, _ => abort(), }
+}

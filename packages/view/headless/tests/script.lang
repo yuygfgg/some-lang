@@ -1,0 +1,253 @@
+import /bytes as bytes;
+import /math as math;
+import /wait as w;
+import view/platform as p;
+import view/headless as h;
+
+fn next_input(b: &h::Headless, kind: i32, frame: u64, at: u64) -> p::Event {
+    match (p::poll(b)) {
+        Option::Some(e) => {
+            if (e.input.kind != kind || e.input.frame != frame || e.input.time_ms != at) { abort(); }
+            move e
+        },
+        Option::None => abort(),
+    }
+}
+
+fn script() -> Array<p::Event> {
+    let @key = h::key(7, 5, 3);
+    key.input.time_ms = 18;
+    key.input.frame = 99;
+    let @resize = p::event(2);
+    resize.input.time_ms = 25;
+    resize.input.width = 420.0;
+    resize.input.height = 300.0;
+    resize.input.scale = 2.0;
+    let @commit = h::commit("Updated");
+    commit.input.time_ms = 40;
+    let @dark = p::event(15);
+    dark.input.mods = 32;
+    dark.input.time_ms = 35;
+    let @tick = p::event(12);
+    tick.input.time_ms = 50;
+    [h::pointer(4, 8.0, 5.0), move key, move resize, move commit, move dark, move tick]
+}
+
+fn submit(b: &h::Headless) -> void {
+    let @scene = p::scene(7);
+    if (!p::submit(b, &scene)) { abort(); }
+    scene.frame = 8;
+    let rect = p::rect(1.25, 2.0, 30.0, 30.0);
+    let node = p::Semantic { id: 23, role: 2, flags: 1, rect: rect, caret: rect,
+        offset: 0, length: 4, value_offset: 4, value_length: 0, anchor: 0, cursor: 0, range: p::no_range(),
+        replace_start: 0, replace_length: 0 };
+    push(&mut scene.commands, p::draw(1, rect, 0xff010203));
+    push(&mut scene.nodes, node);
+    bytes::append(&mut scene.bytes, "Save");
+    push(&mut scene.nodes, node);
+    if (p::submit(b, &scene)) { abort(); }
+    scene.nodes[1].id = 24;
+    if (p::submit(b, &scene)) { abort(); }
+    let _ = remove(&mut scene.nodes, 1);
+    scene.nodes[0].rect.w = -1.0;
+    if (p::submit(b, &scene)) { abort(); }
+    scene.nodes[0] = node;
+    scene.nodes[0].length = 5;
+    if (p::submit(b, &scene)) { abort(); }
+    scene.nodes[0] = node;
+    scene.nodes[0].role = 3;
+    scene.nodes[0].value_length = 2;
+    scene.nodes[0].cursor = 1;
+    bytes::append(&mut scene.bytes, &[0xc3, 0xa9]);
+    if (p::submit(b, &scene)) { abort(); }
+    scene.nodes[0] = node;
+    let _ = remove(&mut scene.bytes, 5);
+    let _ = remove(&mut scene.bytes, 4);
+    scene.nodes[0].range = p::ValueRange { minimum: -5.0, maximum: 10.0, current: 2.5, step: 0.5 };
+    if (p::submit(b, &scene)) { abort(); }
+    scene.nodes[0].role = 5;
+    scene.nodes[0].range.step = 0.0;
+    if (p::submit(b, &scene)) { abort(); }
+    scene.nodes[0].range.step = math::infinity();
+    if (p::submit(b, &scene)) { abort(); }
+    scene.nodes[0].range.step = 0.5;
+    scene.nodes[0].range.current = math::nan();
+    if (p::submit(b, &scene)) { abort(); }
+    scene.nodes[0].range.current = 11.0;
+    if (p::submit(b, &scene)) { abort(); }
+    scene.nodes[0].range.current = 2.5;
+    if (h::last_scene(b).frame != 7 || h::stats(b).submitted != 1) { abort(); }
+    if (!p::submit(b, &scene)) { abort(); }
+    scene.commands[0].color = 0;
+    scene.bytes[0] = 0;
+    scene.nodes[0].id = 0;
+    scene.nodes[0].range.current = 0.0;
+}
+
+fn ui(b: &h::Headless, ready: w::Event) -> void {
+    w::wait(&ready);
+    let first = next_input(b, 1, 0, 0);
+    if (first.input.width != 320.0 || first.input.height != 240.0) { abort(); }
+    submit(b);
+    let armed = w::event();
+    p::arm(b, &armed);
+    w::wait(&armed);
+    let _ = next_input(b, 16, 7, 0);
+    let _ = next_input(b, 16, 8, 0);
+    let down = next_input(b, 4, 8, 0);
+    if (down.input.x != 8.0 || down.input.y != 5.0) { abort(); }
+    p::request(b, 100);
+    p::request(b, 24);
+    p::request(b, 0);
+    let _ = next_input(b, 12, 8, 16);
+    p::request(b, 0);
+    let key = next_input(b, 7, 99, 18);
+    if (key.input.key != 5 || key.input.mods != 3) { abort(); }
+    let _ = next_input(b, 12, 8, 24);
+    let _ = next_input(b, 2, 8, 25);
+    let refresh = next_input(b, 12, 8, 32);
+    if (refresh.input.scale != 2.0 || refresh.input.width != 420.0) { abort(); }
+    let commit = next_input(b, 9, 8, 40);
+    if (!bytes::equal(&commit.bytes[..], "Updated")) { abort(); }
+    let _ = next_input(b, 15, 8, 40);
+    p::request(b, 10);
+    let _ = next_input(b, 12, 8, 50);
+    // No implicit animation can keep a completed script running.
+    p::request(b, 0);
+    let close = next_input(b, 13, 8, 50);
+    if (close.input.mods != 32) { abort(); }
+    match (p::poll(b)) { Option::None => {}, _ => abort(), }
+    p::finish(b);
+}
+
+fn verify_scene(b: &h::Headless) -> void {
+    let @scene = h::last_scene(b);
+    if (scene.frame != 8 || scene.commands[0].color != 0xff010203) { abort(); }
+    if (!bytes::equal(&scene.bytes[..], "Save") || scene.nodes[0].id != 23) { abort(); }
+    let r = scene.nodes[0].range;
+    if (r.minimum != -5.0 || r.maximum != 10.0 || r.current != 2.5 || r.step != 0.5) { abort(); }
+    scene.commands[0].color = 0;
+    let original = h::last_scene(b);
+    if (original.commands[0].color != 0xff010203) { abort(); }
+    if (p::submit(b, &scene)) { abort(); }
+}
+
+fn invalid(b: &h::Headless, ready: w::Event) -> void {
+    w::wait(&ready);
+    let error = next_input(b, 14, 0, 0);
+    if (len(&error.bytes[..]) == 0) { abort(); }
+    p::finish(b);
+}
+
+fn startup_failure() -> void {
+    let b = h::backend([]);
+    let ready = w::event();
+    p::arm(&b, &ready);
+    let child = spawn(|| with (q = &b, event = move ready) invalid(q, move event));
+    p::serve(&b, "Empty", 0, 100);
+    join(move child);
+    if (h::stats(&b).submitted != 0) { abort(); }
+}
+
+fn delayed_frames() -> void {
+    let @early = h::pointer(4, 4.0, 8.0);
+    early.input.time_ms = 6;
+    let @late = h::pointer(5, 4.0, 8.0);
+    late.input.time_ms = 10;
+    let b = h::delayed([move early, move late], 10);
+    let ready = w::event();
+    p::arm(&b, &ready);
+    let child = spawn(|| with (q = &b, event = move ready) {
+        w::wait(&event);
+        let _ = next_input(q, 1, 0, 0);
+        let frame = p::scene(7);
+        if (!p::submit(q, &frame)) { abort(); }
+        p::request(q, 3);
+        let _ = next_input(q, 12, 0, 3);
+        let _ = next_input(q, 4, 0, 6);
+        let next = p::scene(8);
+        if (!p::submit(q, &next)) { abort(); }
+        p::request(q, 4);
+        // The first frame, a tick and the release all fall at 10 ms.
+        let _ = next_input(q, 16, 7, 10);
+        let _ = next_input(q, 12, 7, 10);
+        let _ = next_input(q, 5, 7, 10);
+        let _ = next_input(q, 16, 8, 16);
+        let _ = next_input(q, 13, 8, 16);
+        p::finish(q);
+    });
+    p::serve(&b, "Delayed input", 160, 120);
+    join(move child);
+}
+
+fn document(q: &h::Headless) -> void {
+    let _ = next_input(q, 1, 0, 0);
+    let @s = p::scene(1);
+    let rect = p::rect(0.0, 0.0, 120.0, 56.0);
+    bytes::append(&mut s.bytes, &[65, 0xc3, 0xa9, 10, 66]);
+    push(&mut s.nodes, p::Semantic { id: 7, role: 3, flags: 201, rect: rect, caret: rect,
+        offset: 0, length: 0, value_offset: 0, value_length: 5, anchor: 1, cursor: 4,
+        range: p::no_range(), replace_start: 0, replace_length: 0 });
+    // A replacement needs a base document in this window.
+    if (p::submit(q, &s)) { abort(); }
+    s.nodes[0].flags = 73;
+    if (!p::submit(q, &s)) { abort(); }
+    let _ = next_input(q, 16, 1, 0);
+    s.frame = 2;
+    s.nodes[0].flags = 201;
+    s.nodes[0].replace_start = 1;
+    s.nodes[0].replace_length = 1;
+    s.nodes[0].value_length = 1;
+    s.bytes = [88];
+    // Splitting a character and selecting past the result both fail.
+    if (p::submit(q, &s)) { abort(); }
+    s.nodes[0].replace_length = 2;
+    s.nodes[0].cursor = 5;
+    if (p::submit(q, &s) || h::last_scene(q).frame != 1) { abort(); }
+    s.nodes[0].cursor = 4;
+    if (!p::submit(q, &s)) { abort(); }
+    let _ = next_input(q, 16, 2, 0);
+    s.frame = 3;
+    clear(&mut s.bytes);
+    s.nodes[0].value_length = 0;
+    s.nodes[0].replace_start = 0;
+    s.nodes[0].replace_length = 0;
+    s.nodes[0].anchor = 2;
+    if (!p::submit(q, &s)) { abort(); }
+    let _ = next_input(q, 16, 3, 0);
+    let shown = h::last_scene(q);
+    let n = shown.nodes[0];
+    if (n.flags != 73 || n.cursor != 4 || n.anchor != 2 ||
+        !bytes::equal(&shown.bytes[n.value_offset..n.value_offset+n.value_length], "AX\nB")) { abort(); }
+    p::finish(q);
+}
+
+fn document_frames() -> void {
+    let b = h::backend([]);
+    let ready = w::event();
+    p::arm(&b, &ready);
+    let child = spawn(|| with (q = &b, event = move ready) {
+        w::wait(&event);
+        document(q);
+    });
+    p::serve(&b, "Document", 160, 120);
+    join(move child);
+}
+
+fn main() -> void {
+    let b = h::backend(script());
+    match (p::poll(&b)) { Option::None => {}, _ => abort(), }
+    let ready = w::event();
+    p::arm(&b, &ready);
+    let child = spawn(|| with (q = &b, event = move ready) ui(q, move event));
+    p::serve(&b, "Headless", 320, 240);
+    join(move child);
+    let stats = h::stats(&b);
+    if (stats.submitted != 2 || stats.presented != 2 || stats.ticks != 4 || stats.time_ms != 50) {
+        abort();
+    }
+    verify_scene(&b);
+    startup_failure();
+    delayed_frames();
+    document_frames();
+}

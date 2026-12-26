@@ -44,10 +44,31 @@ fn interval(shape: &ContextShape, selection: &Projection) -> Option<(u64, u64)> 
     }
 }
 
+/// A reference can name either a sequence or one of its members. A slice
+/// of an owned field stays in that field. Never cross a stored reference.
+fn member_fields(place: &Place) -> Option<(bool, &[Projection])> {
+    let path = place
+        .projections
+        .strip_prefix(&[Projection::Dereference])
+        .unwrap_or(&place.projections);
+    let (indexed, tail) = match path {
+        [Projection::Index(_), tail @ ..] => (true, tail),
+        _ => (false, path),
+    };
+    let fields = match tail {
+        [fields @ .., Projection::Subslice { .. }] => fields,
+        _ => tail,
+    };
+    (!fields.is_empty()
+        && fields
+            .iter()
+            .all(|p| matches!(p, Projection::Field(_) | Projection::TupleField(_))))
+    .then_some((indexed, fields))
+}
+
 fn separated(
     shape: &ContextShape,
     body: &TypedBody,
-    root: SlotId,
     loan: LoanRoleId,
     (point, id): (ProgramPoint, PlaceId),
     current: &Place,
@@ -80,9 +101,12 @@ fn separated(
     let Some(previous) = body.place(source).filter(|p| p.base == current.base) else {
         return false;
     };
-    // Slices of two distinct owned fields can both pin the same record.
-    if let Some(field) = sliced_array_field(shape, root, current) {
-        return sliced_array_field(shape, root, previous).is_some_and(|other| field != other);
+    // The indices may be equal. Only a differing field selector proves
+    // separation. A prefix still overlaps all of its descendants.
+    if let Some((indexed, fields)) = member_fields(current) {
+        return member_fields(previous).is_some_and(|(other, path)| {
+            indexed == other && fields.iter().zip(path).any(|(a, b)| a != b)
+        });
     }
     let (Some((left, prefix)), Some((right, other))) = (
         previous.projections.split_last(),
@@ -115,9 +139,15 @@ pub(super) fn siblings(
     access: Access,
 ) -> Option<BTreeSet<LoanRoleId>> {
     let place = body.place(site.1)?;
+    // A suspended parent can delegate another field. This proof gives
+    // the parent no permission to read, overwrite or move that field.
+    let delegate = matches!(body.operation_at(site.0).map(|op| &op.kind),
+        Some(OperationKind::Borrow { source, .. }) if *source == site.1)
+        && member_fields(place).is_some();
     match place.projections.last() {
         Some(Projection::Index(_)) => {}
         Some(Projection::Subslice { .. }) if access != Access::Take => {}
+        _ if delegate => {}
         _ => return None,
     }
     let base = shape.direct_local_slot(place.base)?;
@@ -154,7 +184,7 @@ pub(super) fn siblings(
 
     let mut found = BTreeSet::new();
     for fact in may {
-        let MayFact::Targets(loan, other) = *fact else {
+        let (MayFact::Targets(loan, other) | MayFact::Suspends(loan, other)) = *fact else {
             continue;
         };
         if Some(loan) == parent || !may.contains(&MayFact::live_loan(loan)) {
@@ -169,8 +199,17 @@ pub(super) fn siblings(
         if !slot_is_in_subtree(shape, other, root) && !slot_is_in_subtree(shape, root, other) {
             continue;
         }
+        // A record can grant access to a slice of one array field. The
+        // record loan then covers the slice as well as the element.
+        if delegate
+            && slot_is_in_subtree(shape, root, other)
+            && shape.loan_mode(loan) == Some(RefMode::Exclusive)
+            && parent.is_some_and(|p| unique_grants(may, p).any(|id| id == loan))
+        {
+            continue;
+        }
         if parent.is_some_and(|p| !may.contains(&MayFact::parent(loan, p)))
-            || !separated(shape, body, root, loan, site, place)
+            || !separated(shape, body, loan, site, place)
         {
             return None;
         }

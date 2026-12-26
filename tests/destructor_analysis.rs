@@ -236,6 +236,44 @@ fn erasing_a_callback_does_not_give_it_unrelated_destructor_effects() {
 }
 
 #[test]
+fn owning_a_native_event_does_not_give_its_cleanup_access_to_another_capture() {
+    checked(
+        r#"
+        import /wait as wait;
+        fn ignore(f: fn() -> void) -> void {}
+        fn main() -> void {
+            let @rows = array::<i64>();
+            ignore(|| with (event = wait::event(), log = &mut rows) {
+                wait::signal(&event);
+                push(&mut *log, 1);
+            });
+            push(&mut rows, 2);
+        }
+        "#,
+    )
+    .expect("the event destructor can only release its own handle");
+}
+
+#[test]
+fn a_hook_with_its_own_borrow_still_invalidates_a_captured_array() {
+    let errors = checked(
+        r#"
+        struct Guard { data: &mut Array<i64>; }
+        drop(g: &mut Guard) { push(&mut *(*g).data, 1); }
+        fn ignore(f: fn() -> void) -> void {}
+        fn main() -> void {
+            let @rows = array::<i64>();
+            ignore(|| with (g = Guard { data: &mut rows }) {});
+        }
+        "#,
+    )
+    .expect_err("the guard can change the array through its own exclusive borrow");
+    assert!(errors
+        .iter()
+        .any(|e| e.message.contains("destructor effects")));
+}
+
+#[test]
 fn erasing_a_callback_preserves_possible_writes_by_a_generic_capture() {
     let errors = checked(
         "struct Guard { flag: &mut bool; }

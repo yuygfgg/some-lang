@@ -1,0 +1,133 @@
+import /bytes as bytes;
+import /string as str;
+import /unwrap;
+import view;
+import view/headless as h;
+import view/platform as p;
+
+struct Model { value: str::String; commits: usize; }
+enum Msg { Edited(str::String) }
+fn boot() -> Model { Model { value: str::from("old").unwrap(), commits: 0 } }
+fn edit(s: str::String) -> Msg { Msg::Edited(move s) }
+fn update(m: &mut Model, msg: Msg) -> void {
+    match (move msg) {
+        Msg::Edited(s) => { (*m).commits += 1; (*m).value = move s; },
+    }
+}
+fn screen(m: &Model) -> View<Msg> {
+    text_input("Name", str::as_bytes(&(*m).value)).on_input(edit).key(1).into_view()
+}
+
+fn preview() -> p::Event {
+    let @e = p::event(10);
+    e.input.start = 4;
+    e.bytes = [112, 0xe2, 0x80, 0xa8, 108, 97, 110];
+    move e
+}
+
+fn test_preedit() -> void {
+    let b = h::backend([h::key(7, 1, 0), h::key(7, 13, 0), preview()]);
+    let m = application(boot, update, screen).size(300, 50).run_model(&b).unwrap();
+    let scene = h::last_scene(&b);
+    if (m.commits != 0 || len(&scene.nodes[..]) != 1) { abort(); }
+    let field = scene.nodes[0];
+    let offset = field.value_offset;
+    if (!bytes::equal(&scene.bytes[offset..offset+field.value_length], "old")) { abort(); }
+    if (field.anchor != 0 || field.cursor != 3 || field.caret.x <= 12.0 || field.caret.x >= 30.0) { abort(); }
+    let @underlined = false;
+    let @visible = false;
+    for (cmd in &scene.commands[..]) {
+        if ((*cmd).op == 14 && (*cmd).flags == 1 && (*cmd).offset == 0 && (*cmd).length == 4) {
+            underlined = true;
+        }
+        if ((*cmd).op == 3 && bytes::equal(&scene.bytes[(*cmd).offset..(*cmd).offset+(*cmd).length], "plan")) {
+            visible = true;
+        }
+    }
+    if (!visible || !underlined) { abort(); }
+}
+
+fn test_edit() -> void {
+    let @unrelated = h::commit("discard");
+    unrelated.input.target = 991;
+    let @replace = h::commit("!");
+    replace.input.start = 1;
+    replace.input.length = 1;
+    // Include a supplementary code point and a combining sequence. One
+    // backspace removes both bytes of the accent and its base character.
+    let value: Array<u8> = [65, 0xf0, 0x9f, 0x8c, 0x8e, 101, 0xcc, 0x81];
+    let line: Array<u8> = [120, 13, 10, 0xc2, 0x85, 0xe2, 0x80, 0xa8, 0xe2, 0x80, 0xa9, 121];
+    let b = h::backend([
+        h::key(7, 1, 0), h::key(7, 13, 0), preview(), h::commit(&value[..]),
+        h::key(7, 11, 0), h::key(7, 5, 1), h::commit(&line[..]),
+        move replace, move unrelated,
+    ]);
+    let m = application(boot, update, screen).size(100, 50).run_model(&b).unwrap();
+    if (m.commits != 4 || !str::equal(str::as_bytes(&m.value), "A!y")) { abort(); }
+    let scene = h::last_scene(&b);
+    if (scene.nodes[0].anchor != 2 || scene.nodes[0].cursor != 2) { abort(); }
+}
+
+fn fields(m: &Model) -> View<Msg> {
+    column([
+        text_input("First", "left").on_input(edit).height(40).into_view(),
+        text_input("Second", "right").on_input(edit).height(40).into_view(),
+    ]).into_view()
+}
+
+fn selected(target: u64, key: i32) -> p::Event {
+    let @e = p::event(20);
+    e.input.target = target;
+    e.input.key = key;
+    e.input.start = 1;
+    e.input.length = 2;
+    move e
+}
+
+fn test_selection_owner() -> void {
+    let initial = h::backend([]);
+    let _ = application(boot, update, fields).size(300, 100).run_model(&initial).unwrap();
+    let first = h::last_scene(&initial).nodes[0].id;
+    let origins: Array<i32> = [1, 0];
+    for (key in move origins) {
+        let b = h::backend([
+            h::key(7, 1, 0), h::key(7, 1, 0), selected(first, key),
+        ]);
+        let m = application(boot, update, fields).size(300, 100).run_model(&b).unwrap();
+        let scene = h::last_scene(&b);
+        if (m.commits != 0 || len(&scene.nodes[..]) != 2) { abort(); }
+        let field = scene.nodes[0];
+        if (key == 1) {
+            // A late IME update cannot change the new focus or old selection.
+            if ((scene.nodes[1].flags & 1) == 0 || field.cursor != field.anchor) { abort(); }
+        } else {
+            // An accessibility client can explicitly select another field.
+            if ((field.flags & 1) == 0 || field.anchor != 1 || field.cursor != 3) { abort(); }
+        }
+    }
+}
+
+fn erase(ms: u64) -> p::Event {
+    let @e = h::commit("");
+    e.input.time_ms = ms;
+    e.input.start = 0;
+    e.input.length = 1;
+    move e
+}
+
+fn in_flight() -> void {
+    let @tab = h::key(7, 1, 0);
+    tab.input.time_ms = 11;
+    // Both deletions refer to the same letter in "old". Only the first
+    // should change the value. A plain commit still uses the live caret.
+    let b = h::delayed([move tab, erase(25), erase(26), h::commit("x")], 10);
+    let m = application(boot, update, screen).size(300, 50).run_model(&b).unwrap();
+    if (m.commits != 2 || !str::equal(str::as_bytes(&m.value), "xld")) { abort(); }
+}
+
+fn main() -> void {
+    test_preedit();
+    test_edit();
+    test_selection_owner();
+    in_flight();
+}

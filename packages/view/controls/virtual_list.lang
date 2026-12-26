@@ -1,0 +1,257 @@
+// A range owns only indices and dimensions. The caller borrows the model
+// while building the requested rows and can release it before dispatch.
+import view;
+import /collections as c;
+import /math as math;
+
+export struct RowRange {
+    first: usize;
+    end: usize;
+    before: f64;
+    after: f64;
+    offset: f64;
+    total: f64;
+}
+
+fn clamp(value: f64, limit: f64) -> f64 {
+    if (limit <= 0.0 || !(value > 0.0)) { 0.0 }
+    else if (value > limit) { limit }
+    else { value }
+}
+
+fn overscanned(first: usize, end: usize, count: usize, extra: usize) -> (usize, usize) {
+    let begin = if (first < extra) { 0 } else { first - extra };
+    let limit = if (count - end < extra) { count } else { end + extra };
+    (begin, limit)
+}
+
+fn empty(offset: f64, total: f64) -> RowRange {
+    RowRange { first: 0, end: 0, before: 0.0, after: total, offset: clamp(offset, total), total: total }
+}
+
+fn fixed_index(y: f64, height: f64, count: usize) -> usize {
+    let q = y / height;
+    if (q >= count as f64) { return count; }
+    let i = q as usize;
+    // Compare against the actual shared edge after floating-point division.
+    if (i > 0 && (i as f64) * height > y) { return i - 1; }
+    if (i < count && ((i + 1) as f64) * height <= y) { return i + 1; }
+    i
+}
+
+export fn fixed(count: usize, row_height: f64, offset: f64, viewport: f64, overscan: usize) -> RowRange {
+    let total = (count as f64) * row_height;
+    if (!(row_height > 0.0) || !math::is_finite(total)) { abort(); }
+    if (count == 0 || !(viewport > 0.0)) { return empty(offset, total); }
+    let top = clamp(offset, total - viewport);
+    let bottom = clamp(top + viewport, total);
+    let first = fixed_index(top, row_height, count);
+    let @end = fixed_index(bottom, row_height, count);
+    if (end < count && (end as f64) * row_height < bottom) { end += 1; }
+    let (a, b) = overscanned(first, end, count, overscan);
+    RowRange { first: a, end: b, before: (a as f64) * row_height,
+        after: total - (b as f64) * row_height, offset: top, total: total }
+}
+
+export enum Error { DuplicateKey(i64), InvalidWidth, InvalidEstimate, Overflow }
+
+struct Entry { key: i64; width: f64; height: f64; }
+
+export struct Rows {
+    private width: f64;
+    private estimate: f64;
+    private entries: Array<Entry>;
+    private index: c::Map<i64, usize>;
+    private sums: Array<f64>;
+}
+
+// In this one-based Fenwick tree, slot i sums the last lowbit(i) rows
+// in the first i entries. Every point update touches O(log n) slots.
+fn lowbit(i: usize) -> usize { i & ((~i) + 1) }
+
+fn highest(n: usize) -> usize {
+    let @step: usize = 1;
+    while (step <= n / 2) { step *= 2; }
+    step
+}
+
+// Prefix queries and boundary searches add blocks in the same order.
+fn prefix(sums: &[f64], end: usize) -> f64 {
+    let @sum = 0.0;
+    let @index: usize = 0;
+    let @step = highest(end);
+    while (step > 0) {
+        if ((end & step) != 0) {
+            index += step;
+            sum += sums[index];
+        }
+        step /= 2;
+    }
+    sum
+}
+
+fn search(sums: &[f64], y: f64, inclusive: bool) -> usize {
+    let @index: usize = 0;
+    let @covered = 0.0;
+    let @step = highest(len(sums) - 1);
+    while (step > 0) {
+        let next = index + step;
+        if (next < len(sums)) {
+            let edge = covered + sums[next];
+            if (edge < y || (inclusive && edge == y)) {
+                index = next;
+                covered = edge;
+            }
+        }
+        step /= 2;
+    }
+    index
+}
+
+fn lookup(rows: &Rows, key: i64) -> Option<usize> {
+    match (c::map_get(&(*rows).index, key)) {
+        Option::Some(i) => Option::Some(*i),
+        _ => Option::None,
+    }
+}
+
+fn cached(previous: Option<&Rows>, key: i64) -> Entry {
+    match (previous) {
+        Option::Some(old) => match (lookup(old, key)) {
+            Option::Some(i) => { return (*old).entries[i]; },
+            _ => {},
+        },
+        _ => {},
+    }
+    Entry { key: key, width: -1.0, height: 0.0 }
+}
+
+export fn key_at(rows: &Rows, index: usize) -> i64 { (*rows).entries[index].key }
+
+export fn measured(rows: &Rows, index: usize) -> bool {
+    (*rows).entries[index].width == (*rows).width
+}
+
+export fn height_at(rows: &Rows, index: usize) -> f64 {
+    if (measured(rows, index)) { (*rows).entries[index].height } else { (*rows).estimate }
+}
+
+export fn top_of(rows: &Rows, index: usize) -> f64 {
+    prefix(&(*rows).sums[..], index)
+}
+
+fn build(keys: &[i64], width: f64, estimate: f64, previous: Option<&Rows>) -> Result<Rows, Error> {
+    if (!(width > 0.0) || !math::is_finite(width)) { return Result::Err(Error::InvalidWidth); }
+    if (!(estimate > 0.0) || !math::is_finite(estimate)) { return Result::Err(Error::InvalidEstimate); }
+    let @index = c::map::<i64, usize>();
+    let @entries = array::<Entry>();
+    let @sums = [0.0];
+    for (i in 0..len(keys)) {
+        let key = keys[i];
+        match (c::map_insert(&mut index, key, i)) {
+            Option::Some(_) => { return Result::Err(Error::DuplicateKey(key)); },
+            _ => {},
+        }
+        let entry = cached(previous, key);
+        push(&mut entries, entry);
+        push(&mut sums, if (entry.width == width) { entry.height } else { estimate });
+    }
+    // Each slot contributes to its immediate ancestor exactly once.
+    for (i in 1..len(&sums[..])) {
+        let j = i + lowbit(i);
+        if (j < len(&sums[..])) {
+            let value = sums[i];
+            sums[j] += value;
+        }
+    }
+    if (!math::is_finite(prefix(&sums[..], len(keys)))) { return Result::Err(Error::Overflow); }
+    Result::Ok(Rows { width: width, estimate: estimate, entries: move entries,
+        index: move index, sums: move sums })
+}
+
+export fn rows(keys: &[i64], width: f64, estimate: f64) -> Result<Rows, Error> {
+    build(keys, width, estimate, Option::None)
+}
+
+export fn visible(rows: &Rows, offset: f64, viewport: f64, overscan: usize) -> RowRange {
+    let count = len(&(*rows).entries[..]);
+    let sums = &(*rows).sums[..];
+    let total = prefix(sums, count);
+    if (count == 0 || !(viewport > 0.0)) { return empty(offset, total); }
+    let top = clamp(offset, total - viewport);
+    let bottom = clamp(top + viewport, total);
+    let first = search(sums, top, true);
+    let end = search(sums, bottom, false) + 1;
+    let (a, b) = overscanned(first, end, count, overscan);
+    RowRange { first: a, end: b, before: prefix(sums, a), after: total - prefix(sums, b),
+        offset: top, total: total }
+}
+
+struct Anchor { key: i64; inset: f64; }
+
+fn anchor(rows: &Rows, offset: f64) -> Option<Anchor> {
+    let i = search(&(*rows).sums[..], offset, true);
+    if (i >= len(&(*rows).entries[..])) { return Option::None; }
+    Option::Some(Anchor { key: key_at(rows, i), inset: offset - top_of(rows, i) })
+}
+
+fn restore(rows: &Rows, old: Option<Anchor>, offset: f64) -> f64 {
+    match (old) {
+        Option::Some(a) => match (lookup(rows, a.key)) {
+            Option::Some(i) => {
+                let within = if (a.inset > 0.0 && a.inset < height_at(rows, i)) { a.inset } else { 0.0 };
+                return top_of(rows, i) + within;
+            },
+            _ => {},
+        },
+        _ => {},
+    }
+    clamp(offset, top_of(rows, len(&(*rows).entries[..])))
+}
+
+// Validate the full replacement before losing the old key index.
+export fn sync(rows: &mut Rows, keys: &[i64], width: f64, offset: f64) -> Result<f64, Error> {
+    let previous = anchor(&*rows, offset);
+    let next = build(keys, width, (*rows).estimate, Option::Some(&*rows))?;
+    let adjusted = restore(&next, previous, offset);
+    *rows = move next;
+    Result::Ok(adjusted)
+}
+
+fn update(rows: &mut Rows, key: i64, width: f64, height: f64, offset: f64) -> f64 {
+    let i = match (lookup(&*rows, key)) {
+        Option::Some(index) => index,
+        _ => { return offset; },
+    };
+    let delta = height - height_at(&*rows, i);
+    let total = top_of(&*rows, len(&(*rows).entries[..]));
+    if (!math::is_finite(total + delta)) { return offset; }
+    let previous = anchor(&*rows, offset);
+    (*rows).entries[i] = Entry { key: key, width: width, height: height };
+    let @j = i + 1;
+    while (j < len(&(*rows).sums[..])) {
+        (*rows).sums[j] += delta;
+        j += lowbit(j);
+    }
+    restore(&*rows, previous, offset)
+}
+
+export fn measure(rows: &mut Rows, key: i64, width: f64, height: f64, offset: f64) -> f64 {
+    if (width != (*rows).width || !(height > 0.0) || !math::is_finite(height)) { return offset; }
+    update(rows, key, width, height, offset)
+}
+
+export fn invalidate(rows: &mut Rows, key: i64, offset: f64) -> f64 {
+    let estimate = (*rows).estimate;
+    update(rows, key, -1.0, estimate, offset)
+}
+
+// The fragment keeps a stable matching parent for visible row keys.
+// Empty layout boxes supply the unbuilt content's extent without labels.
+export fn windowed<M>(range: RowRange, items: Array<View<M>>) -> Layout<M> {
+    if (range.first > range.end || len(&items[..]) != range.end - range.first) { abort(); }
+    let before = column(array::<View<M>>()).height(range.before).into_view();
+    let body = fragment(move items).into_view();
+    let after = column(array::<View<M>>()).height(range.after).into_view();
+    column([move before, move body, move after]).width(layout::Length::Fill)
+}

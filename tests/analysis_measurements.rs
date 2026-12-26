@@ -109,6 +109,8 @@ fn assert_counts(name: &str, actual: &Measurement, expected: MeasurementCounts) 
     assert_eq!(actual, expected, "{name}: pinned measurement changed");
 }
 
+// Fact counts include stored deltas and live cursors. A terminator releases
+// its cursor. Entry counts and work items describe the expanded analysis.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct MeasurementCounts {
     contexts: usize,
@@ -184,7 +186,7 @@ fn arithmetic_and_loop_measurement_is_deterministic() {
             contexts: 1,
             waiters: 0,
             partition_entries: 53,
-            facts: 313,
+            facts: 236,
             processed_items: 70,
         },
     );
@@ -200,7 +202,7 @@ fn closure_measurement_is_deterministic() {
             contexts: 3,
             waiters: 2,
             partition_entries: 79,
-            facts: 600,
+            facts: 473,
             processed_items: 73,
         },
     );
@@ -216,7 +218,7 @@ fn generator_measurement_is_deterministic() {
             contexts: 2,
             waiters: 0,
             partition_entries: 225,
-            facts: 4697,
+            facts: 3093,
             processed_items: 189,
         },
     );
@@ -232,7 +234,7 @@ fn recursion_measurement_is_deterministic() {
             contexts: 4,
             waiters: 5,
             partition_entries: 155,
-            facts: 854,
+            facts: 693,
             processed_items: 164,
         },
     );
@@ -250,7 +252,7 @@ fn array_measurement_is_deterministic() {
             contexts: 1,
             waiters: 0,
             partition_entries: 47,
-            facts: 317,
+            facts: 251,
             processed_items: 45,
         },
     );

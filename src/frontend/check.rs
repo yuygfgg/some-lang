@@ -863,7 +863,7 @@ impl SourceChecker<'_> {
     }
 }
 
-fn strip_parens(expr: &ast::Expr) -> &ast::Expr {
+pub(super) fn strip_parens(expr: &ast::Expr) -> &ast::Expr {
     match &expr.kind {
         ExprKind::Paren(inner) => strip_parens(inner),
         _ => expr,
@@ -881,7 +881,7 @@ fn place_has_deref(expr: &ast::Expr) -> bool {
     }
 }
 
-fn place_root_path(expr: &ast::Expr) -> Option<(&ast::Expr, &str)> {
+pub(super) fn place_root_path(expr: &ast::Expr) -> Option<(&ast::Expr, &str)> {
     match &expr.kind {
         ExprKind::Path(path) => {
             let [segment] = path.segments.as_slice() else {

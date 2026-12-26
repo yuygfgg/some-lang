@@ -1,0 +1,140 @@
+// The model owns the offset. The mounted thumb keeps only the pointer's
+// relative position during a drag, so a rebuild cannot reset the offset.
+import view;
+import view/platform as p;
+import /math as math;
+
+struct Grab { fraction: f64; pointer_y: f64; }
+struct Scrollbar { grab: Option<Grab>; }
+struct Track { top: f64; height: f64; travel: f64; limit: f64; offset: f64; step: f64; }
+
+export fn scrollbar<M>(total: f64, offset: f64, step: f64) -> Custom<M> {
+    if (!(total >= 0.0 && step > 0.0) || !math::is_finite(total)
+        || !math::is_finite(offset) || !math::is_finite(step)) { abort(); }
+    let values: Array<i64> = [bit_cast(total), bit_cast(offset), bit_cast(step)];
+    let state = Scrollbar { grab: Option::None };
+    custom::<M>(0x7363726f6c6c6572, "Scroll position", boxed(move state), move values)
+        .width(16).height(layout::Length::Fill).range(scroll_range)
+}
+
+fn clamp(x: f64, limit: f64) -> f64 {
+    if (x < 0.0) { 0.0 } else if (x > limit) { limit } else { x }
+}
+
+fn track(bounds: p::Rect, data: &[i64]) -> Track {
+    let total: f64 = bit_cast(data[0]);
+    let offset: f64 = bit_cast(data[1]);
+    let step: f64 = bit_cast(data[2]);
+    geometry(bounds.h, total, offset, step)
+}
+
+fn geometry(h: f64, total: f64, offset: f64, step: f64) -> Track {
+    let limit = if (total > h) { total - h } else { 0.0 };
+    let ideal = if (limit > 0.0) { h * (h / total) } else { h };
+    let height = if (ideal >= 28.0) { ideal } else { clamp(28.0, h) };
+    let travel = h - height;
+    let current = clamp(offset, limit);
+    let y = if (limit > 0.0) { travel * (current / limit) } else { 0.0 };
+    Track { top: y, height: height, travel: travel, limit: limit, offset: current, step: step }
+}
+
+fn scroll_range(drawing: &Drawing, data: &[i64]) -> p::ValueRange {
+    let t = track((*drawing).bounds, data);
+    p::ValueRange { minimum: 0.0, maximum: t.limit, current: t.offset, step: t.step }
+}
+
+fn propose(reply: &mut Reply, t: Track, target: f64) -> void {
+    let position = clamp(target, t.limit);
+    if (position != t.offset) { (*reply).signal = Option::Some(Signal::Scroll(position)); }
+}
+
+fn slide(reply: &mut Reply, t: Track, fraction: f64, y: f64) -> void {
+    let next = (y - fraction * t.height) / t.travel;
+    propose(reply, t, clamp(next, 1.0) * t.limit);
+}
+
+// A release at the last pointer position must not overwrite a newer
+// offset from a wheel, an accessibility action or a content update.
+fn drag(s: &mut Scrollbar, e: &Interaction, reply: &mut Reply, t: Track) -> void {
+    let y = (*e).input.y;
+    match ((*s).grab) {
+        Option::Some(g) => {
+            if (g.pointer_y == y) { return; }
+            (*s).grab = Option::Some(Grab { fraction: g.fraction, pointer_y: y });
+            slide(reply, t, g.fraction, y - (*e).bounds.y);
+        },
+        _ => {},
+    }
+}
+
+fn navigate(reply: &mut Reply, t: Track, input: p::Input) -> void {
+    let @key = input.key;
+    if (input.kind == 17) {
+        if (key == 2) {
+            if (math::is_finite(input.x)) { propose(reply, t, input.x); }
+            return;
+        }
+        key = match (key) { 3 => 8, 4 => 7, _ => { return; }, };
+    }
+    match (key) {
+        7 => propose(reply, t, t.offset - t.step),
+        8 => propose(reply, t, t.offset + t.step),
+        9 => propose(reply, t, 0.0),
+        10 => propose(reply, t, t.limit),
+        _ => {},
+    }
+}
+
+impl interact(s: &mut Scrollbar, e: &Interaction, data: &[i64]) -> Reply {
+    let @reply = idle();
+    let t = track((*e).bounds, data);
+    let y = (*e).input.y - (*e).bounds.y;
+    let key = match ((*e).phase) { Phase::Key => true, _ => false, };
+    if (t.limit <= 0.0 || (!key && t.travel <= 0.0)) {
+        (*s).grab = Option::None;
+        return move reply;
+    }
+    match ((*e).phase) {
+        Phase::Down => {
+            let range = (*e).displayed_range;
+            let h = (*e).bounds.h;
+            let shown = if (range.step > 0.0) {
+                geometry(h, range.maximum + h, range.current, range.step)
+            } else { t };
+            if (shown.travel <= 0.0) { return move reply; }
+            let inside = y >= shown.top && y < shown.top + shown.height;
+            let fraction = if (inside) { (y - shown.top) / shown.height } else { 0.5 };
+            (*s).grab = Option::Some(Grab { fraction: fraction, pointer_y: (*e).input.y });
+            reply.capture = Capture::Drag;
+            reply.focus = true;
+            reply.redraw = true;
+            if (!inside) { slide(&mut reply, t, fraction, y); }
+        },
+        Phase::Move => drag(&mut *s, e, &mut reply, t),
+        Phase::Up => {
+            drag(&mut *s, e, &mut reply, t);
+            (*s).grab = Option::None;
+            reply.redraw = true;
+        },
+        Phase::Cancel => {
+            (*s).grab = Option::None;
+            reply.redraw = true;
+        },
+        Phase::Key => navigate(&mut reply, t, (*e).input),
+        _ => {},
+    }
+    move reply
+}
+
+impl draw_widget(s: &mut Scrollbar, drawing: &Drawing, data: &[i64], scene: &mut p::Scene) {
+    let r = (*drawing).bounds;
+    let t = track(r, data);
+    if (t.limit <= 0.0 || r.w <= 0.0 || r.h <= 0.0) { return; }
+    let held = match ((*s).grab) { Option::Some(_) => true, _ => false, };
+    let inset = r.w * (if (held || (*drawing).hovered) { 0.22 } else { 0.31 });
+    let ink = if (held) { (*drawing).theme.accent } else { (*drawing).theme.muted };
+    let rect = p::rect(r.x + inset, r.y + t.top, r.w - 2.0 * inset, t.height);
+    let @thumb = p::draw(1, rect, ink);
+    thumb.radius = rect.w * 0.5;
+    push(&mut (*scene).commands, thumb);
+}

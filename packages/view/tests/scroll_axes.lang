@@ -1,0 +1,82 @@
+import view;
+import view/headless as h;
+import view/platform as p;
+import /unwrap;
+
+enum Msg { Inner(f64), Outer(f64, f64), Press(i64) }
+struct Model {
+    inner: f64;
+    x: f64;
+    y: f64;
+    presses: i64;
+    history: Array<(f64, f64, f64)>;
+    editor: document::Buffer;
+}
+
+fn boot() -> Model {
+    let d = document::from("This line is wide enough to scroll inside the editor.").unwrap();
+    Model { inner: 10.0, x: 0.0, y: 0.0, presses: 0, history: array(), editor: document::buffer(1, move d) }
+}
+
+fn update(m: &mut Model, msg: Msg) -> void {
+    match (msg) {
+        Msg::Inner(x) => { (*m).inner = x; },
+        Msg::Outer(x, y) => { (*m).x = x; (*m).y = y; },
+        Msg::Press(id) => { (*m).presses = (*m).presses * 10 + id; return; },
+    }
+    let offsets = ((*m).inner, (*m).x, (*m).y);
+    push(&mut (*m).history, offsets);
+}
+
+fn screen(m: &Model) -> View<Msg> {
+    let items = row([
+        button("A").on_press(Msg::Press(1)).width(100).height(80).into_view(),
+        button("B").on_press(Msg::Press(2)).width(100).height(80).into_view(),
+    ]).into_view();
+    let body = column([
+        scrollable(move items).offset_x((*m).inner).on_scroll(|x| Msg::Inner(x))
+            .horizontal().width(120).height(80).into_view(),
+        text_editor("Line", &(*m).editor).word_wrap(false).read_only().width(120).height(80).into_view(),
+    ]).width(260).height(260).into_view();
+    scrollable(move body).both_axes().offset_x((*m).x).offset_y((*m).y)
+        .on_scroll_xy(|x, y| Msg::Outer(x, y)).into_view()
+}
+
+fn scroll(y: f64, dx: f64, dy: f64, shift: bool) -> p::Event {
+    let @e = h::pointer(6, 20.0, y);
+    e.input.dx = dx;
+    e.input.dy = dy;
+    if (shift) { e.input.mods = 1; }
+    move e
+}
+
+fn main() -> void {
+    let b = h::backend([
+        // The editor consumes horizontal motion. The parent consumes only
+        // the vertical part of the diagonal wheel event.
+        scroll(94.0, 40.0, 12.0, false),
+        scroll(94.0, -70.0, -12.0, false),
+        // The inner strip can use 70 of 85 horizontal units. Its parent
+        // receives 15 units and the full vertical delta as one message.
+        scroll(20.0, 85.0, 20.0, false),
+        h::pointer(4, 32.0, 20.0), h::pointer(5, 32.0, 20.0),
+        scroll(20.0, 0.0, -100.0, true),
+        h::pointer(4, 32.0, 20.0), h::pointer(5, 32.0, 20.0),
+        scroll(20.0, 35.0, -10.0, false),
+        scroll(20.0, 85.0, -10.0, false),
+    ]);
+    let result = application(boot, update, screen).size(120, 100).run_model(&b).unwrap();
+    let expected = [
+        (10.0, 0.0, 12.0), (10.0, 0.0, 0.0),
+        (80.0, 0.0, 0.0), (80.0, 15.0, 20.0),
+        (0.0, 15.0, 20.0), (0.0, 0.0, 20.0),
+        (35.0, 0.0, 20.0), (35.0, 0.0, 10.0),
+        (80.0, 0.0, 10.0), (80.0, 40.0, 0.0),
+    ];
+    if (result.presses != 21 || len(&result.history[..]) != len(&expected[..])) { abort(); }
+    for (i in 0..len(&expected[..])) {
+        let (inner, x, y) = result.history[i];
+        let (a, b, c) = expected[i];
+        if (inner != a || x != b || y != c) { abort(); }
+    }
+}

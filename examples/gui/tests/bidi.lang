@@ -1,0 +1,49 @@
+import view;
+import view/qt as qt;
+import view/qt/driver as driver;
+import /bytes as bytes;
+import /string as str;
+import /unwrap;
+
+struct Model { text: str::String; edits: i64; }
+
+fn boot() -> Model {
+    // Three Hebrew letters in logical order.
+    let text = str::from(&[0xd7, 0x90, 0xd7, 0x91, 0xd7, 0x92]).unwrap();
+    Model { text: move text, edits: 0 }
+}
+
+fn screen(m: &Model) -> View<str::String> {
+    text_input("Name", str::as_bytes(&(*m).text)).on_input(|value| move value).into_view()
+}
+
+fn update(m: &mut Model, text: str::String) -> void {
+    (*m).text = move text;
+    (*m).edits += 1;
+    let data = str::as_bytes(&(*m).text);
+    if ((*m).edits == 1 && !bytes::equal(data, &[0xd7, 0x91, 0xd7, 0x92])) { abort(); }
+    if ((*m).edits == 2 && !bytes::equal(data, &[0xd7, 0x91])) { abort(); }
+    if ((*m).edits == 3 && len(data) != 0) { abort(); }
+}
+
+fn observe(m: &Model, event: &platform::Event) -> Option<str::String> {
+    let input = (*event).input;
+    if (input.kind == 16 && input.frame == 1) {
+        // Tab focuses the field. Home, Left, Backspace remove the first
+        // letter. End, Right, Delete remove the last. Select All, Left
+        // collapses to the logical end, so Backspace removes the middle.
+        let keys: [i32; 10] = [1, 9, 5, 11, 10, 6, 12, 13, 5, 11];
+        for (key in &keys[..]) {
+            if (!driver::key(*key, 0)) { abort(); }
+        }
+        if (!driver::close()) { abort(); }
+    }
+    Option::None
+}
+
+fn main() -> void {
+    let backend = qt::backend();
+    let model = application(boot, update, screen).title("Right to left")
+        .size(320, 64).on_event(observe).run_model(&backend).unwrap();
+    if (model.edits != 3) { abort(); }
+}

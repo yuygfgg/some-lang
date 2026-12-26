@@ -1,0 +1,81 @@
+import view/effects as fx;
+import view/platform as p;
+import view/platform/vector as v;
+
+extern "C" struct PixelEffects {
+    toolbar: usize;
+    edge: usize;
+    content: usize;
+    isolated: usize;
+    small: usize;
+    ramp: usize;
+    masked: usize;
+    opacity: usize;
+}
+
+extern "C" fn verify_pixels(fill: &p::Draw, text: &p::TextRequest, output: &mut p::Metrics,
+    vectors: &[p::Draw], filters: &PixelEffects, effects: &[p::Effect], samples: &[f64]) -> bool;
+
+fn record(scene: &mut p::Scene, effect: fx::Effect) -> usize {
+    fx::record(move scene, &effect)
+}
+
+fn ramp(distance: f64) -> f64 { 0.25 + 0.75 * distance }
+fn fade(x: f64, y: f64) -> f64 { x * (1.0 - y) }
+
+fn filters(scene: &mut p::Scene) -> PixelEffects {
+    PixelEffects {
+        toolbar: record(&mut *scene, fx::gaussian(7.0)),
+        edge: record(&mut *scene, fx::gaussian(3.0)),
+        content: record(&mut *scene, fx::gaussian(2.0)),
+        isolated: record(&mut *scene, fx::gaussian(4.0)),
+        small: record(&mut *scene, fx::gaussian(1.0)),
+        ramp: record(&mut *scene, fx::profile(2.5, 2, ramp)),
+        masked: record(&mut *scene, fx::mask(fx::separable(2.5, ramp), fade)),
+        opacity: record(&mut *scene, fx::opacity_grid(2, 2, fade)),
+    }
+}
+
+fn shapes() -> p::Scene {
+    let @s = p::scene(1);
+    push(&mut s.commands, p::draw(1, p::rect(0.0, 0.0, 96.0, 80.0), 0xffffffff));
+    v::push_transform(&mut s, v::Affine { xx: 0.0, yx: 1.0, xy: -1.0, yy: 0.0, dx: 60.0, dy: 10.0 });
+    v::push_transform(&mut s, v::Affine { xx: 1.0, yx: 0.0, xy: 0.0, yy: 1.0, dx: 4.0, dy: 4.0 });
+    // Cut a hole in a square. The clip applies when the layer returns.
+    v::push_clip(&mut s, &[
+        v::Segment::Move(0.0, 0.0), v::Segment::Line(32.0, 0.0),
+        v::Segment::Line(32.0, 32.0), v::Segment::Line(0.0, 32.0), v::Segment::Close,
+        v::Segment::Move(10.0, 10.0), v::Segment::Line(22.0, 10.0),
+        v::Segment::Line(22.0, 22.0), v::Segment::Line(10.0, 22.0), v::Segment::Close,
+    ]);
+    let @group = p::draw(8, p::rect(0.0, 0.0, 0.0, 0.0), 0);
+    group.size = 0.5;
+    push(&mut s.commands, group);
+    v::fill(&mut s, &[
+        v::Segment::Move(0.0, 0.0), v::Segment::Line(48.0, 0.0),
+        v::Segment::Line(48.0, 48.0), v::Segment::Line(0.0, 48.0), v::Segment::Close,
+    ], 0xffff0000);
+    push(&mut s.commands, p::draw(9, p::rect(0.0, 0.0, 0.0, 0.0), 0));
+    v::pop_clip(&mut s);
+    v::stroke(&mut s, &[
+        v::Segment::Move(-2.0, -8.0), v::Segment::Cubic(6.0, -16.0, 26.0, 0.0, 34.0, -8.0),
+        v::Segment::Quad(50.0, -8.0, 50.0, 8.0),
+    ], 0xff0000ff, 5.0);
+    v::pop_transform(&mut s);
+    v::pop_transform(&mut s);
+    push(&mut s.commands, p::draw(1, p::rect(78.0, 4.0, 12.0, 12.0), 0xff0000ff));
+    move s
+}
+
+fn main() -> void {
+    let fill = p::draw(1, p::rect(0.0, 0.0, 480.0, 224.0), 0xfff6f5f3);
+    let text = p::TextRequest {
+        width: 100.0, size: 16.0, flags: 1, offset: 0, length: 8, cursor: 4, x: 0.0, y: 0.0,
+    };
+    let @output = p::metrics();
+    let @scene = shapes();
+    let ids = filters(&mut scene);
+    if (!unsafe { verify_pixels(&fill, &text, &mut output, &scene.commands[..],
+        &ids, &scene.effects[..], &scene.samples[..]) }) { abort(); }
+    if (output.w <= 0.0 || output.caret_x <= 0.0 || output.h <= 0.0) { abort(); }
+}

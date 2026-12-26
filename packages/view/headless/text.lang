@@ -1,0 +1,279 @@
+// Fixed test metrics are independent of installed fonts and screen scale.
+// This model keeps common combining marks and emoji sequences together.
+import /bytes as bytes;
+import /math as math;
+import /utf8 as utf8;
+import view/platform as p;
+
+enum Category { Word, Space, Punctuation }
+impl eq(a: &Category, b: &Category) -> bool {
+    match ((*a, *b)) {
+        (Category::Word, Category::Word) => true,
+        (Category::Space, Category::Space) => true,
+        (Category::Punctuation, Category::Punctuation) => true,
+        _ => false,
+    }
+}
+struct Cell { start: usize; columns: usize; soft: bool; hard: bool; category: Category; }
+struct Line { start: usize; end: usize; columns: usize; }
+
+fn wide(c: u32) -> bool {
+    (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf)
+        || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff)
+        || (c >= 0xff01 && c <= 0xff60) || (c >= 0x1f000 && c <= 0x1faff)
+        || (c >= 0x20000 && c <= 0x3ffff)
+}
+
+fn extends(c: u32) -> bool {
+    (c >= 0x300 && c <= 0x36f) || (c >= 0x1ab0 && c <= 0x1aff)
+        || (c >= 0x1dc0 && c <= 0x1dff) || (c >= 0x20d0 && c <= 0x20ff)
+        || (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0xfe20 && c <= 0xfe2f)
+        || (c >= 0x1f3fb && c <= 0x1f3ff) || (c >= 0xe0100 && c <= 0xe01ef)
+}
+
+// Use the same three classes for word movement and word selection. The
+// fixed metrics only distinguish ASCII punctuation from ordinary letters.
+fn category(c: u32, hard: bool) -> Category {
+    if (hard || c == 32 || c == 9 || c == 0xa0 || c == 0x3000) { return Category::Space; }
+    if ((c >= 33 && c <= 47) || (c >= 58 && c <= 64) ||
+        (c >= 91 && c <= 96 && c != 95) || (c >= 123 && c <= 126)) {
+        return Category::Punctuation;
+    }
+    Category::Word
+}
+
+fn cells(text: &[u8]) -> Option<Array<Cell>> {
+    let @out = array::<Cell>();
+    let @i: usize = 0;
+    let @join = false;
+    let @regional = false;
+    while (i < len(text)) {
+        let start = i;
+        let (c, n) = match (utf8::decode(text, i)) {
+            Result::Ok(value) => value,
+            Result::Err(_) => { return Option::None; },
+        };
+        i += n;
+        if (c == 13 && i < len(text) && text[i] == 10) { i += 1; }
+        let hard = c == 10 || c == 13 || c == 0x85 || c == 0x2028 || c == 0x2029;
+        let flag = c >= 0x1f1e6 && c <= 0x1f1ff;
+        let count = len(&out[..]);
+        let merge = !hard && count > 0 && !out[count - 1].hard
+            && (join || c == 0x200d || extends(c) || (flag && regional));
+        if (merge) {
+            if (wide(c) || c == 0xfe0f) { out[count - 1].columns = 2; }
+        } else {
+            let columns: usize = if (c == 9) { 4 } else if (wide(c)) { 2 } else { 1 };
+            let soft = c == 32 || c == 9 || c == 45 || wide(c);
+            push(&mut out, Cell { start: start, columns: columns, soft: soft, hard: hard,
+                category: category(c, hard) });
+        }
+        join = c == 0x200d;
+        regional = flag && !regional;
+    }
+    Option::Some(move out)
+}
+
+// A preferred break consumes the space at the end of the current line.
+// When a single word is too long, continue it on a cell boundary.
+fn split(items: &[Cell], advance: f64, limit: f64) -> Array<Line> {
+    let @lines = array::<Line>();
+    let @first: usize = 0;
+    let @i: usize = 0;
+    let @width: usize = 0;
+    let @soft = Line { start: 0, end: 0, columns: 0 };
+    while (i < len(items)) {
+        let c = items[i];
+        if (c.hard) {
+            push(&mut lines, Line { start: first, end: i, columns: width });
+            i += 1;
+            first = i;
+            width = 0;
+        } else if (limit > 0.0 && first < i && ((width + c.columns) as f64) * advance > limit) {
+            if (soft.end > first) {
+                push(&mut lines, soft);
+                first = soft.end;
+                width -= soft.columns;
+            } else {
+                push(&mut lines, Line { start: first, end: i, columns: width });
+                first = i;
+                width = 0;
+            }
+        } else {
+            width += c.columns;
+            i += 1;
+            if (c.soft) { soft = Line { start: first, end: i, columns: width }; }
+        }
+    }
+    push(&mut lines, Line { start: first, end: i, columns: width });
+    move lines
+}
+
+fn origin(q: p::TextRequest, width: f64) -> f64 {
+    if (q.width <= 0.0) { return 0.0; }
+    if ((q.flags & 2) != 0) { return (q.width - width) * 0.5; }
+    if ((q.flags & 4) != 0) { return q.width - width; }
+    0.0
+}
+
+fn boundary(items: &[Cell], i: usize, end: usize) -> usize {
+    if (i < len(items)) { items[i].start } else { end }
+}
+
+fn start_of_run(items: &[Cell], index: usize) -> usize {
+    let @i = index;
+    while (i > 0 && items[i-1].category == items[index].category) { i -= 1; }
+    i
+}
+
+fn end_of_run(items: &[Cell], index: usize) -> usize {
+    let @i = index + 1;
+    while (i < len(items) && items[i].category == items[index].category) { i += 1; }
+    i
+}
+
+fn previous_word(items: &[Cell], cursor: usize) -> usize {
+    let @i = cursor;
+    while (i > 0 && items[i-1].category == Category::Space) { i -= 1; }
+    if (i == 0) { 0 } else { start_of_run(items, i-1) }
+}
+
+fn next_word(items: &[Cell], cursor: usize) -> usize {
+    if (cursor >= len(items)) { return len(items); }
+    let @i = end_of_run(items, cursor);
+    while (i < len(items) && items[i].category == Category::Space) { i += 1; }
+    i
+}
+
+fn locate(q: p::TextRequest, items: &[Cell]) -> p::Metrics {
+    let advance = q.size * 0.6;
+    let height = q.size * 1.25;
+    let limit = if ((q.flags & 16) == 0) { 0.0 } else { q.width };
+    let lines = split(items, advance, limit);
+    let @result = p::metrics();
+    result.baseline = q.size;
+    result.h = height * (len(&lines[..]) as f64);
+    let @cursor = len(items);
+    while (cursor > 0 && boundary(items, cursor, q.length) > q.cursor) { cursor -= 1; }
+    if (cursor > 0) { result.prev = items[cursor - 1].start; }
+    result.next = boundary(items, cursor + 1, q.length);
+    result.left = result.prev;
+    result.right = result.next;
+    result.word_prev = boundary(items, previous_word(items, cursor), q.length);
+    result.word_next = boundary(items, next_word(items, cursor), q.length);
+
+    let @caret_line: usize = 0;
+    let @hit_line: usize = 0;
+    for (i in 0..len(&lines[..])) {
+        let width = (lines[i].columns as f64) * advance;
+        if (width > result.w) { result.w = width; }
+        if (lines[i].start <= cursor) { caret_line = i; }
+        if ((i as f64) * height <= q.y) { hit_line = i; }
+    }
+    if ((q.flags & 256) != 0 && caret_line > 0 && lines[caret_line-1].end == cursor) {
+        caret_line -= 1;
+    }
+    let caret = lines[caret_line];
+    result.line_start = boundary(items, caret.start, q.length);
+    result.line_end = boundary(items, caret.end, q.length);
+    result.caret_h = height;
+    result.caret_y = (caret_line as f64) * height;
+    result.caret_x = origin(q, (caret.columns as f64) * advance);
+    for (i in caret.start..cursor) {
+        result.caret_x += (items[i].columns as f64) * advance;
+    }
+    let line = lines[hit_line];
+    let @x = origin(q, (line.columns as f64) * advance);
+    result.hit_line_start = boundary(items, line.start, q.length);
+    result.hit_line_end = boundary(items, line.end, q.length);
+    result.hit = result.hit_line_end;
+    result.hit_start = result.hit;
+    result.hit_end = result.hit;
+    let @glyph = line.start;
+    for (i in line.start..line.end) {
+        let width = (items[i].columns as f64) * advance;
+        glyph = i;
+        if (q.x < x + width) {
+            result.hit = if (q.x < x + width * 0.5) { items[i].start }
+                else { boundary(items, i+1, q.length) };
+            break;
+        }
+        x += width;
+    }
+    if (glyph < line.end) {
+        let @first = glyph;
+        let @end = glyph + 1;
+        if (!(items[glyph].category == Category::Punctuation)) {
+            first = start_of_run(items, glyph);
+            end = end_of_run(items, glyph);
+        }
+        if (first < line.start && items[glyph].category == Category::Space) { first = line.start; }
+        if (end > line.end && items[glyph].category == Category::Space) { end = line.end; }
+        result.hit_start = items[first].start;
+        result.hit_end = boundary(items, end, q.length);
+    }
+    result
+}
+
+export fn measure(requests: &[p::TextRequest], bytes: &[u8], out: &mut [p::Metrics]) -> bool {
+    if (len(requests) != len(&*out)) { return false; }
+    for (i in 0..len(requests)) {
+        let q = requests[i];
+        if (q.offset > len(bytes) || q.length > len(bytes) - q.offset) { return false; }
+        if (!(q.size > 0.0 && q.size <= 4096.0) || !math::is_finite(q.width)
+            || !math::is_finite(q.x) || !math::is_finite(q.y)) { return false; }
+        match (cells(&bytes[q.offset..q.offset + q.length])) {
+            Option::Some(items) => { out[i] = locate(q, &items[..]); },
+            Option::None => { return false; },
+        }
+    }
+    true
+}
+
+fn document(scene: &p::Scene, id: u64) -> Option<&[u8]> {
+    for (node in &(*scene).nodes[..]) {
+        let n = *node;
+        if (n.id == id && n.role == 3 && (n.flags & 64) != 0) {
+            return Option::Some(&(*scene).bytes[n.value_offset..n.value_offset + n.value_length]);
+        }
+    }
+    Option::None
+}
+
+fn splits_character(data: &[u8], i: usize) -> bool {
+    i < len(data) && (data[i] & 0xc0) == 0x80
+}
+
+// Keep complete semantic values in last_scene, including after incremental
+// updates. Only a previous accepted snapshot can supply the base document.
+export fn resolve(scene: &mut p::Scene, previous: &p::Scene) -> bool {
+    let length = len(&(*scene).bytes[..]);
+    for (i in 0..len(&(*scene).nodes[..])) {
+        let @node = (*scene).nodes[i];
+        if ((node.flags & 64) != 0 && node.role != 3) { return false; }
+        if (node.value_offset > length || node.value_length > length - node.value_offset ||
+            node.offset > length || node.length > length - node.offset) { return false; }
+        if ((node.flags & 128) == 0) { continue; }
+        if ((node.flags & 64) == 0) { return false; }
+        let base = match (document(previous, node.id)) {
+            Option::Some(text) => text,
+            _ => { return false; },
+        };
+        let first = node.replace_start;
+        if (first > len(base) || node.replace_length > len(base) - first) { return false; }
+        let end = first + node.replace_length;
+        if (splits_character(base, first) || splits_character(base, end)) { return false; }
+        if (node.value_length > 0x7fffffff - (len(base) - node.replace_length)) { return false; }
+        let inserted = bytes::copy(&(*scene).bytes[node.value_offset..node.value_offset + node.value_length]);
+        node.value_offset = len(&(*scene).bytes[..]);
+        bytes::append(&mut (*scene).bytes, &base[..first]);
+        bytes::append(&mut (*scene).bytes, &inserted[..]);
+        bytes::append(&mut (*scene).bytes, &base[end..]);
+        node.value_length = len(&(*scene).bytes[..]) - node.value_offset;
+        node.flags = node.flags & (~128);
+        node.replace_start = 0;
+        node.replace_length = 0;
+        (*scene).nodes[i] = node;
+    }
+    true
+}

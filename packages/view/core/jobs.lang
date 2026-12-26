@@ -1,0 +1,160 @@
+import /sync as sync;
+import /wait as wait;
+import /mem as mem;
+import /collections as q;
+
+import ./work;
+
+struct Receipt { id: i64; generation: u64; consumed: wait::Event; }
+struct Delivery<M> { message: M; reader: Option<Receipt>; }
+struct Queue<M> {
+    items: q::Deque<Delivery<M>>;
+    closed: bool;
+    waiter: Option<wait::Event>;
+}
+
+export struct Listener<M> { id: i64; read: fn(&Cancellation) -> Option<M>; }
+struct Reader { generation: u64; stop: wait::Event; }
+
+// Only the UI task changes the set of readers. Producers share the queue.
+export struct Inbox<M> {
+    private queue: sync::Mutex<Queue<M>>;
+    private stop: wait::Event;
+    private readers: q::Map<i64, Reader>;
+    private generation: u64;
+}
+
+export fn inbox<M>() -> Inbox<M> {
+    let queue = Queue { items: q::deque::<Delivery<M>>(), closed: false, waiter: Option::None };
+    Inbox { queue: sync::mutex(move queue), stop: wait::event(), readers: q::map(), generation: 0 }
+}
+
+fn deliver<M>(queue: &sync::Mutex<Queue<M>>, packet: Delivery<M>) -> bool {
+    let wake = {
+        let @guard = sync::lock(queue);
+        let data = sync::value(&mut guard);
+        if ((*data).closed) { return false; }
+        q::deque_push_back(&mut (*data).items, move packet);
+        mem::take(&mut (*data).waiter)
+    };
+    match (move wake) {
+        Option::Some(ready) => wait::signal(&ready),
+        _ => {},
+    }
+    true
+}
+
+export fn poll<M>(inbox: &Inbox<M>) -> Option<M> {
+    while (true) {
+        let entry = {
+            let @guard = sync::lock(&(*inbox).queue);
+            let data = sync::value(&mut guard);
+            q::deque_pop_front(&mut (*data).items)
+        };
+        let packet = match (move entry) {
+            Option::Some(value) => move value,
+            Option::None => { return Option::None; },
+        };
+        match (move packet.reader) {
+            Option::Some(ticket) => {
+                wait::signal(&ticket.consumed);
+                let live = match (q::map_get(&(*inbox).readers, ticket.id)) {
+                    Option::Some(r) => (*r).generation == ticket.generation,
+                    _ => false,
+                };
+                if (!live) { continue; }
+            },
+            _ => {},
+        }
+        return Option::Some(move packet.message);
+    }
+    abort()
+}
+
+fn retire(readers: q::Map<i64, Reader>) -> void {
+    let @old = q::map_into_iter(move readers);
+    for ((id, reader) in &mut old) { wait::signal(&reader.stop); }
+}
+
+// The worker can have only one pending value. A replacement generation
+// wakes the old reader and rejects results that were already queued.
+fn stream<M>(sender: sync::Mutex<Queue<M>>, stop: wait::Event, id: i64, generation: u64,
+    @read: fn(&Cancellation) -> Option<M>) -> void {
+    let cancel = cancellation(move stop);
+    while (true) {
+        let message = match (read(&cancel)) {
+            Option::Some(m) => move m,
+            _ => { return; },
+        };
+        let consumed = wait::event();
+        let selector = wait::selector();
+        let _ = wait::add(&selector, stopped(&cancel));
+        let _ = wait::add(&selector, &consumed);
+        let ticket = Receipt { id: id, generation: generation, consumed: move consumed };
+        let packet = Delivery { message: move message, reader: Option::Some(move ticket) };
+        if (!deliver(&sender, move packet)) { return; }
+        match (wait::select(&selector)) { Option::Some(1) => {}, _ => { return; }, }
+    }
+}
+
+fn start<M>(group: &mut TaskGroup, inbox: &mut Inbox<M>, listener: Listener<M>) -> Reader {
+    (*inbox).generation += 1;
+    let generation = (*inbox).generation;
+    let stop = wait::event();
+    spawn_in(group, || with (sender = clone(&(*inbox).queue), stop = clone(&stop),
+        id = listener.id, generation = generation, read = move listener.read) {
+        stream(move sender, move stop, id, generation, move read);
+    });
+    Reader { generation: generation, stop: move stop }
+}
+
+export fn listen<M>(group: &mut TaskGroup, inbox: &mut Inbox<M>, listeners: Array<Listener<M>>) -> void {
+    let @old = mem::replace(&mut (*inbox).readers, q::map());
+    for (listener in move listeners) {
+        let id = listener.id;
+        let reader = match (q::map_remove(&mut old, id)) {
+            Option::Some(current) => move current,
+            _ => start(&mut *group, &mut *inbox, move listener),
+        };
+        let _ = q::map_insert(&mut (*inbox).readers, id, move reader);
+    }
+    retire(move old);
+}
+
+// Recheck while holding the producer lock. A completion between poll
+// and arm must wake this event even if the platform stays idle.
+export fn arm<M>(inbox: &Inbox<M>, ready: &wait::Event) -> void {
+    let @guard = sync::lock(&(*inbox).queue);
+    let data = sync::value(&mut guard);
+    if (q::deque_is_empty(&(*data).items)) { (*data).waiter = Option::Some(clone(ready)); }
+    else { wait::signal(ready); }
+}
+
+export fn stop<M>(inbox: &mut Inbox<M>) -> void {
+    {
+        let @guard = sync::lock(&(*inbox).queue);
+        let data = sync::value(&mut guard);
+        (*data).closed = true;
+        (*data).waiter = Option::None;
+    }
+    retire(mem::replace(&mut (*inbox).readers, q::map()));
+    wait::signal(&(*inbox).stop);
+}
+
+export interface<R, M> fn launch(value: R, group: &mut TaskGroup, inbox: &Inbox<M>) -> void;
+export interface Effect<M> = launch<M>;
+
+impl<M> launch(value: void, group: &mut TaskGroup, inbox: &Inbox<M>) {}
+
+impl<M> launch(value: Command<M>, group: &mut TaskGroup, inbox: &Inbox<M>) {
+    match (move value) {
+        Command::None => {},
+        Command::Perform(job) => {
+            spawn_in(group, || with (job = move job, sender = clone(&(*inbox).queue), stop = clone(&(*inbox).stop)) {
+                let cancel = cancellation(move stop);
+                let result = job(&cancel);
+                let _ = deliver(&sender, Delivery { message: move result, reader: Option::None });
+            });
+        },
+    }
+}

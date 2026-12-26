@@ -1,0 +1,48 @@
+manifest_version = 1
+
+[package]
+name = "view"
+kind = "library"
+
+[dependencies.view_platform]
+path = "platform"
+
+[dependencies.view_qt]
+path = "qt"
+
+[dependencies.view_dialogs]
+path = "qt/dialogs"
+
+[dependencies.view_media]
+path = "qt/media"
+
+[some.exports]
+view = "core/view.lang"
+"view/controls" = "controls/controls.lang"
+"view/controls/forms" = "controls/forms.lang"
+"view/controls/grid" = "controls/grid.lang"
+"view/controls/palette" = "controls/palette.lang"
+"view/controls/scrollbar" = "controls/scrollbar.lang"
+"view/controls/themes" = "controls/themes.lang"
+"view/controls/timeline" = "controls/timeline.lang"
+"view/controls/virtual_list" = "controls/virtual_list.lang"
+"view/headless" = "headless/headless.lang"
+
+[project.entries]
+layout = "tests/layout.lang"
+style = "tests/style.lang"
+builder = "tests/builder.lang"
+maps = "tests/maps.lang"
+tree = "tests/tree.lang"
+frame = "tests/frame.lang"
+work = "tests/work.lang"
+clock = "tests/clock.lang"
+watch = "tests/watch.lang"
+controls-palette = "controls/tests/palette.lang"
+controls-drawing = "controls/tests/drawing.lang"
+controls-virtual_list = "controls/tests/virtual_list.lang"
+controls-scrollbar = "controls/tests/scrollbar.lang"
+controls-timeline = "controls/tests/timeline.lang"
+headless-script = "headless/tests/script.lang"
+headless-windows = "headless/tests/windows.lang"
+headless-text = "headless/tests/text.lang"

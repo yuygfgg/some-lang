@@ -1,0 +1,31 @@
+import /bytes as bytes;
+import /io as io;
+import /fs as fs;
+import /sync;
+import /unwrap;
+import view;
+import ../files as files;
+import ../notebook as book;
+
+fn main() -> void {
+    let data = bytes::copy("one\r\ntwo");
+    let path = bytes::copy("margins-conflict-test.txt");
+    if (fs::exists(&path[..]).unwrap()) { abort(); }
+    let file = files::save(move path, move data, Option::None).unwrap();
+    let (previous, buffer) = files::open(clone(&file.path), 1).unwrap();
+    if (!bytes::equal(&previous.original[..], &file.original[..])) { abort(); }
+    let _ = buffer.data.try_with_mut(|d| document::replace(d, 3, 4, " ")).unwrap();
+    let next = buffer.data.try_with(document::serialize).unwrap();
+    if (!bytes::equal(&next[..], "one two")) { abort(); }
+    io::write_file(&file.path[..], "changed on disk").unwrap();
+    match (files::save(clone(&file.path), move next, Option::Some(move previous.original))) {
+        Result::Err(files::Error::Conflict) => {},
+        _ => abort(),
+    }
+    let (current, _) = files::open(move file.path, 2).unwrap();
+    if (!bytes::equal(&current.original[..], "changed on disk")) { abort(); }
+    fs::remove_file(&current.path[..]).unwrap();
+    let @model = book::boot();
+    let _ = book::update(&mut model, book::Msg::Request(book::Next::Quit));
+    if (!book::done(&model)) { abort(); }
+}

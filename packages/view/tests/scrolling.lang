@@ -1,0 +1,80 @@
+import /unwrap;
+import view;
+import view/headless as h;
+import view/controls/scrollbar as c;
+
+enum Case { Thumb, Viewport }
+struct Model { test: Case; offset: f64; history: Array<f64>; }
+
+fn change(s: Signal) -> f64 {
+    match (move s) { Signal::Scroll(y) => y, _ => abort(), }
+}
+
+fn screen(m: &Model) -> View<f64> {
+    match ((*m).test) {
+        Case::Thumb => c::scrollbar(1000.0, (*m).offset, 25.0).on_action(change).into_view(),
+        Case::Viewport => {
+            let height = if (len(&(*m).history[..]) == 0) { 1000 } else { 1046 };
+            let body = column(array::<View<f64>>()).height(height).into_view();
+            let port = scrollable(move body).offset_y((*m).offset).on_scroll(|y| y)
+                .width(layout::Length::Fill).height(layout::Length::Fill).into_view();
+            row([move port, c::scrollbar(100.0, 0.0, 10.0).into_view(),
+                button("Action").width(72).height(40).on_press(-1.0).into_view()]).into_view()
+        },
+    }
+}
+
+fn update(m: &mut Model, y: f64) -> void {
+    (*m).offset = y;
+    push(&mut (*m).history, y);
+}
+
+fn observe(m: &Model, e: &platform::Event) -> Option<f64> {
+    if ((*e).input.kind != 15) { return Option::None; }
+    Option::Some(match ((*m).test) { Case::Thumb => 600.0, Case::Viewport => 846.0, })
+}
+
+fn at(ms: u64, @e: platform::Event) -> platform::Event {
+    e.input.time_ms = ms;
+    move e
+}
+
+fn wheel(ms: u64, dy: f64) -> platform::Event {
+    let @e = h::pointer(6, 20.0, 50.0);
+    e.input.dy = dy;
+    at(ms, move e)
+}
+
+fn exercise(test: Case, script: Array<platform::Event>, expected: &[f64]) -> platform::Scene {
+    let b = h::delayed(move script, 10);
+    let offset = match (test) { Case::Thumb => 400.0, Case::Viewport => 800.0, };
+    let m = application(|| Model { test: test, offset: offset, history: array() }, update, screen)
+        .on_event(observe).size(250, 200).run_model(&b).unwrap();
+    if (len(&m.history[..]) != len(expected)) { abort(); }
+    for (i in 0..len(expected)) {
+        if (m.history[i] != expected[i]) { abort(); }
+    }
+    h::last_scene(&b)
+}
+
+fn main() -> void {
+    let _ = exercise(Case::Thumb, [
+        // Hover submits a paint-only frame. Change the model before
+        // grabbing the displayed thumb ten units below its top.
+        at(15, h::pointer(3, 8.0, 90.0)), at(30, platform::event(15)),
+        at(31, h::pointer(4, 8.0, 90.0)), at(32, h::pointer(5, 8.0, 90.0)),
+        at(33, h::pointer(4, 8.0, 90.0)), at(34, h::pointer(3, 8.0, 110.0)),
+        // Releasing at the same position must not undo a newer update.
+        at(35, platform::event(15)), at(36, h::pointer(5, 8.0, 110.0)),
+        at(60, h::pointer(4, 8.0, 130.0)), at(61, h::pointer(5, 8.0, 150.0)),
+    ], &[600.0, 500.0, 600.0, 700.0]);
+    let last = exercise(Case::Viewport, [
+        // The model is already at 846. The screen still ends at 800.
+        at(30, platform::event(15)), wheel(31, 8.0), wheel(32, -8.0), wheel(33, -40.0),
+        wheel(34, 8.0), wheel(35, 8.0), wheel(36, -1.0), wheel(37, -800.0), wheel(38, -1.0),
+        wheel(39, 1.0), wheel(60, 1000.0), wheel(61, -1.0), at(90, h::key(7, 1, 0)),
+    ], &[846.0, 838.0, 798.0, 800.0, 799.0, 0.0, 1.0, 846.0, 845.0]);
+    // Tab skips the disabled scrollbar.
+    if (last.nodes[0].role != 5 || last.nodes[0].flags != 2
+        || last.nodes[1].role != 2 || last.nodes[1].flags != 1) { abort(); }
+}

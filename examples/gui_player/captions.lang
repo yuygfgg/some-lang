@@ -1,0 +1,100 @@
+import /ascii as ascii;
+import /bytes as bytes;
+import /fs as fs;
+import /io as io;
+import /string as str;
+
+export struct Cue { start: i64; end: i64; text: Array<u8>; }
+
+fn digits(data: &[u8]) -> i64 {
+    let @n: i64 = 0;
+    for (b in data) {
+        if (!ascii::is_digit(*b)) { return -1; }
+        n = n * 10 + (*b as i64) - 48;
+    }
+    n
+}
+
+fn timestamp(t: &[u8]) -> i64 {
+    if (len(t) != 12 || t[2] != 58 || t[5] != 58 || t[8] != 44) { return -1; }
+    let h = digits(&t[..2]);
+    let m = digits(&t[3..5]);
+    let s = digits(&t[6..8]);
+    let ms = digits(&t[9..]);
+    if (h < 0 || m < 0 || m >= 60 || s < 0 || s >= 60 || ms < 0) { return -1; }
+    ((h * 60 + m) * 60 + s) * 1000 + ms
+}
+
+// Each numbered block contains one time range and at least one text line.
+fn parse_cue(block: &[u8], after: i64) -> Result<Cue, void> {
+    let (index, content) = match (str::split_once(block, "\n")) {
+        Option::Some(pair) => pair,
+        _ => { return Result::Err(()); },
+    };
+    for (b in index) { if (!ascii::is_digit(*b)) { return Result::Err(()); } }
+    let (range, text) = match (str::split_once(content, "\n")) {
+        Option::Some(pair) => pair,
+        _ => { return Result::Err(()); },
+    };
+    let (start, end) = match (str::split_once(range, "-->")) {
+        Option::Some((a, b)) => (timestamp(str::trim(a)), timestamp(str::trim(b))),
+        _ => { return Result::Err(()); },
+    };
+    if (start < after || end <= start || len(text) == 0) { return Result::Err(()); }
+    Result::Ok(Cue { start: start, end: end, text: bytes::copy(text) })
+}
+
+export fn parse(data: &[u8]) -> Result<Array<Cue>, void> {
+    match (str::validate(data)) {
+        Result::Err(_) => { return Result::Err(()); },
+        _ => {},
+    }
+    let bom: [u8; 3] = [239, 187, 191];
+    let begin: usize = if (str::starts_with(data, &bom[..])) { 3 } else { 0 };
+    let normalized = str::replace(&data[begin..], "\r\n", "\n");
+    let @blocks = str::split(&normalized[..], "\n\n");
+    let @cues = array::<Cue>();
+    let @end = 0;
+    for (part in &mut blocks) {
+        let block = str::trim(part);
+        if (len(block) > 0) {
+            let cue = parse_cue(block, end)?;
+            end = cue.end;
+            push(&mut cues, move cue);
+        }
+    }
+    if (len(&cues[..]) == 0) { return Result::Err(()); }
+    Result::Ok(move cues)
+}
+
+export fn load(path: &[u8]) -> Result<Array<Cue>, void> {
+    if (len(path) == 0) { return Result::Ok(array()); }
+    match (fs::metadata(path)) {
+        Result::Ok(info) => match (info.kind) {
+            fs::FileKind::File => {
+                if (info.size <= 0 || info.size > 2097152) { return Result::Err(()); }
+            },
+            _ => { return Result::Err(()); },
+        },
+        _ => { return Result::Err(()); },
+    }
+    let @buffer = array::<u8>();
+    for (i in 0..1024) { push(&mut buffer, 0); }
+    match (io::read_file(path, &mut buffer[..])) {
+        Result::Ok(data) => parse(&data[..]),
+        _ => Result::Err(()),
+    }
+}
+
+// Cues use half-open intervals. A seek can move in either direction.
+export fn at(cues: &[Cue], time_ms: i64) -> &[u8] {
+    let @lo: usize = 0;
+    let @hi = len(cues);
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2;
+        if (time_ms < cues[mid].start) { hi = mid; }
+        else if (time_ms >= cues[mid].end) { lo = mid + 1; }
+        else { return &cues[mid].text[..]; }
+    }
+    ""
+}

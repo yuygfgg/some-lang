@@ -1,0 +1,47 @@
+import view;
+import view/qt as qt;
+import view/qt/driver as driver;
+import /wait as wait;
+import /unwrap;
+
+enum Msg { Start, Loaded(Box<i64>) }
+
+fn boot() -> i64 { 0 }
+fn load() -> Box<i64> { wait::sleep_ms(45); boxed(42) }
+fn loaded(value: Box<i64>) -> Msg { Msg::Loaded(move value) }
+
+fn until_close(c: &Cancellation) -> Box<i64> {
+    if (!wait_cancelled(c, 5000)) { abort(); }
+    boxed(99)
+}
+
+fn update(n: &mut i64, msg: Msg) -> Command<Msg> {
+    match (move msg) {
+        Msg::Start => perform(load, loaded),
+        Msg::Loaded(value) => {
+            *n = unbox(move value);
+            if (*n != 42) { abort(); }
+            cancellable(until_close, loaded)
+        },
+    }
+}
+
+fn observe(n: &i64, e: &platform::Event) -> Option<Msg> {
+    if ((*e).input.kind == 16 && (*e).input.frame == 1 && !driver::click("Start")) { abort(); }
+    if ((*e).input.kind == 16 && *n == 42 && driver::has_label("Complete")) {
+        if (!driver::close()) { abort(); }
+    }
+    Option::None
+}
+
+fn screen(n: &i64) -> View<Msg> {
+    if (*n == 0) { return button("Start").on_press(Msg::Start).into_view(); }
+    text("Complete").into_view()
+}
+
+fn main() -> void {
+    let backend = qt::backend();
+    let result = application(boot, update, screen).size(300, 120).title("Background task")
+        .on_event(observe).run_model(&backend).unwrap();
+    if (result != 42) { abort(); }
+}

@@ -1,0 +1,192 @@
+import /bytes as bytes;
+import view/platform as p;
+import ./builder as b;
+import ./frame as frame;
+import ./layout as l;
+import ./tree as t;
+
+export struct Run {
+    request: p::TextRequest;
+    metrics: p::Metrics;
+    natural_width: f64;
+    start: f64;
+    placeholder: bool;
+}
+
+export struct Text {
+    bytes: Array<u8>;
+    runs: Array<Run>;
+}
+
+export fn empty() -> Text { Text { bytes: array(), runs: array() } }
+
+export fn nonnegative(x: f64) -> f64 { if (x > 0.0) { x } else { 0.0 } }
+
+export fn inset(bounds: p::Rect, e: l::Edges) -> p::Rect {
+    p::rect(bounds.x + e.left, bounds.y + e.top,
+        nonnegative(bounds.w - e.left - e.right), nonnegative(bounds.h - e.top - e.bottom))
+}
+
+export fn is_field(kind: b::Kind) -> bool {
+    match (kind) { b::Kind::Field => true, _ => false, }
+}
+
+fn has_label(n: &t::Node) -> bool {
+    match ((*n).kind) {
+        b::Kind::Label => true,
+        b::Kind::Button => len(&(*n).label[..]) != 0,
+        _ => false,
+    }
+}
+
+export fn request(n: &t::Node, offset: usize, length: usize, cursor: usize) -> p::TextRequest {
+    p::TextRequest { width: 0.0, size: (*n).size, flags: (*n).flags, offset: offset,
+        length: length, cursor: cursor, x: 0.0, y: 0.0 }
+}
+
+export fn selection(editor: &t::Editor) -> (usize, usize) {
+    let anchor = (*editor).anchor;
+    let cursor = (*editor).cursor;
+    if (cursor < anchor) { (cursor, anchor) } else { (anchor, cursor) }
+}
+
+fn append_run(buffer: &mut Array<u8>, n: &t::Node, index: usize) -> Run {
+    let first = len(&(*buffer)[..]);
+    let @cursor: usize = 0;
+    let @placeholder = false;
+    if (is_field((*n).kind)) {
+        let editor = &(*n).state.editor;
+        let value = &(*n).value[..];
+        let preedit = &(*editor).preedit[..];
+        if (len(value) == 0 && len(preedit) == 0) {
+            placeholder = true;
+            bytes::append(&mut *buffer, &(*n).label[..]);
+        } else {
+            cursor = (*editor).cursor;
+            if (len(preedit) == 0) {
+                bytes::append(&mut *buffer, value);
+            } else {
+                // Drawing substitutes the selection without committing it.
+                // The semantic snapshot still reports the original text.
+                let (first, last) = selection(editor);
+                bytes::append(&mut *buffer, &value[..first]);
+                bytes::append(&mut *buffer, preedit);
+                bytes::append(&mut *buffer, &value[last..]);
+                cursor = first + (*editor).composition_cursor;
+            }
+        }
+    } else if (has_label(n) && (*n).spec.end == index + 1) {
+        bytes::append(&mut *buffer, &(*n).label[..]);
+    }
+    let count = len(&(*buffer)[..]) - first;
+    Run { request: request(n, first, count, cursor), metrics: p::metrics(),
+        natural_width: 0.0, start: 0.0, placeholder: placeholder }
+}
+
+fn measure<B: p::Display>(backend: &B, requests: &[p::TextRequest], data: &[u8]) -> Result<Array<p::Metrics>, void> {
+    let @result = array::<p::Metrics>();
+    for (i in 0..len(requests)) { push(&mut result, p::metrics()); }
+    if (len(requests) != 0 && !p::measure(backend, requests, data, &mut result[..])) {
+        return Result::Err(());
+    }
+    Result::Ok(move result)
+}
+
+// A popup gets the whole window as its constraint in both text passes.
+fn place(nodes: &[t::Node], specs: &[l::BoxSpec], viewport: p::Rect,
+    rules: &mut [fn(&l::Space, &mut [l::Child]) -> l::Size]) -> Array<l::Placement> {
+    let @places = l::layout_with(specs, viewport, &mut *rules);
+    for (i in 0..len(nodes)) {
+        if (frame::overlay(nodes[i].kind)) {
+            let popup = l::popup_layout_with(specs, i, viewport, &mut *rules);
+            for (j in 0..len(&popup[..])) { places[i+j] = popup[j]; }
+        }
+    }
+    move places
+}
+
+fn measured(box: &mut l::BoxSpec, run: Run, kind: b::Kind) -> void {
+    if (run.metrics.h > 0.0) {
+        (*box).intrinsic_w = run.natural_width;
+        (*box).intrinsic_h = run.metrics.h;
+        (*box).baseline = run.metrics.baseline;
+        (*box).center_text = is_field(kind) || (run.request.flags & 8) != 0;
+    }
+}
+
+// Only wrapped labels can require a second batch. The backend paints
+// selection ranges directly from the same layout as the displayed text.
+export fn measure_text<B: p::Display>(backend: &B, tree: &mut t::Tree, viewport: p::Rect) -> Result<Text, void> {
+    let nodes = &(*tree).nodes[..];
+    let @text = empty();
+    let @requests = array::<p::TextRequest>();
+    let @indices = array::<usize>();
+    let @specs = array::<l::BoxSpec>();
+    let @reflow = false;
+    for (i in 0..len(nodes)) {
+        let run = append_run(&mut text.bytes, &nodes[i], i);
+        let spec = nodes[i].spec;
+        push(&mut specs, spec);
+        if (run.request.length > 0 || is_field(nodes[i].kind)) {
+            push(&mut requests, run.request);
+            push(&mut indices, i);
+        }
+        if (run.request.length > 0 && (nodes[i].flags & 16) != 0) { reflow = true; }
+        push(&mut text.runs, run);
+    }
+    let metrics = measure(backend, &requests[..], &text.bytes[..])?;
+    for (j in 0..len(&indices[..])) {
+        let i = indices[j];
+        text.runs[i].metrics = metrics[j];
+        text.runs[i].natural_width = metrics[j].w;
+        measured(&mut specs[i], text.runs[i], nodes[i].kind);
+    }
+    if (!reflow) { return Result::Ok(move text); }
+    clear(&mut requests);
+    clear(&mut indices);
+    let natural = place(nodes, &specs[..], viewport, &mut (*tree).layouts[..]);
+    for (i in 0..len(nodes)) {
+        let run = text.runs[i];
+        let @r = run.request;
+        if ((r.flags & 16) != 0) {
+            r.width = inset(natural[i].bounds, nodes[i].spec.padding).w;
+            if (r.width > 0.0 && run.metrics.w > r.width) {
+                push(&mut requests, r);
+                push(&mut indices, i);
+                text.runs[i].request = r;
+            }
+        }
+    }
+    let adjusted = measure(backend, &requests[..], &text.bytes[..])?;
+    for (j in 0..len(&indices[..])) { text.runs[indices[j]].metrics = adjusted[j]; }
+    Result::Ok(move text)
+}
+
+export fn arrange(tree: &mut t::Tree, text: &mut Text, number: u64, viewport: p::Rect, now: u64) -> frame::Snapshot {
+    let nodes = &mut (*tree).nodes[..];
+    let @specs = array::<l::BoxSpec>();
+    for (i in 0..len(&*nodes)) {
+        let @spec = nodes[i].spec;
+        measured(&mut spec, (*text).runs[i], nodes[i].kind);
+        spec.scroll_x = nodes[i].state.scroll_x;
+        spec.scroll_y = nodes[i].state.scroll_y;
+        push(&mut specs, spec);
+    }
+    let places = place(&*nodes, &specs[..], viewport, &mut (*tree).layouts[..]);
+    for (i in 0..len(&*nodes)) {
+        nodes[i].state.scroll_x = places[i].scroll_x;
+        nodes[i].state.scroll_y = places[i].scroll_y;
+        if (is_field(nodes[i].kind)) {
+            if (nodes[i].state.editor.value_frame == 0) { nodes[i].state.editor.value_frame = number; }
+            let metrics = (*text).runs[i].metrics;
+            let width = nonnegative(inset(places[i].bounds, specs[i].padding).w - 1.0);
+            let @offset = nodes[i].state.editor.offset;
+            if (metrics.caret_x < offset) { offset = metrics.caret_x; }
+            if (metrics.caret_x > offset + width) { offset = metrics.caret_x - width; }
+            if (offset > metrics.w - width) { offset = nonnegative(metrics.w - width); }
+            nodes[i].state.editor.offset = offset;
+            (*text).runs[i].start = offset;
+        }
+    }
+    frame::prepare(&*nodes, number, move specs, move places, viewport, now)
+}

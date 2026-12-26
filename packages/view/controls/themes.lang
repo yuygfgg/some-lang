@@ -1,0 +1,58 @@
+import view;
+
+export fn light() -> Theme {
+    let @t = light_theme();
+    t.background = 0xfff3f4fa;
+    t.surface = 0xffffffff;
+    t.foreground = 0xff191e35;
+    t.secondary = 0xff565e77;
+    t.accent = 0xff5245cf;
+    t.hover_accent = 0xff4537bd;
+    t.down_accent = 0xff382b9f;
+    t.on_accent = 0xffffffff;
+    t.muted = 0xff9097af;
+    t.outline = 0xffd9dcec;
+    t.focus = 0xff675aea;
+    t
+}
+
+export fn dark() -> Theme {
+    let @t = dark_theme();
+    t.background = 0xff121421;
+    t.surface = 0xff202339;
+    t.foreground = 0xfff5f5ff;
+    t.secondary = 0xffb7bdd6;
+    t.accent = 0xffb6afff;
+    t.hover_accent = 0xffcbc6ff;
+    t.down_accent = 0xff9a8ff1;
+    t.on_accent = 0xff211965;
+    t.muted = 0xff707793;
+    t.outline = 0xff393d59;
+    t.focus = 0xffb1a9ff;
+    t
+}
+
+fn tint(color: u32, alpha: u32) -> u32 { (color & 0xffffff) | (alpha << 24) }
+
+export fn glass(t: &Theme) -> Paint {
+    paint().background(tint((*t).surface, 202)).color((*t).foreground)
+        .radius(18).border(tint((*t).outline, 176), 1.0)
+}
+
+export fn card(t: &Theme) -> Paint {
+    paint().background((*t).surface).color((*t).foreground)
+        .radius(16).border((*t).outline, 1.0)
+}
+
+export fn quiet(t: &Theme, status: ButtonStatus) -> Paint {
+    let fill: u32 = match (status) {
+        ButtonStatus::Pressed => tint((*t).accent, 46),
+        ButtonStatus::Hovered => tint((*t).accent, 24),
+        _ => 0,
+    };
+    let ink = match (status) {
+        ButtonStatus::Disabled => (*t).muted,
+        _ => (*t).accent,
+    };
+    paint().background(fill).color(ink).radius(10).focus_ring((*t).focus)
+}

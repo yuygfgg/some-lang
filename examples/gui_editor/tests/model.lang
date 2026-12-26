@@ -1,0 +1,61 @@
+import /bytes as bytes;
+import ../document as doc;
+
+fn expect(d: &doc::Document, n: usize, i: usize, id: i64, value: &[u8]) -> void {
+    if (doc::count(d) != n || (*d).selected != i || doc::key(d, i) != id ||
+        !bytes::equal(doc::text(d, i), value)) { abort(); }
+}
+
+fn edits() -> void {
+    let @d = doc::sample(2);
+    doc::add(&mut d);
+    expect(&d, 3, 1, 3, "");
+    doc::write(&mut d, 3, bytes::copy("A second crossing."));
+    doc::shift(&mut d, false);
+    expect(&d, 3, 2, 3, "A second crossing.");
+    doc::delete(&mut d);
+    if (d.selected != 1 || doc::key(&d, 1) != 2) { abort(); }
+    doc::undo(&mut d);
+    expect(&d, 3, 2, 3, "A second crossing.");
+    d.selected = 0;
+    doc::undo(&mut d);
+    expect(&d, 3, 1, 3, "A second crossing.");
+    doc::undo(&mut d);
+    expect(&d, 3, 1, 3, "");
+    doc::undo(&mut d);
+    if (doc::can_undo(&d) || d.selected != 0 || doc::key(&d, 1) != 2) { abort(); }
+    for (i in 0..3) { doc::redo(&mut d); }
+    expect(&d, 3, 2, 3, "A second crossing.");
+    doc::write(&mut d, 2, bytes::copy("Late edit"));
+    doc::write(&mut d, 3, bytes::copy("A second crossing."));
+    if (!doc::can_redo(&d)) { abort(); }
+    doc::write(&mut d, 3, bytes::copy("New branch"));
+    if (doc::can_redo(&d)) { abort(); }
+    doc::undo(&mut d);
+    expect(&d, 3, 2, 3, "A second crossing.");
+}
+
+fn limits() -> void {
+    let @d = doc::sample(1);
+    doc::delete(&mut d);
+    doc::shift(&mut d, true);
+    doc::shift(&mut d, false);
+    if (doc::can_undo(&d) || doc::count(&d) != 1) { abort(); }
+    for (i in 0..101) { doc::add(&mut d); }
+    for (i in 0..101) { doc::undo(&mut d); }
+    expect(&d, 2, 1, 2, "");
+    if (doc::can_undo(&d) || !doc::can_redo(&d)) { abort(); }
+    doc::add(&mut d);
+    expect(&d, 3, 2, 103, "");
+}
+
+fn main() -> void {
+    edits();
+    limits();
+    let @d = doc::sample(10000);
+    d.selected = 9999;
+    doc::write(&mut d, 10000, bytes::copy("Last page"));
+    doc::add(&mut d);
+    doc::undo(&mut d);
+    expect(&d, 10000, 9999, 10000, "Last page");
+}

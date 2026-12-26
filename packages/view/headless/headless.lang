@@ -1,0 +1,467 @@
+import /bytes as bytes;
+import /collections as c;
+import /math as math;
+import /mem as mem;
+import /sync as sync;
+import /utf8 as utf8;
+import /wait as wait;
+import view/platform as p;
+import ./text as text;
+
+export struct Stats {
+    submitted: usize;
+    presented: usize;
+    measured: usize;
+    ticks: usize;
+    time_ms: u64;
+}
+
+enum Phase { Waiting, Invalid, Running, Closed }
+
+struct Presentation { window: u64; frame: u64; due: u64; }
+
+struct Window {
+    key: u64;
+    info: p::Input;
+    spec: p::WindowSpec;
+    mode: i32;
+    mode_changed: bool;
+    title: Array<u8>;
+    ready: bool;
+    deadline: Option<u64>;
+    refresh: Option<u64>;
+    scene: p::Scene;
+}
+
+struct State {
+    phase: Phase;
+    waiter: Option<wait::Event>;
+    windows: Array<Window>;
+    last_handle: u64;
+    stats: Stats;
+    script: Array<p::Event>;
+    delay_ms: u32;
+    pending: Array<Presentation>;
+}
+
+export struct Headless {
+    private state: sync::Mutex<State>;
+    private finished: wait::Event;
+}
+
+export fn backend(script: Array<p::Event>) -> Headless {
+    delayed(move script, 0)
+}
+
+export fn delayed(@script: Array<p::Event>, delay_ms: u32) -> Headless {
+    // Consume the next event from the end without shifting later input.
+    let @events = array::<p::Event>();
+    let count = len(&script[..]);
+    for (i in 0..count) {
+        push(&mut events, remove(&mut script, count - i - 1));
+    }
+    let state = State {
+        phase: Phase::Waiting, waiter: Option::None, windows: array(), last_handle: 0,
+        stats: Stats { submitted: 0, presented: 0, measured: 0, ticks: 0, time_ms: 0 },
+        script: move events, delay_ms: delay_ms, pending: array(),
+    };
+    Headless { state: sync::mutex(move state), finished: wait::event() }
+}
+
+export fn to_window(window: u64, @event: p::Event) -> p::Event {
+    event.input.window = window;
+    move event
+}
+
+export fn pointer(kind: i32, x: f64, y: f64) -> p::Event {
+    let @e = p::event(kind);
+    e.input.x = x;
+    e.input.y = y;
+    move e
+}
+
+export fn key(kind: i32, key: i32, mods: u32) -> p::Event {
+    let @e = p::event(kind);
+    e.input.key = key;
+    e.input.mods = mods;
+    move e
+}
+
+export fn commit(data: &[u8]) -> p::Event {
+    p::Event { input: p::input(9), bytes: bytes::copy(data) }
+}
+
+export fn stats(b: &Headless) -> Stats {
+    let @guard = sync::lock(&(*b).state);
+    (*sync::value(&mut guard)).stats
+}
+
+fn snapshot(scene: &p::Scene) -> p::Scene {
+    p::Scene { frame: (*scene).frame, commands: clone(&(*scene).commands),
+        bytes: clone(&(*scene).bytes), nodes: clone(&(*scene).nodes),
+        effects: clone(&(*scene).effects), samples: clone(&(*scene).samples) }
+}
+
+fn index(windows: &[Window], handle: u64) -> Option<usize> {
+    for (i in 0..len(windows)) {
+        if (windows[i].info.window == handle) { return Option::Some(i); }
+    }
+    Option::None
+}
+
+export fn last_scene_for(b: &Headless, window: u64) -> Option<p::Scene> {
+    let @guard = sync::lock(&(*b).state);
+    let state = sync::value(&mut guard);
+    match (index(&(*state).windows[..], window)) {
+        Option::Some(i) => Option::Some(snapshot(&(*state).windows[i].scene)),
+        _ => Option::None,
+    }
+}
+
+export fn last_scene(b: &Headless) -> p::Scene {
+    match (last_scene_for(b, 0)) {
+        Option::Some(scene) => move scene,
+        _ => p::scene(0),
+    }
+}
+
+export fn window_title(b: &Headless, window: u64) -> Option<Array<u8>> {
+    let @guard = sync::lock(&(*b).state);
+    let state = sync::value(&mut guard);
+    match (index(&(*state).windows[..], window)) {
+        Option::Some(i) => Option::Some(clone(&(*state).windows[i].title)),
+        _ => Option::None,
+    }
+}
+
+fn wake(s: &mut State) -> void {
+    match (mem::take(&mut (*s).waiter)) {
+        Option::Some(ready) => wait::signal(&ready),
+        Option::None => {},
+    }
+}
+
+// Only startup can leave the queue empty. After Ready the simulated
+// clock jumps to the next timer or input, ending with Close.
+impl p::arm(b: &Headless, ready: &wait::Event) {
+    let @guard = sync::lock(&(*b).state);
+    let state = sync::value(&mut guard);
+    match ((*state).phase) {
+        Phase::Waiting => { (*state).waiter = Option::Some(clone(ready)); },
+        _ => wait::signal(ready),
+    }
+}
+
+fn clamp(size: f64, lower: i32, upper: i32) -> f64 {
+    if (size < lower as f64) { lower as f64 }
+    else if (size > upper as f64) { upper as f64 }
+    else { size }
+}
+
+fn add_window(state: &mut State, window: u64, key: u64, title: &[u8], spec: p::WindowSpec) -> bool {
+    if (spec.width <= 0 || spec.height <= 0 || spec.width > 32768 || spec.height > 32768
+        || spec.min_width <= 0 || spec.min_height <= 0
+        || spec.min_width > spec.max_width || spec.min_height > spec.max_height
+        || spec.max_width > 32768 || spec.max_height > 32768) { return false; }
+    let @info = p::input(1);
+    info.window = window;
+    info.width = clamp(spec.width as f64, spec.min_width, spec.max_width);
+    info.height = clamp(spec.height as f64, spec.min_height, spec.max_height);
+    (*state).last_handle = window;
+    push(&mut (*state).windows, Window { key: key, info: info, spec: spec, mode: 1, mode_changed: false,
+        title: bytes::copy(title), ready: false,
+        deadline: Option::None, refresh: Option::None, scene: p::scene(0) });
+    true
+}
+
+impl p::open_window(b: &Headless, window: u64, key: u64, title: &[u8], spec: p::WindowSpec) {
+    let @guard = sync::lock(&(*b).state);
+    let state = sync::value(&mut guard);
+    match ((*state).phase) { Phase::Running => {}, _ => { return false; }, }
+    if (window <= (*state).last_handle) { return false; }
+    for (item in &(*state).windows[..]) { if ((*item).key == key) { return false; } }
+    add_window(move state, window, key, title, spec)
+}
+
+impl p::close_window(b: &Headless, window: u64) {
+    if (window == 0) { return false; }
+    let @guard = sync::lock(&(*b).state);
+    let state = sync::value(&mut guard);
+    match ((*state).phase) { Phase::Running => {}, _ => { return false; }, }
+    let at = match (index(&(*state).windows[..], window)) {
+        Option::Some(i) => i, _ => { return false; },
+    };
+    let _ = remove(&mut (*state).windows, at);
+    let @i = len(&(*state).pending[..]);
+    while (i > 0) {
+        i -= 1;
+        if ((*state).pending[i].window == window) { let _ = remove(&mut (*state).pending, i); }
+    }
+    true
+}
+
+impl p::set_mode(b: &Headless, window: u64, mode: i32) {
+    if (mode < 1 || mode > 4) { return false; }
+    let @guard = sync::lock(&(*b).state);
+    let state = sync::value(&mut guard);
+    match ((*state).phase) { Phase::Running => {}, _ => { return false; }, }
+    let at = match (index(&(*state).windows[..], window)) {
+        Option::Some(i) => i, _ => { return false; },
+    };
+    if ((*state).windows[at].mode != mode) {
+        (*state).windows[at].mode_changed = true;
+        (*state).windows[at].mode = mode;
+    }
+    true
+}
+
+impl p::set_title(b: &Headless, window: u64, title: &[u8]) {
+    let @guard = sync::lock(&(*b).state);
+    let state = sync::value(&mut guard);
+    match ((*state).phase) { Phase::Running => {}, _ => { return false; }, }
+    match (index(&(*state).windows[..], window)) {
+        Option::Some(i) => { (*state).windows[i].title = bytes::copy(title); true },
+        _ => false,
+    }
+}
+
+impl p::serve_window(b: &Headless, title: &[u8], spec: p::WindowSpec) {
+    {
+        let @guard = sync::lock(&(*b).state);
+        let state = sync::value(&mut guard);
+        match ((*state).phase) { Phase::Waiting => {}, _ => { return; }, }
+        let valid = add_window(&mut *state, 0, 0, title, spec);
+        (*state).phase = if (valid) { Phase::Running } else { Phase::Invalid };
+        wake(move state);
+    }
+    wait::wait(&(*b).finished);
+}
+
+impl p::finish(b: &Headless) {
+    let @guard = sync::lock(&(*b).state);
+    let state = sync::value(&mut guard);
+    (*state).phase = Phase::Closed;
+    wake(move state);
+    wait::signal(&(*b).finished);
+}
+
+fn valid_rect(r: p::Rect) -> bool {
+    math::is_finite(r.x) && math::is_finite(r.y) && math::is_finite(r.w)
+        && math::is_finite(r.h) && r.w >= 0.0 && r.h >= 0.0
+}
+
+fn valid_text(pool: &[u8], start: usize, length: usize) -> bool {
+    if (start > len(pool) || length > len(pool) - start) { return false; }
+    match (utf8::validate(&pool[start..start + length])) { Result::Ok(_) => true, _ => false, }
+}
+
+fn boundary(value: &[u8], i: usize) -> bool {
+    i == len(value) || (i < len(value) && (value[i] & 0xc0) != 0x80)
+}
+
+fn valid_range(role: i32, r: p::ValueRange) -> bool {
+    if (r.step == 0.0) { return r.minimum == 0.0 && r.maximum == 0.0 && r.current == 0.0; }
+    (role == 5 || role == 9) && r.step > 0.0 && math::is_finite(r.step) && math::is_finite(r.minimum)
+        && math::is_finite(r.maximum) && r.minimum <= r.current && r.current <= r.maximum
+}
+
+// Apply the same semantic checks as the Qt window before accepting a frame.
+fn valid_nodes(nodes: &[p::Semantic], pool: &[u8]) -> bool {
+    if (len(nodes) > 0x7fffffff) { return false; }
+    let @ids = c::set::<u64>();
+    let @focused = false;
+    for (node in nodes) {
+        let n = *node;
+        if (!c::set_insert(&mut ids, n.id) || !valid_rect(n.rect) || !valid_rect(n.caret)
+            || !valid_range(n.role, n.range)
+            || !valid_text(pool, n.offset, n.length) || !valid_text(pool, n.value_offset, n.value_length)) {
+            return false;
+        }
+        if ((n.flags & 1) != 0) {
+            if (focused) { return false; }
+            focused = true;
+        }
+        if (n.role == 3) {
+            let value = &pool[n.value_offset..n.value_offset + n.value_length];
+            if (n.value_length > 0x7fffffff || !boundary(value, n.cursor) || !boundary(value, n.anchor)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+impl p::submit_to(b: &Headless, window: u64, scene: &p::Scene) -> bool {
+    let @guard = sync::lock(&(*b).state);
+    let state = sync::value(&mut guard);
+    match ((*state).phase) { Phase::Running => {}, _ => { return false; }, }
+    let at = match (index(&(*state).windows[..], window)) {
+        Option::Some(i) => i, _ => { return false; },
+    };
+    let @next = snapshot(scene);
+    if (!text::resolve(&mut next, &(*state).windows[at].scene)
+        || !valid_nodes(&next.nodes[..], &next.bytes[..])) { return false; }
+    (*state).windows[at].scene = move next;
+    (*state).stats.submitted += 1;
+    let now = (*state).stats.time_ms;
+    let limit: u64 = 0xffffffffffffffff;
+    let delay = (*state).delay_ms as u64;
+    let due = if (limit - now < delay) { limit } else { now + delay };
+    push(&mut (*state).pending, Presentation { window: window, frame: (*scene).frame, due: due });
+    true
+}
+
+fn first(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match ((a, b)) {
+        (Option::Some(x), Option::Some(y)) => if (x < y) { a } else { b },
+        (Option::None, _) => b,
+        (_, Option::None) => a,
+    }
+}
+
+impl p::request_at(b: &Headless, window: u64, delay_ms: u32) {
+    let @guard = sync::lock(&(*b).state);
+    let state = sync::value(&mut guard);
+    match ((*state).phase) { Phase::Running => {}, _ => { return; }, }
+    let now = (*state).stats.time_ms;
+    let delay = if (delay_ms == 0) { 16 } else { delay_ms as u64 };
+    let limit: u64 = 18446744073709551615;
+    if (delay > limit - now) { return; }
+    let at = match (index(&(*state).windows[..], window)) {
+        Option::Some(i) => i, _ => { return; },
+    };
+    let due = Option::Some(now + delay);
+    if (delay_ms == 0) {
+        (*state).windows[at].refresh = first((*state).windows[at].refresh, due);
+    } else {
+        (*state).windows[at].deadline = first((*state).windows[at].deadline, due);
+    }
+}
+
+fn expire(deadline: Option<u64>, now: u64) -> Option<u64> {
+    match (deadline) {
+        Option::Some(d) => if (d > now) { deadline } else { Option::None },
+        Option::None => Option::None,
+    }
+}
+
+fn emit(s: &mut State, @e: p::Event) -> p::Event {
+    if (e.input.time_ms > (*s).stats.time_ms) { (*s).stats.time_ms = e.input.time_ms; }
+    e.input.time_ms = (*s).stats.time_ms;
+    if (e.input.kind == 14) { (*s).phase = Phase::Closed; }
+    let at = match (index(&(*s).windows[..], e.input.window)) {
+        Option::Some(i) => i,
+        // Late scripted events exercise retirement in the application runner.
+        _ => { return move e; },
+    };
+    if (e.input.kind == 12) { (*s).stats.ticks += 1; }
+    let w = &mut (*s).windows[at];
+    if (e.input.kind == 2) {
+        let spec = (*w).spec;
+        (*w).info.width = clamp(e.input.width, spec.min_width, spec.max_width);
+        (*w).info.height = clamp(e.input.height, spec.min_height, spec.max_height);
+        (*w).info.scale = e.input.scale;
+    }
+    if (e.input.kind == 15) { (*w).info.mods = e.input.mods & 96; }
+    if (e.input.kind == 16) { (*w).info.frame = e.input.frame; }
+    if (e.input.kind == 26) { (*w).mode = e.input.key; }
+    e.input.width = (*w).info.width;
+    e.input.height = (*w).info.height;
+    e.input.scale = (*w).info.scale;
+    e.input.mods = e.input.mods | (*w).info.mods;
+    if (e.input.frame == 0) { e.input.frame = (*w).info.frame; }
+    if (e.input.kind == 12) {
+        (*w).deadline = expire((*w).deadline, e.input.time_ms);
+        (*w).refresh = expire((*w).refresh, e.input.time_ms);
+    }
+    move e
+}
+
+fn next_tick(windows: &[Window], input: p::Input) -> Option<p::Input> {
+    let @tick = p::input(12);
+    let @found = false;
+    for (w in windows) {
+        let due = match (first((*w).deadline, (*w).refresh)) {
+            Option::Some(d) => d, _ => { continue; },
+        };
+        if (due > input.time_ms || (found && due >= tick.time_ms)) { continue; }
+        // One scripted tick can satisfy a timer on the same window.
+        let window = (*w).info.window;
+        if (due == input.time_ms && input.kind == 12 && input.window == window) { continue; }
+        tick.window = window;
+        tick.time_ms = due;
+        found = true;
+    }
+    if (found) { Option::Some(tick) } else { Option::None }
+}
+
+fn next_input(s: &mut State) -> p::Event {
+    for (i in 0..len(&(*s).windows[..])) {
+        if (!(*s).windows[i].ready) {
+            (*s).windows[i].ready = true;
+            return to_window((*s).windows[i].info.window, p::event(1));
+        }
+        if ((*s).windows[i].mode_changed) {
+            (*s).windows[i].mode_changed = false;
+            let @changed = p::event(26);
+            changed.input.key = (*s).windows[i].mode;
+            return to_window((*s).windows[i].info.window, move changed);
+        }
+    }
+    let count = len(&(*s).script[..]);
+    let input = if (count == 0) { p::input(13) } else { (*s).script[count - 1].input };
+    let tick = if (count == 0) { Option::None } else { next_tick(&(*s).windows[..], input) };
+    let next = match (tick) { Option::Some(t) => t.time_ms, _ => input.time_ms, };
+    // Presentations win ties. Drain pending frames when the script ends.
+    if (len(&(*s).pending[..]) > 0 && (count == 0 || (*s).pending[0].due <= next
+        || (*s).pending[0].due <= (*s).stats.time_ms)) {
+        let frame = remove(&mut (*s).pending, 0);
+        (*s).stats.presented += 1;
+        let @e = p::event(16);
+        e.input.window = frame.window;
+        e.input.frame = frame.frame;
+        e.input.time_ms = frame.due;
+        return move e;
+    }
+    if (count == 0) {
+        // An explicit Close can be cancelled. Script exhaustion is final.
+        (*s).phase = Phase::Closed;
+        let @done = p::event(13);
+        done.input.key = 1;
+        return move done;
+    }
+    match (tick) {
+        Option::Some(input) => p::Event { input: input, bytes: array() },
+        Option::None => remove(&mut (*s).script, count - 1),
+    }
+}
+
+impl p::poll(b: &Headless) -> Option<p::Event> {
+    let @guard = sync::lock(&(*b).state);
+    let state = sync::value(&mut guard);
+    let e = match ((*state).phase) {
+        Phase::Waiting => { return Option::None; },
+        Phase::Invalid => p::Event { input: p::input(14), bytes: bytes::copy("Invalid initial window dimensions") },
+        Phase::Running => next_input(&mut *state),
+        Phase::Closed => { return Option::None; },
+    };
+    Option::Some(emit(move state, move e))
+}
+
+impl p::measure_at(b: &Headless, window: u64, requests: &[p::TextRequest], bytes: &[u8], out: &mut [p::Metrics]) -> bool {
+    if (!text::measure(requests, bytes, out)) { return false; }
+    let @guard = sync::lock(&(*b).state);
+    let state = sync::value(&mut guard);
+    // The main target also supports isolated text tests before startup.
+    if (window != 0) {
+        match (index(&(*state).windows[..], window)) { Option::None => { return false; }, _ => {}, }
+    }
+    (*state).stats.measured += len(requests);
+    true
+}
+
+impl p::submit(b: &Headless, scene: &p::Scene) { p::submit_to(b, 0, scene) }
+impl p::measure(b: &Headless, requests: &[p::TextRequest], bytes: &[u8], out: &mut [p::Metrics]) {
+    p::measure_at(b, 0, requests, bytes, out)
+}
+impl p::request(b: &Headless, delay_ms: u32) { p::request_at(b, 0, delay_ms); }

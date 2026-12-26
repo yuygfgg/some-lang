@@ -1,0 +1,27 @@
+import /bytes as bytes;
+import ../captions as c;
+
+fn rejects(data: &[u8]) -> void {
+    match (c::parse(data)) { Result::Err(_) => {}, _ => abort(), }
+}
+
+fn main() -> void {
+    let @data: Array<u8> = [239, 187, 191];
+    bytes::append(&mut data, "1\r\n00:00:00,125 --> 00:00:01,000\r\nFirst\r\nline\r\n\r\n");
+    bytes::append(&mut data, "2\r\n00:00:01,000 --> 00:00:02,000\r\nSecond\r\n");
+    let cues = match (c::parse(&data[..])) {
+        Result::Ok(items) => move items,
+        _ => abort(),
+    };
+    if (len(&cues[..]) != 2 || len(c::at(&cues[..], 124)) > 0 ||
+        !bytes::equal(c::at(&cues[..], 125), "First\nline") ||
+        !bytes::equal(c::at(&cues[..], 1000), "Second") ||
+        len(c::at(&cues[..], 2000)) > 0 ||
+        !bytes::equal(c::at(&cues[..], 999), "First\nline")) { abort(); }
+    rejects("");
+    rejects("1\n00:62:01,000 --> 00:63:00,000\nBad timestamp");
+    rejects("1\n00:00:01,000 --> 00:00:00,000\nReversed");
+    rejects("1\n00:00:00,000 --> 00:00:03,000\nA\n\n2\n00:00:01,000 --> 00:00:04,000\nB");
+    push(&mut data, 255);
+    rejects(&data[..]);
+}

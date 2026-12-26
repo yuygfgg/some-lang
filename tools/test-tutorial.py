@@ -48,14 +48,40 @@ def examples(page):
         raise ValueError(f"{page.name} example missing output")
 
 
-def run(cwd, args, stdin="", status=0):
-    result = subprocess.run(args, cwd=cwd, input=stdin.encode(), capture_output=True, timeout=90)
+def run(cwd, args, stdin="", *, timeout, status=0):
+    result = subprocess.run(args, cwd=cwd, input=stdin.encode(), capture_output=True, timeout=timeout)
     if result.returncode != status:
         raise ValueError(f"{args} exited {result.returncode}\n{result.stderr.decode(errors='replace')}")
     return result
 
 
-def verify(compiler, native, page, files, stdin, expected, error):
+def library_options(directory):
+    directory = directory.resolve()
+    # A module guide can sit below the library root. Stop at the nearest
+    # package so nested libraries keep their own dependencies.
+    packages = ROOT / "packages"
+    while packages in directory.parents and not (directory / "some.toml").is_file():
+        directory = directory.parent
+    manifest = directory / "some.toml"
+    if not manifest.is_file():
+        return []
+    import tomllib
+
+    package = tomllib.loads(manifest.read_text(encoding="utf-8")).get("package", {})
+    if package.get("kind") != "library":
+        return []
+    # A separate test project can supply an example backend or other
+    # test-only dependencies without adding them to the library.
+    tests = directory / "tests" / "some.toml"
+    if tests.is_file():
+        project = tomllib.loads(tests.read_text(encoding="utf-8"))
+        if (project.get("package", {}).get("kind") == "project"
+                and package.get("name") in project.get("dependencies", {})):
+            return ["--manifest-path", str(tests.resolve())]
+    return ["--package-root", str(directory)]
+
+
+def verify(compiler, native, page, files, stdin, expected, error, *, timeout):
     with tempfile.TemporaryDirectory(prefix="some-tutorial-") as tmp:
         cwd = Path(tmp)
         # A reference example can import modules next to its page. Keep the
@@ -66,22 +92,22 @@ def verify(compiler, native, page, files, stdin, expected, error):
                 shadow = module.with_suffix(".ffi.lean")
                 if shadow.is_file() and shadow.name not in files:
                     shutil.copyfile(shadow, cwd / shadow.name)
-        args = ["main.lang"]
+        args = ["main.lang", *library_options(page.parent)]
         for name, source in files.items():
             (cwd / name).write_text(source, encoding="utf-8")
             if name.endswith(".c"):
                 args.extend(["--c-shim", name])
         if error:
-            result = run(cwd, [compiler, "check", *args], status=1)
+            result = run(cwd, [compiler, "check", *args], timeout=timeout, status=1)
             if f"error[{error}]".encode() not in result.stderr:
                 raise ValueError(f"expected {error}\n{result.stderr.decode()}")
             return
         if native:
-            run(cwd, [compiler, "build", *args, "-o", "app"])
+            run(cwd, [compiler, "build", *args, "-o", "app"], timeout=timeout)
             cmd = ["./app"]
         else:
             cmd = [compiler, "run", *args]
-        output = run(cwd, cmd, stdin).stdout
+        output = run(cwd, cmd, stdin, timeout=timeout).stdout
         if output != expected.encode():
             raise ValueError(f"expected {expected.encode()!r}, got {output!r}")
 
@@ -90,15 +116,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "target/release/some-lang")
     parser.add_argument("--native", action="store_true", help="build and execute instead of interpreting")
+    parser.add_argument("--timeout", type=int, default=90, metavar="SECONDS",
+                        help="seconds per command (default: 90)")
     parser.add_argument("pages", type=Path, nargs="*", help="default: the entire skill")
     options = parser.parse_args()
+    if options.timeout <= 0:
+        parser.error("--timeout must be positive")
     pages = options.pages or [SKILL / "SKILL.md", *sorted((SKILL / "references").glob("*.md"))]
     count = failed = 0
     for page in pages:
         for where, *case in examples(page):
             count += 1
             try:
-                verify(str(options.compiler.resolve()), options.native, page, *case)
+                verify(str(options.compiler.resolve()), options.native, page, *case, timeout=options.timeout)
             except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 print(f"FAIL {where} {exc}", file=sys.stderr)
                 failed += 1

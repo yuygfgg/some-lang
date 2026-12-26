@@ -32,11 +32,12 @@ Copy the entire directory to keep the chapters and their relative links together
 
 ## Library design
 
-- [Native GUI design](gui-design.md) uses Iced 0.14 as the API reference
-  for typed views, messages, tasks and subscriptions. It describes the
-  main-thread contract and the proposed Qt backend.
-- [GUI core proposal](gui-core.md) uses a toolbar, carousel and player to
-  explain styles, input, scheduling and compositing.
+- [Desktop views](../packages/view/README.md) documents the application
+  entry point. Try the [desktop examples](../examples/README.md#desktop-applications).
+- [Native GUI design](gui-design.md) explains typed views, messages,
+  background work and the main-thread contract.
+- [GUI core](gui-core.md) uses a toolbar, carousel and player to explain
+  styles, input, scheduling and compositing.
   The [Qt signal stack probe](../tests/fixtures/qt_signal_stack/README.md)
   checks signal delivery state after a foreign call on macOS.
 

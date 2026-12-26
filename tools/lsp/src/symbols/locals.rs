@@ -290,11 +290,12 @@ impl Collector<'_> {
                 }
             }
             Call(call) => {
-                self.references.calls.push(call.into());
                 self.expr(&call.callee);
                 for arg in &call.args {
                     self.expr(&arg.expr);
                 }
+                // Process the receiver of a selector before the enclosing call.
+                self.references.calls.push(call.into());
             }
             Binary(b) => {
                 self.references

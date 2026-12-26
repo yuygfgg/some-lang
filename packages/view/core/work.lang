@@ -1,0 +1,31 @@
+import /wait as wait;
+
+// Only the UI task can start a job. A command owns its captured inputs.
+// A cooperative job can use the same stop event for several blocking steps.
+export struct Cancellation { private stop: wait::Event; }
+
+export fn cancellation(stop: wait::Event) -> Cancellation { Cancellation { stop: move stop } }
+
+export fn stopped(cancel: &Cancellation) -> &wait::Event { &(*cancel).stop }
+
+export fn wait_cancelled(cancel: &Cancellation, delay_ms: u32) -> bool {
+    let selector = wait::selector();
+    let timer = wait::after_ms(delay_ms);
+    let _ = wait::add(&selector, stopped(cancel));
+    let _ = wait::add(&selector, &timer);
+    match (wait::select(&selector)) {
+        Option::Some(0) => true,
+        _ => false,
+    }
+}
+
+export enum Command<M> { None, Perform(fn(&Cancellation) -> M) }
+export fn none<M>() -> Command<M> { Command::None }
+
+export fn perform<A, M>(load: fn() -> A, convert: fn(A) -> M) -> Command<M> {
+    Command::Perform(|cancel| with (load = move load, convert = move convert) convert(load()))
+}
+
+export fn cancellable<A, M>(load: fn(&Cancellation) -> A, convert: fn(A) -> M) -> Command<M> {
+    Command::Perform(|cancel| with (load = move load, convert = move convert) convert(load(cancel)))
+}

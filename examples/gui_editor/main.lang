@@ -1,0 +1,9 @@
+import view;
+import view/qt as qt;
+import ./workspace as workspace;
+import /unwrap;
+
+fn main() -> void {
+    let backend = qt::backend();
+    workspace::app().run(&backend).unwrap();
+}

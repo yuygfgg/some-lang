@@ -4,20 +4,126 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, Index};
 use std::sync::{Arc, OnceLock};
 
+use super::boundary::Dependencies;
 use super::facts::{MayFact, MustFact};
 use super::partitions::PartitionKey;
 use super::shape::ContextShape;
 use super::state::{AbstractState, BaseState};
 use super::transfer::{transfer_operation, CheckedStep};
-use crate::ids::{ImplementationId, ProgramPoint, SlotId};
-use crate::mir::{Operand, OperationKind, TypedBody};
+use crate::ids::{ImplementationId, ProgramPoint, SlotId, StorageRoleId};
+use crate::mir::TypedBody;
+
+mod local;
+use local::LocalTransfer;
+
+/// The allocator gives a record's fields consecutive roles. Moving a large
+/// record changes the same guarantees for most of them. Store that sorted
+/// run once. The active solver state and transfer budget still see each fact.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GuaranteeRun {
+    first: MustFact,
+    count: u32,
+}
+
+impl GuaranteeRun {
+    fn at(self, offset: u32) -> Option<MustFact> {
+        if offset == 0 {
+            return Some(self.first);
+        }
+        let next = |id: SlotId| SlotId::from_u64(id.raw_u64() + u64::from(offset));
+        use MustFact::*;
+        Some(match self.first {
+            ValidStorage(id) => {
+                ValidStorage(StorageRoleId::from_u64(id.raw_u64() + u64::from(offset))?)
+            }
+            Full(id) => Full(next(id)?),
+            FieldFull(id) => FieldFull(next(id)?),
+            FieldVacant(id) => FieldVacant(next(id)?),
+            CanRead(id) => CanRead(next(id)?),
+            CanWrite(id) => CanWrite(next(id)?),
+            Owns(id) => Owns(next(id)?),
+            CaptureReady(id) => CaptureReady(next(id)?),
+            _ => return None,
+        })
+    }
+
+    fn encode(facts: impl IntoIterator<Item = MustFact>) -> Vec<Self> {
+        let mut runs = Vec::<Self>::new();
+        for fact in facts {
+            if let Some(last) = runs.last_mut() {
+                if last.count < u32::MAX && last.at(last.count) == Some(fact) {
+                    last.count += 1;
+                    continue;
+                }
+            }
+            runs.push(Self {
+                first: fact,
+                count: 1,
+            });
+        }
+        runs
+    }
+
+    fn facts(&self) -> impl Iterator<Item = MustFact> + '_ {
+        (0..self.count).map(|offset| self.at(offset).expect("encoded role range"))
+    }
+}
+
+/// A suspended caller only needs its entire state when the callee exits.
+/// Encode each partition independently. No guard or callable label is lost.
+#[derive(Clone, Debug)]
+pub(super) struct Snapshot(Vec<(PartitionKey, Vec<MayFact>, Vec<GuaranteeRun>)>);
+
+impl Snapshot {
+    pub(super) fn take(state: &mut AbstractState) -> Option<Self> {
+        let mut entries = Vec::with_capacity(state.entry_count());
+        for (key, base) in state.iter() {
+            let BaseState::Reachable { may, must } = base else {
+                return None;
+            };
+            entries.push((
+                key.clone(),
+                may.iter().copied().collect(),
+                GuaranteeRun::encode(must.iter().copied()),
+            ));
+        }
+        let result = Self(entries);
+        if result.size().0 >= state.fact_count() {
+            return None;
+        }
+        *state = AbstractState::new();
+        Some(result)
+    }
+
+    pub(super) fn size(&self) -> (usize, usize) {
+        let facts = self
+            .0
+            .iter()
+            .map(|(_, may, must)| may.len() + must.len())
+            .sum();
+        (facts, self.0.len())
+    }
+
+    pub(super) fn load(&self) -> AbstractState {
+        let mut result = AbstractState::new();
+        for (key, may, must) in &self.0 {
+            *result.entry_or_insert_reachable(key) = BaseState::Reachable {
+                may: may.iter().copied().collect(),
+                must: must.iter().flat_map(GuaranteeRun::facts).collect(),
+            };
+        }
+        result
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Change {
     Remove(PartitionKey),
     Create(PartitionKey, BaseState),
     FromCommon(PartitionKey, Arc<BaseState>),
-    Toggle(PartitionKey, Vec<MayFact>, Vec<MustFact>),
+    // A transfer often makes the same change under many branch guards.
+    // Store the delta once without merging their path-specific states.
+    Toggle(Vec<PartitionKey>, Vec<MayFact>, Vec<GuaranteeRun>),
 }
 
 impl Change {
@@ -41,6 +147,7 @@ impl Change {
         common: Option<&Arc<BaseState>>,
     ) -> Vec<Self> {
         let mut changes = Vec::new();
+        let mut toggles = BTreeMap::<_, Vec<PartitionKey>>::new();
         for (key, old) in before.iter() {
             let Some(new) = after.get(key) else {
                 changes.push(Self::Remove(key.clone()));
@@ -48,7 +155,7 @@ impl Change {
             };
             if let Some((may, must)) = Self::difference(old, new) {
                 if !may.is_empty() || !must.is_empty() {
-                    changes.push(Self::Toggle(key.clone(), may, must));
+                    toggles.entry((may, must)).or_default().push(key.clone());
                 }
             } else if old != new {
                 changes.push(Self::Create(key.clone(), new.clone()));
@@ -66,7 +173,10 @@ impl Change {
                     if may_delta.len() + must_delta.len() < new.fact_count() {
                         changes.push(Self::FromCommon(key.clone(), common.clone()));
                         if !may_delta.is_empty() || !must_delta.is_empty() {
-                            changes.push(Self::Toggle(key.clone(), may_delta, must_delta));
+                            toggles
+                                .entry((may_delta, must_delta))
+                                .or_default()
+                                .push(key.clone());
                         }
                         continue;
                     }
@@ -74,6 +184,11 @@ impl Change {
             }
             changes.push(Self::Create(key.clone(), new.clone()));
         }
+        changes.extend(
+            toggles
+                .into_iter()
+                .map(|((may, must), keys)| Self::Toggle(keys, may, GuaranteeRun::encode(must))),
+        );
         changes
     }
 
@@ -88,12 +203,14 @@ impl Change {
             Self::FromCommon(key, common) => {
                 *state.entry_or_insert_reachable(key) = common.as_ref().clone();
             }
-            Self::Toggle(key, may_changes, must_changes) => {
-                let Some(BaseState::Reachable { may, must }) = state.get_mut(key) else {
-                    unreachable!("a fact delta requires an existing partition");
-                };
-                toggle(may, may_changes);
-                toggle(must, must_changes);
+            Self::Toggle(keys, may_changes, must_changes) => {
+                for key in keys {
+                    let Some(BaseState::Reachable { may, must }) = state.get_mut(key) else {
+                        unreachable!("a fact delta requires an existing partition");
+                    };
+                    toggle(may, may_changes.iter().copied());
+                    toggle(must, must_changes.iter().flat_map(GuaranteeRun::facts));
+                }
             }
         }
     }
@@ -107,10 +224,10 @@ impl Change {
     }
 }
 
-fn toggle<T: Ord + Copy>(set: &mut BTreeSet<T>, changes: &[T]) {
+fn toggle<T: Ord>(set: &mut BTreeSet<T>, changes: impl Iterator<Item = T>) {
     for item in changes {
-        if !set.remove(item) {
-            set.insert(*item);
+        if !set.remove(&item) {
+            set.insert(item);
         }
     }
 }
@@ -131,7 +248,8 @@ pub struct PointStates {
     latest: Option<(ProgramPoint, AbstractState)>,
     delta_facts: usize,
     common: Option<Arc<BaseState>>,
-    scalar_cursor: bool,
+    // Valid only for the current cursor, never for a replayed state.
+    dependencies: Option<Dependencies>,
     max_entries: usize,
     widened_guards: BTreeSet<ProgramPoint>,
 }
@@ -153,15 +271,15 @@ impl PartialEq for PointStates {
 }
 impl Eq for PointStates {}
 
-pub(super) struct ScalarStep {
+pub(super) struct LocalStep {
     pub visits: usize,
     pub may_abort: bool,
-    pub successor: ScalarSuccessor,
+    pub successor: LocalSuccessor,
 }
 
-pub(super) enum ScalarSuccessor {
+pub(super) enum LocalSuccessor {
     /// A new point directly after the cached cursor. The entry count is
-    /// unchanged because a scalar operation preserves the partition keys.
+    /// unchanged because only toggles can use this path.
     Appended(usize),
     /// An existing point or a different block. Use the normal solver join
     /// so the successor still accounts for all previous visits.
@@ -188,65 +306,16 @@ impl PointStates {
         candidates
     }
 
-    /// Apply a transfer whose footprint is restricted to independent direct
-    /// scalar locals. An operation on a loan, a projection or an aggregate
-    /// uses the complete transfer. Keep the original partition keys.
-    pub(super) fn advance_scalar(
+    /// Transfer the whole local and its inline fields together. The same
+    /// scalar guarantees describe each field. A borrow, an index or an
+    /// indirect access still requires the complete transfer.
+    pub(super) fn advance_local(
         &mut self,
         shape: &ContextShape,
         body: &TypedBody,
         point: ProgramPoint,
-    ) -> Option<ScalarStep> {
-        if shape.scalar_locals.is_empty() {
-            return None;
-        }
-        let op = &body.operation_at(point)?.kind;
-        let mut locals = Vec::new();
-        match op {
-            OperationKind::StorageLive(local) => {
-                let slot = shape.direct_local_slot(*local)?;
-                if shape.destructor_records.contains_key(&slot) {
-                    return None;
-                }
-                locals.push(Some(*local));
-            }
-            OperationKind::StorageDead(local)
-            | OperationKind::Store {
-                destination: local, ..
-            } => locals.push(Some(*local)),
-            OperationKind::Constant { .. }
-            | OperationKind::Copy { .. }
-            | OperationKind::Move { .. }
-            | OperationKind::Drop { .. }
-            | OperationKind::Unary { .. }
-            | OperationKind::Binary { .. }
-            | OperationKind::Convert { .. }
-            | OperationKind::CheckPlace(_) => {}
-            _ => return None,
-        }
-        crate::mir::visit_places(op, &mut |p| {
-            locals.push(body.place(p).filter(|p| p.is_direct()).map(|p| p.base));
-        });
-        crate::mir::visit_operands(op, &mut |operand| {
-            if let Operand::Local(local) = operand {
-                locals.push(Some(*local));
-            }
-        });
-        let storage = matches!(op, OperationKind::StorageLive(_));
-        let slots = locals
-            .into_iter()
-            .map(|id| {
-                shape.direct_local_slot(id.filter(|i| storage || shape.scalar_locals.contains(i))?)
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let sensitive = matches!(
-            op,
-            OperationKind::Drop { .. }
-                | OperationKind::Move { .. }
-                | OperationKind::Copy { .. }
-                | OperationKind::Store { .. }
-                | OperationKind::StorageDead(_)
-        );
+    ) -> Option<LocalStep> {
+        let transfer = LocalTransfer::new(shape, body, &body.operation_at(point)?.kind)?;
         let next = ProgramPoint::new(point.block, point.operation.checked_add(1)?);
         let append = self.latest.as_ref().is_some_and(|(p, _)| *p == point)
             && !self.records.contains_key(&next);
@@ -259,58 +328,13 @@ impl PointStates {
             Some(state) => state,
             None => &mut self.latest.as_mut()?.1,
         };
-        let mut before = AbstractState::new();
-        let mut visits = 0;
-        for (key, base) in state.iter() {
-            let BaseState::Reachable { may, must } = base else {
-                return None;
-            };
-            // Numeric operations only read scalar guarantees. A move, copy,
-            // drop or store can also affect references, dependencies and domain
-            // facts. Fall back if the selected cells have any such connection.
-            if sensitive && !(append && self.scalar_cursor) {
-                if !super::boundary::isolated_scalars(shape, &slots, may, must) {
-                    return None;
-                }
-                visits += may.len();
-            }
-            let mut selected_must = BTreeSet::new();
-            let mut selected_may = BTreeSet::new();
-            for &slot in &slots {
-                selected_must.extend(
-                    shape
-                        .footprint(slot)
-                        .iter()
-                        .copied()
-                        .map(MustFact::valid_storage)
-                        .filter(|f| must.contains(f)),
-                );
-                if storage {
-                    continue;
-                }
-                selected_must.extend(scalar_facts(slot).into_iter().filter(|f| must.contains(f)));
-                for alternative in [
-                    super::facts::InitAlternative::Full,
-                    super::facts::InitAlternative::Vacant,
-                ] {
-                    for fact in [
-                        MayFact::initialization(slot, alternative),
-                        MayFact::field_initialization(slot, alternative),
-                    ] {
-                        if may.contains(&fact) {
-                            selected_may.insert(fact);
-                        }
-                    }
-                }
-            }
-            before.insert(
-                key.clone(),
-                BaseState::Reachable {
-                    may: selected_may,
-                    must: selected_must,
-                },
-            );
-        }
+        let mut scratch = None;
+        let cache = if append {
+            &mut self.dependencies
+        } else {
+            &mut scratch
+        };
+        let (before, visits) = transfer.project(shape, state, cache)?;
         let CheckedStep::Continue {
             successor: after,
             may_abort,
@@ -323,6 +347,9 @@ impl PointStates {
             return None;
         }
         for change in &changes {
+            if matches!(change, Change::Toggle(_, may, _) if may.iter().any(Dependencies::tracks)) {
+                *cache = None;
+            }
             change.apply(state);
         }
         let entries = state.entry_count();
@@ -337,11 +364,11 @@ impl PointStates {
                 },
             );
             self.latest.as_mut()?.0 = next;
-            ScalarSuccessor::Appended(entries)
+            LocalSuccessor::Appended(entries)
         } else {
-            ScalarSuccessor::Join(loaded?)
+            LocalSuccessor::Join(loaded?)
         };
-        Some(ScalarStep {
+        Some(LocalStep {
             visits: visits + before.fact_count(),
             may_abort,
             successor,
@@ -370,6 +397,25 @@ impl PointStates {
                 .expanded
                 .get_or_init(|| self.load(point).expect("record exists")),
         )
+    }
+
+    /// No instruction follows a terminator in its block. Move the cursor
+    /// into the transfer and keep the lossless history for later joins.
+    /// Return the input and the number of facts released from this table.
+    pub(super) fn take_input(
+        &mut self,
+        body: &TypedBody,
+        point: ProgramPoint,
+    ) -> Option<(AbstractState, usize)> {
+        if body.terminator_at(point).is_some()
+            && self.latest.as_ref().is_some_and(|(at, _)| *at == point)
+        {
+            self.dependencies = None;
+            let (_, state) = self.latest.take()?;
+            let released = state.fact_count();
+            return Some((state, released));
+        }
+        Some((self.load(&point)?, 0))
     }
 
     pub(crate) fn load(&self, point: &ProgramPoint) -> Option<AbstractState> {
@@ -464,7 +510,7 @@ impl PointStates {
             self.record(p, &state, &next_state);
         }
         self.record(point, &previous, &state);
-        self.scalar_cursor = scalar_state(&state);
+        self.dependencies = None;
         self.latest = Some((point, state));
     }
 
@@ -514,47 +560,6 @@ impl PointStates {
     }
 }
 
-fn scalar_facts(slot: crate::ids::SlotId) -> [MustFact; 9] {
-    [
-        MustFact::Full(slot),
-        MustFact::Vacant(slot),
-        MustFact::Owns(slot),
-        MustFact::FieldFull(slot),
-        MustFact::FieldVacant(slot),
-        MustFact::CanRead(slot),
-        MustFact::CanWrite(slot),
-        MustFact::BoolValue(slot, false),
-        MustFact::BoolValue(slot, true),
-    ]
-}
-
-fn scalar_state(state: &AbstractState) -> bool {
-    let Some(BaseState::Reachable { may, must }) = state.get(&PartitionKey::empty()) else {
-        return false;
-    };
-    state.entry_count() == 1
-        && may.iter().all(|f| {
-            matches!(
-                f,
-                MayFact::Initialization(..) | MayFact::FieldInitialization(..)
-            )
-        })
-        && must.iter().all(|f| {
-            matches!(
-                f,
-                MustFact::ValidStorage(_)
-                    | MustFact::Full(_)
-                    | MustFact::Vacant(_)
-                    | MustFact::FieldFull(_)
-                    | MustFact::FieldVacant(_)
-                    | MustFact::Owns(_)
-                    | MustFact::CanRead(_)
-                    | MustFact::CanWrite(_)
-                    | MustFact::BoolValue(..)
-            )
-        })
-}
-
 impl Index<&ProgramPoint> for PointStates {
     type Output = AbstractState;
     fn index(&self, point: &ProgramPoint) -> &Self::Output {
@@ -576,10 +581,104 @@ mod tests {
     use crate::ids::{BlockId, SlotId};
 
     #[test]
-    fn scalar_deltas_match_full_transfers_at_every_point() {
+    fn field_runs_round_trip_across_gaps_and_maximum_ids() {
+        let mut facts = Vec::new();
+        for i in [0, 1, 4, u32::MAX - 1, u32::MAX] {
+            let slot = SlotId::from_u32(i);
+            facts.extend([
+                MustFact::ValidStorage(StorageRoleId::from_u32(i)),
+                MustFact::Full(slot),
+                MustFact::FieldFull(slot),
+                MustFact::CanRead(slot),
+                MustFact::BoolValue(slot, true),
+            ]);
+        }
+        facts.sort();
+        let runs = GuaranteeRun::encode(facts.clone());
+        assert!(runs.len() < facts.len());
+        let decoded: Vec<_> = runs.iter().flat_map(GuaranteeRun::facts).collect();
+        assert_eq!(decoded, facts);
+    }
+
+    #[test]
+    fn transferring_the_terminator_releases_only_the_working_copy() {
+        let program = crate::driver::compile_source(
+            "cursor.lang",
+            "fn main() -> void { let x = 1; if (x == 1) { return; } }",
+        )
+        .unwrap();
+        let body = &program.bodies[0];
+        let first = ProgramPoint::new(body.entry, 0);
+        let last = ProgramPoint::new(
+            body.entry,
+            body.block(body.entry).unwrap().operations.len() as u32,
+        );
+        assert_ne!(first, last);
+        let key = PartitionKey::empty();
+        let mut state = AbstractState::reachable(key.clone());
+        let mut history = PointStates::default();
+        let slot = SlotId::from_u32(1);
+        state
+            .get_mut(&key)
+            .unwrap()
+            .insert_must(MustFact::full(slot));
+        history.insert(first, state.clone());
+        assert_eq!(history.take_input(body, first), Some((state.clone(), 0)));
+        state
+            .get_mut(&key)
+            .unwrap()
+            .insert_must(MustFact::can_read(slot));
+        history.insert(last, state.clone());
+        let stored = history.fact_count();
+        let (input, released) = history.take_input(body, last).unwrap();
+        assert_eq!(input, state);
+        assert_eq!(released, state.fact_count());
+        assert_eq!(history.fact_count() + released, stored);
+        // A second visit reconstructs the same state from the block history.
+        assert_eq!(history.take_input(body, last), Some((state, 0)));
+        assert_eq!(history.fact_count() + released, stored);
+    }
+
+    #[test]
+    fn a_loan_needs_a_live_holder_in_each_partition() {
+        use crate::analysis::partitions::ObservationLabel;
+        use crate::ids::{LoanRoleId, VariantId};
+        let key = PartitionKey::empty();
+        let other = key.with_label_at(0, ObservationLabel::Tag(VariantId::from_u32(1)));
+        let loan = LoanRoleId::from_u32(1);
+        let held = MayFact::held_by(loan, SlotId::from_u32(2));
+        let live = MayFact::live_loan(loan);
+        let mut state = AbstractState::new();
+        state.entry_or_insert_reachable(&key).insert_may(live);
+        state.entry_or_insert_reachable(&other).insert_may(held);
+        assert!(Dependencies::collect(&state).0.stale_loans);
+        state.entry_or_insert_reachable(&key).insert_may(held);
+        assert!(Dependencies::collect(&state).0.stale_loans);
+        state.entry_or_insert_reachable(&other).insert_may(live);
+        let (index, visits) = Dependencies::collect(&state);
+        assert!(!index.stale_loans);
+        assert_eq!(visits, 4);
+    }
+
+    #[test]
+    fn local_deltas_match_full_transfers_at_every_point() {
         use crate::analysis::{analyze_body, prepare_body_shape, AnalysisLimits, RoleAllocator};
         for statements in [
             "let @s = 0; while (s < 4) { s += 1; } let pair = (s, s); drop pair;",
+            "let @p = (1, true); p.0 = 2; let q = p; let flag = q.1;",
+            "let @p = ((1, true), (2, false)); p.0 = p.1; let q = move p; let x = q.0.0;",
+            "let @p = (1, 2); let held = &p.0; p.1 = 3; let x = *held;",
+            "let @p = (1, 2); let held = &p.0; p.0 = 3; let x = *held;",
+            "let p = (1, 2); let q = move p; let x = p.0;",
+            "let p = Option::Some((1, true)); let q = move p; drop q;",
+            "let @p = ((1, true), (2, false)); let r = &mut p;
+             let q = p.0.1; (*r).0 = (4, false);",
+            "let @p: [(i64, bool); 2] = [(1, true), (2, false)];
+             let old = move p[0]; p[0] = old; let q = move p; drop q;",
+            "let seed = 7; let held = &seed; let @sum = 0;
+             { let pair = (sum, true); let x = pair.0; sum = x + 1; }
+             let result = *held + sum;",
+            "let @x = 2; { let p = &mut x; let n = 3; *p += n; } let y = x;",
             "let x = 7; let y = move x; let z = x;",
             "let @x = 1; { let p = &mut x; *p = 3; } let y = x;",
             "let @x = 1; let p = &x; let @y = 0; while (y < 4) { y += 1; } x = 3;",
@@ -605,7 +704,7 @@ mod tests {
             .shape;
             let limits = AnalysisLimits::default();
             let delta = analyze_body(body, &shape, &limits);
-            shape.scalar_locals.clear();
+            shape.plain_locals.clear();
             assert_eq!(
                 delta.unwrap(),
                 analyze_body(body, &shape, &limits).unwrap(),

@@ -1,0 +1,12 @@
+import view;
+import view/qt as qt;
+import ./model as player;
+import ./screen as ui;
+
+fn main() -> void {
+    let backend = qt::backend();
+    let result = application(player::boot, player::update, ui::screen)
+        .title("Video player").size(960, 540).min_size(400, 320).window_theme(ui::colors())
+        .on_event(player::observe).run(&backend);
+    match (result) { Result::Ok(_) => {}, Result::Err(_) => abort(), }
+}

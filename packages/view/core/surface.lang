@@ -1,0 +1,409 @@
+import /mem as mem;
+import view/platform as p;
+import ./builder as b;
+import ./layout as l;
+import ./frame as f;
+import ./focus as traversal;
+import ./geometry as g;
+import ./tree as t;
+import ./widget as w;
+import ./style as s;
+import ./scene as scene;
+import ./pages as pages;
+import ./actions as a;
+import ./regions as areas;
+import ./editor_page as page;
+
+export struct Surface {
+    tree: t::Tree;
+    theme: s::Theme;
+    viewport: p::Rect;
+    now: u64;
+    status: scene::Status;
+    entering_page: u64;
+    pending_focus: u64;
+    focus_after: u64;
+    capture: u64;
+    key_press: i32;
+    swipe: Option<pages::Targets>;
+    start_x: f64;
+    start_y: f64;
+    pointer: bool;
+    x: f64;
+    y: f64;
+    displayed: f::Snapshot;
+    pending: f::Snapshot;
+    submitted: u64;
+    labels: g::Text;
+    dirty: i32;
+}
+
+export fn surface(theme: s::Theme) -> Surface {
+    Surface { tree: t::empty(), theme: theme, viewport: p::rect(0.0, 0.0, 0.0, 0.0),
+        now: 0, status: scene::status(), entering_page: 0, pending_focus: 0, focus_after: 0,
+        capture: 0, key_press: 0, swipe: Option::None,
+        start_x: 0.0, start_y: 0.0, pointer: false, x: 0.0, y: 0.0, displayed: f::empty(),
+        pending: f::empty(), submitted: 0, labels: g::empty(), dirty: 3 }
+}
+
+// 1 records paint, 2 also arranges geometry, 3 also measures text.
+export fn invalidate(ui: &mut Surface, level: i32) -> void {
+    if ((*ui).dirty < level) { (*ui).dirty = level; }
+}
+
+export fn index(ui: &Surface, id: u64) -> Option<usize> {
+    t::find(&(*ui).tree.nodes[..], id)
+}
+
+export fn bounds(ui: &Surface, id: u64) -> p::Rect {
+    match (f::handle_index(&(*ui).displayed, id)) {
+        Option::Some(i) => (*ui).displayed.places[i].bounds,
+        _ => p::rect(0.0, 0.0, 0.0, 0.0),
+    }
+}
+
+export fn focus(ui: &mut Surface, id: u64, keyboard: bool) -> void {
+    (*ui).entering_page = 0;
+    if ((*ui).status.focus != id) {
+        if ((*ui).key_press != 0) {
+            (*ui).key_press = 0;
+            (*ui).status.pressed = 0;
+        }
+        match (index(&*ui, (*ui).status.focus)) {
+            Option::Some(i) => {
+                match ((*ui).tree.nodes[i].state.page) {
+                    Option::Some(slot) => {
+                        clear(&mut (*ui).tree.pages[slot].preedit);
+                        (*ui).tree.pages[slot].drag = Option::None;
+                    },
+                    _ => {},
+                }
+                if (len(&(*ui).tree.nodes[i].state.editor.preedit[..]) != 0) {
+                    clear(&mut (*ui).tree.nodes[i].state.editor.preedit);
+                    invalidate(&mut *ui, 3);
+                }
+            },
+            _ => {},
+        }
+        (*ui).status.focus = id;
+    }
+    (*ui).status.keyboard = keyboard;
+    invalidate(move ui, 1);
+}
+
+export fn focusable(node: &t::Node) -> bool {
+    match ((*node).kind) {
+        b::Kind::Field => scene::enabled(node),
+        b::Kind::Editor => true,
+        b::Kind::Button => scene::enabled(node),
+        b::Kind::Custom => (*node).spec.hit,
+        _ => false,
+    }
+}
+
+fn eligible(ui: &Surface, at: usize) -> bool {
+    if (!(*ui).displayed.active[at] || f::disabled_at(&(*ui).displayed, at)) { return false; }
+    let id = (*ui).displayed.handles[at];
+    let nodes = &(*ui).tree.nodes[..];
+    if (at < len(nodes) && nodes[at].id == id) { return focusable(&nodes[at]); }
+    match (t::find(nodes, id)) {
+        Option::Some(i) => focusable(&nodes[i]),
+        _ => false,
+    }
+}
+
+fn can_focus(ui: &Surface, at: usize) -> bool {
+    let place = (*ui).displayed.places[at];
+    let visible = l::intersect(place.bounds, place.clip);
+    visible.w > 0.0 && visible.h > 0.0 && eligible(ui, at)
+}
+
+fn reachable(ui: &Surface, at: usize) -> bool {
+    if (!eligible(ui, at)) { return false; }
+    match (traversal::path(&(*ui).displayed, at)) {
+        Option::Some(_) => true,
+        _ => false,
+    }
+}
+
+export fn valid_focus(ui: &Surface, id: u64) -> bool {
+    match (f::handle_index(&(*ui).displayed, id)) {
+        Option::Some(i) => can_focus(ui, i),
+        _ => false,
+    }
+}
+
+export fn next_focus(ui: &mut Surface, reverse: bool) -> void {
+    let order = &(*ui).displayed.order[..];
+    let count = len(order);
+    let @start = if (reverse) { 0 } else { count };
+    for (i in 0..count) {
+        if ((*ui).displayed.handles[order[i]] == (*ui).status.focus) { start = i; break; }
+    }
+    let @selected: u64 = 0;
+    for (step in 0..count) {
+        let j = if (reverse) { (count + start - 1 - step) % count }
+            else if (start == count) { step } else { (start + step + 1) % count };
+        let at = order[j];
+        if (reachable(&*ui, at)) { selected = (*ui).displayed.handles[at]; break; }
+    }
+    focus(move ui, selected, true);
+}
+
+fn react(widgets: &mut [Box<dyn w::Widget>], slot: usize, nodes: &[t::Node], i: usize,
+    event: &w::Interaction) -> w::Reply {
+    w::interact(&mut *widgets[slot], event, &nodes[i].data[..])
+}
+
+export fn notify(ui: &mut Surface, i: usize, phase: w::Phase, input: p::Input, inside: bool) -> Option<w::Signal> {
+    let node = &(*ui).tree.nodes[i];
+    let id = (*node).id;
+    let slot = match ((*node).state.widget) {
+        Option::Some(j) => j,
+        _ => { return Option::None; },
+    };
+    let region = if (inside && input.kind >= 3 && input.kind <= 5) {
+        let (_, key) = areas::hit(&(*ui).displayed.groups[..], id, input.x, input.y);
+        key
+    } else if (input.kind == 17) {
+        let (_, key) = areas::resolve(&(*ui).displayed.groups[..], input.target);
+        key
+    } else { Option::None };
+    let event = w::Interaction { phase: phase, bounds: bounds(&*ui, id), input: input, inside: inside,
+        region: region, displayed_range: f::displayed_range(&(*ui).displayed, id),
+        focused: (*ui).status.focus == id, reduced_motion: (*node).theme.reduced_motion };
+    let reply = react(&mut (*ui).tree.widgets[..], slot, &(*ui).tree.nodes[..], i, &event);
+    let captured = match (reply.capture) {
+        w::Capture::None => false,
+        w::Capture::Click => true,
+        w::Capture::Drag => { (*ui).swipe = Option::None; true },
+    };
+    if (captured) { (*ui).capture = id; (*ui).status.pressed = id; }
+    if (reply.focus) { focus(&mut *ui, id, false); }
+    if (reply.redraw) { invalidate(&mut *ui, 1); }
+    match (reply.size) {
+        Option::Some(size) => {
+            (*ui).tree.nodes[i].state.size = Option::Some(size);
+            if ((*ui).tree.nodes[i].spec.intrinsic_w != size.w || (*ui).tree.nodes[i].spec.intrinsic_h != size.h) {
+                (*ui).tree.nodes[i].spec.intrinsic_w = size.w;
+                (*ui).tree.nodes[i].spec.intrinsic_h = size.h;
+                invalidate(&mut *ui, 3);
+            }
+        },
+        _ => {},
+    }
+    match (reply.deadline) {
+        Option::Some(due) => { (*ui).tree.nodes[i].state.deadline = Option::Some(due); },
+        _ => {},
+    }
+    move reply.signal
+}
+
+export fn cancel(ui: &mut Surface) -> void {
+    match (index(&*ui, (*ui).capture)) {
+        Option::Some(i) => {
+            match ((*ui).tree.nodes[i].state.page) {
+                Option::Some(slot) => {
+                    (*ui).tree.pages[slot].drag = Option::None;
+                    (*ui).tree.nodes[i].state.deadline = Option::None;
+                },
+                _ => {},
+            }
+            let _ = notify(&mut *ui, i, w::Phase::Cancel, p::input(11), false);
+        },
+        _ => {},
+    }
+    (*ui).capture = 0;
+    (*ui).swipe = Option::None;
+    (*ui).key_press = 0;
+    (*ui).status.pressed = 0;
+    invalidate(move ui, 1);
+}
+
+export fn rebuild<M>(ui: &mut Surface, view: b::View<M>) -> Result<Array<a::Binding<M>>, t::BuildError> {
+    let theme = (*ui).theme;
+    let plan = t::prepare(&(*ui).tree, move view)?;
+    // Cancel while the old widget, input data and displayed bounds still exist.
+    if (((*ui).capture != 0 && !t::interactive(&plan, (*ui).capture))
+        || ((*ui).status.pressed != 0 && !t::interactive(&plan, (*ui).status.pressed))) {
+        cancel(&mut *ui);
+    }
+    let bindings = t::commit(&mut (*ui).tree, move plan, theme);
+    let now = (*ui).now;
+    for (i in 0..len(&(*ui).tree.nodes[..])) {
+        if ((*ui).tree.nodes[i].request_focus) {
+            (*ui).pending_focus = (*ui).tree.nodes[i].id;
+            // An older submission can still contain this same handle.
+            (*ui).focus_after = (*ui).submitted;
+        }
+        match ((*ui).tree.nodes[i].offset_x) {
+            Option::Some(offset) => { (*ui).tree.nodes[i].state.scroll_x = offset; },
+            _ => {},
+        }
+        match ((*ui).tree.nodes[i].offset) {
+            Option::Some(offset) => { (*ui).tree.nodes[i].state.scroll_y = offset; },
+            _ => {},
+        }
+        if (pages::is_carousel((*ui).tree.nodes[i].kind)) {
+            pages::refresh(&mut (*ui).tree.nodes[..], i, now);
+        }
+        match ((*ui).tree.nodes[i].kind) {
+            b::Kind::Custom => {
+                let phase = if ((*ui).tree.nodes[i].fresh) { w::Phase::Mount } else { w::Phase::Refresh };
+                let @input = p::input(0);
+                input.time_ms = now;
+                let _ = notify(&mut *ui, i, phase, input, false);
+            },
+            _ => {},
+        }
+    }
+    invalidate(move ui, 3);
+    Result::Ok(move bindings)
+}
+
+// A slide starts with the incoming page outside the clip. Wait until
+// that page enters the viewport. A user focus change cancels the request.
+fn enter_page(ui: &mut Surface) -> void {
+    let root = match (f::handle_index(&(*ui).displayed, (*ui).entering_page)) {
+        Option::Some(i) => i,
+        _ => { (*ui).entering_page = 0; return; },
+    };
+    let place = (*ui).displayed.places[root];
+    let visible = l::intersect(place.bounds, place.clip);
+    if (visible.w <= 0.0 || visible.h <= 0.0) { return; }
+    (*ui).entering_page = 0;
+    for (i in root..(*ui).displayed.specs[root].end) {
+        if (can_focus(&*ui, i)) {
+            let id = (*ui).displayed.handles[i];
+            focus(move ui, id, true);
+            return;
+        }
+    }
+}
+
+export fn present(ui: &mut Surface, number: u64) -> void {
+    if (number == 0 || number != (*ui).submitted) { return; }
+    let previous = (*ui).displayed.modal;
+    let anchor = (*ui).displayed.anchor;
+    let focused = (*ui).status.focus;
+    let page = f::incoming_page(&(*ui).displayed, &(*ui).pending, focused);
+    if ((*ui).pending.number == number) {
+        (*ui).displayed = mem::replace(&mut (*ui).pending, f::empty());
+    } else {
+        (*ui).displayed.number = number;
+        (*ui).displayed.ranges = mem::replace(&mut (*ui).pending.ranges, array());
+    }
+    (*ui).submitted = 0;
+    match ((*ui).swipe) {
+        Option::Some(press) => match (f::handle_index(&(*ui).displayed, press.source)) {
+            Option::None => { (*ui).swipe = Option::None; },
+            _ => {},
+        },
+        _ => {},
+    }
+    let held = if ((*ui).capture != 0) { (*ui).capture } else { (*ui).status.pressed };
+    if (held != 0) {
+        match (f::handle_index(&(*ui).displayed, held)) {
+            Option::Some(i) => { if (f::disabled_at(&(*ui).displayed, i)) { cancel(&mut *ui); } },
+            _ => cancel(&mut *ui),
+        }
+    }
+    let current = (*ui).displayed.modal;
+    if (previous != current && valid_focus(&*ui, anchor)) {
+        focus(&mut *ui, anchor, true);
+    } else if (previous != current && current != 0) {
+        next_focus(&mut *ui, false);
+    } else if (focused != 0 && !valid_focus(&*ui, focused)) {
+        // Removing a row must never arm a different action for Enter.
+        focus(&mut *ui, 0, false);
+        (*ui).entering_page = page;
+    }
+    if ((*ui).entering_page != 0) { enter_page(&mut *ui); }
+    let requested = (*ui).pending_focus;
+    if (requested != 0 && number > (*ui).focus_after) {
+        // A hidden, disabled or removed target also completes the request.
+        (*ui).pending_focus = 0;
+        match (f::handle_index(&(*ui).displayed, requested)) {
+            Option::Some(at) => {
+                if (reachable(&*ui, at)) { focus(&mut *ui, requested, true); }
+            },
+            _ => {},
+        }
+    }
+    if ((*ui).pointer) {
+        let hit = f::hit(&(*ui).displayed, (*ui).x, (*ui).y);
+        if (hit != (*ui).status.hover) {
+            (*ui).status.hover = hit;
+            invalidate(move ui, 1);
+        }
+    }
+}
+
+fn prepare_editors<B: p::Display>(backend: &B, tree: &mut t::Tree, frame: &f::Snapshot,
+    number: u64) -> Result<void, t::RunError> {
+    if (len(&(*tree).pages[..]) == 0) { return Result::Ok(()); }
+    let editors = mem::replace(&mut (*tree).pages, array());
+    for (item in move editors) {
+        let @v = move item;
+        let i = v.node;
+        if ((*frame).visible[i]) {
+            let node = &(*tree).nodes[i];
+            let place = (*frame).places[i];
+            let clip = l::intersect(place.bounds, place.clip);
+            let active = (*frame).active[i] && clip.w > 0.0 && clip.h > 0.0;
+            let @owner = match (try_claim(&v.buffer.data)) {
+                Option::Some(owner) => move owner,
+                _ => { return Result::Err(t::RunError::Platform); },
+            };
+            let result = page::prepare(backend, claim_mut(&mut owner), &mut v,
+                g::inset(place.bounds, (*node).spec.padding), (*node).size, (*node).flags, number, active);
+            publish(move owner);
+            match (result) {
+                Result::Err(_) => { return Result::Err(t::RunError::Platform); },
+                _ => {},
+            }
+        }
+        push(&mut (*tree).pages, move v);
+    }
+    Result::Ok(())
+}
+
+// At most one replaceable frame is in flight. Until its acknowledgement,
+// every pointer event uses the previously committed snapshot.
+export fn submit<B: p::Display>(backend: &B, ui: &mut Surface) -> Result<void, t::RunError> {
+    if ((*ui).dirty == 0 || (*ui).submitted != 0) { return Result::Ok(()); }
+    let viewport = (*ui).viewport;
+    if (viewport.w <= 0.0 || viewport.h <= 0.0) { return Result::Ok(()); }
+    let number = (*ui).displayed.number + 1;
+    if ((*ui).dirty == 3) {
+        match (g::measure_text(backend, &mut (*ui).tree, viewport)) {
+            Result::Ok(measured) => { (*ui).labels = move measured; },
+            Result::Err(_) => { return Result::Err(t::RunError::Platform); },
+        }
+    }
+    let status = (*ui).status;
+    let background = (*ui).theme.background;
+    let now = (*ui).now;
+    let @out = if ((*ui).dirty >= 2) {
+        let @frame = g::arrange(&mut (*ui).tree, &mut (*ui).labels, number, viewport, now);
+        match (f::finish(&mut frame, &mut (*ui).tree, &(*ui).displayed)) {
+            Result::Err(error) => { return Result::Err(t::RunError::View(error)); },
+            _ => {},
+        }
+        prepare_editors(backend, &mut (*ui).tree, &frame, number)?;
+        let scene = scene::record_scene(&mut (*ui).tree, &frame, &(*ui).labels, status, viewport, background);
+        (*ui).pending = move frame;
+        move scene
+    } else {
+        prepare_editors(backend, &mut (*ui).tree, &(*ui).displayed, number)?;
+        scene::record_scene(&mut (*ui).tree, &(*ui).displayed, &(*ui).labels, status, viewport, background)
+    };
+    out.frame = number;
+    if (!p::submit(backend, &out)) { return Result::Err(t::RunError::Platform); }
+    if (len(&(*ui).tree.ranges[..]) != 0) {
+        f::record_ranges(&mut (*ui).pending, &out.nodes[..]);
+    }
+    (*ui).submitted = number;
+    (*ui).dirty = 0;
+    Result::Ok(())
+}

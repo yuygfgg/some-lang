@@ -18,10 +18,9 @@ use crate::analysis::context::{ContextKey, ContextTable, ExitLabel, Waiter, Wait
 use crate::analysis::facts::{DependencyTarget, MayFact, MustFact};
 use crate::analysis::limits::{AnalysisIncomplete, AnalysisLimits};
 use crate::analysis::partitions::{ObservationLabel, PartitionKey};
-use crate::analysis::point_states::{PointStates, ScalarSuccessor};
+use crate::analysis::point_states::{LocalSuccessor, PointStates};
 use crate::analysis::prepare::{
-    prepare_body_shape_with_constants, ActivationLayouts, PrepareError, PreparedBodyShape,
-    PreparedBodyShapeTable,
+    prepare_body_layout, ActivationLayouts, PrepareError, PreparedBodyShape, PreparedBodyShapeTable,
 };
 use crate::analysis::shape::{ContextShape, FieldStep, FrameValueSchema, ResultExit};
 use crate::analysis::state::{AbstractState, BaseState};
@@ -316,10 +315,7 @@ impl<'a> Solver<'a> {
     }
 
     fn process_point(&mut self, point: ProgramPoint) -> Result<(), AnalysisFailure> {
-        if let Some(step) = self
-            .node_states
-            .advance_scalar(self.shape, self.body, point)
-        {
+        if let Some(step) = self.node_states.advance_local(self.shape, self.body, point) {
             charge_fact_visits(
                 &mut self.fact_visits,
                 step.visits,
@@ -329,16 +325,31 @@ impl<'a> Solver<'a> {
             )?;
             self.may_abort |= step.may_abort;
             let next = ProgramPoint::new(point.block, point.operation + 1);
-            if let ScalarSuccessor::Join(state) = step.successor {
+            if let LocalSuccessor::Join(state) = step.successor {
                 return self.join_into(next, state);
             }
             self.queued.insert(next);
             self.worklist.push_back(next);
             return self.check_limits(next);
         }
-        let Some(input) = self.node_states.load(&point) else {
+        let Some((mut input, _)) = self.node_states.take_input(self.body, point) else {
             return Err(self.internal("work item has no joined state", Some(point)));
         };
+        if let Some(forwarded) =
+            super::transfer::forward_control(self.shape, self.body, point, &mut input)
+        {
+            charge_fact_visits(
+                &mut self.fact_visits,
+                forwarded.visits,
+                self.limits,
+                self.body.id,
+                point,
+            )?;
+            for (target, state) in forwarded.edges {
+                self.join_into(ProgramPoint::new(target, 0), state)?;
+            }
+            return Ok(());
+        }
         charge_fact_visits(
             &mut self.fact_visits,
             input.fact_count(),
@@ -601,8 +612,12 @@ struct StateUsage {
 
 impl StateUsage {
     fn replace(&mut self, previous: Option<(usize, usize)>, state: &AbstractState) {
-        self.facts = self.facts - previous.map_or(0, |(facts, _)| facts) + state.fact_count();
-        self.replace_entries(previous.map(|(_, entries)| entries), state.entry_count());
+        self.replace_size(previous, Self::size(state));
+    }
+
+    fn replace_size(&mut self, previous: Option<(usize, usize)>, (facts, entries): (usize, usize)) {
+        self.facts = self.facts - previous.map_or(0, |(facts, _)| facts) + facts;
+        self.replace_entries(previous.map(|(_, entries)| entries), entries);
     }
 
     fn replace_entries(&mut self, previous: Option<usize>, entries: usize) {
@@ -696,6 +711,9 @@ impl<'a> ProgramSolver<'a> {
         let mut field_schema = ContextShape::default();
         for (_, prepared) in prepared.iter() {
             field_schema.merge_foreign_field_schema(&prepared.shape);
+            if let Some(body) = bodies.get(&prepared.body) {
+                super::transfer::record_member_parameters(&mut field_schema, body, prepared);
+            }
             // A reference can designate an entire caller local. Its type
             // is needed to distinguish overwriting that value from writing a
             // single element represented by a coarse owner slot.
@@ -996,12 +1014,16 @@ impl<'a> ProgramSolver<'a> {
                         None,
                     ))
                 })?;
-                let layout = prepare_body_shape_with_constants(
+                // A recursive activation needs fresh roles, but must admit
+                // the same callable layouts as the primary activation.
+                let layout = prepare_body_layout(
                     owner,
                     self.types,
                     self.definitions,
                     self.constants,
                     &mut self.field_allocator,
+                    Some(&self.proofs),
+                    primary.shape.closure_candidates.clone(),
                 )
                 .map_err(|error| prepare_failure(error, body))?;
                 // Helpers can receive references to this activation's locals.
@@ -1377,10 +1399,10 @@ impl<'a> ProgramSolver<'a> {
         let Some(shape) = self.context_shapes.get(&context).cloned() else {
             return Err(self.internal("context has no prepared shape", body_id, Some(point)));
         };
-        if !shape.scalar_locals.is_empty() {
+        if !shape.plain_locals.is_empty() {
             let nodes = &mut self.contexts.get_mut(context).expect("known context").nodes;
             let old_facts = nodes.fact_count();
-            if let Some(step) = nodes.advance_scalar(&shape, &self.bodies[&body_id], point) {
+            if let Some(step) = nodes.advance_local(&shape, &self.bodies[&body_id], point) {
                 self.usage.facts = self.usage.facts - old_facts + nodes.fact_count();
                 charge_fact_visits(
                     &mut self.fact_visits,
@@ -1394,8 +1416,8 @@ impl<'a> ProgramSolver<'a> {
                 }
                 let next = ProgramPoint::new(point.block, point.operation + 1);
                 match step.successor {
-                    ScalarSuccessor::Join(state) => self.join_node(context, next, state)?,
-                    ScalarSuccessor::Appended(entries) => {
+                    LocalSuccessor::Join(state) => self.join_node(context, next, state)?,
+                    LocalSuccessor::Appended(entries) => {
                         self.usage.replace_entries(None, entries);
                         self.enqueue(WorkItem::Visit {
                             context,
@@ -1406,13 +1428,26 @@ impl<'a> ProgramSolver<'a> {
                 return self.check_limits(body_id, next);
             }
         }
-        let Some(input) = self
-            .contexts
-            .get(context)
-            .and_then(|data| data.nodes.load(&point))
-        else {
+        let nodes = &mut self.contexts.get_mut(context).expect("known context").nodes;
+        let Some((mut input, released)) = nodes.take_input(&self.bodies[&body_id], point) else {
             return Err(self.internal("work item has no joined state", body_id, Some(point)));
         };
+        self.usage.facts -= released;
+        if let Some(forwarded) =
+            super::transfer::forward_control(&shape, &self.bodies[&body_id], point, &mut input)
+        {
+            charge_fact_visits(
+                &mut self.fact_visits,
+                forwarded.visits,
+                self.limits,
+                body_id,
+                point,
+            )?;
+            for (target, state) in forwarded.edges {
+                self.join_node(context, ProgramPoint::new(target, 0), state)?;
+            }
+            return self.check_limits(body_id, point);
+        }
         charge_fact_visits(
             &mut self.fact_visits,
             input.fact_count(),
@@ -1518,20 +1553,12 @@ impl<'a> ProgramSolver<'a> {
                 ));
             };
             if let OperationKind::Copy { source, .. } = operation.kind {
-                // A scalar projection cannot copy a closure stored in
-                // another field of the same coarse array or record.
-                let scalar = shape.place_value_type(source).is_some_and(|ty| {
-                    matches!(
-                        self.types.get(ty),
-                        Some(
-                            TypeKind::Bool
-                                | TypeKind::Integer(_)
-                                | TypeKind::Float(_)
-                                | TypeKind::Void
-                        )
-                    )
+                // Coarse slots can include implementations from sibling fields.
+                // A projection with trivial cleanup cannot own a closure.
+                let may_hold_closure = shape.place_value_type(source).is_none_or(|ty| {
+                    crate::types::type_requires_cleanup(self.definitions, self.types, ty)
                 });
-                let noncopyable = !scalar
+                let noncopyable = may_hold_closure
                     && input.iter().any(|(_, state)| {
                         let BaseState::Reachable { may, must } = state else {
                             return false;
@@ -1580,7 +1607,7 @@ impl<'a> ProgramSolver<'a> {
                                 body,
                                 shape,
                                 root,
-                                &state,
+                                state,
                                 Some((context, point)),
                             )
                         },
@@ -1671,9 +1698,12 @@ impl<'a> ProgramSolver<'a> {
             };
             let mut dispatch = |input: AbstractState| {
                 if matches!(target, CallTarget::Direct(_)) {
-                    if let Some(choices) =
-                        super::boundary::shared_argument_choices(shape, &input, arguments)
-                    {
+                    if let Some(choices) = super::boundary::argument_choices(
+                        shape,
+                        &self.bodies[&body_id],
+                        &input,
+                        arguments,
+                    ) {
                         for choice in choices {
                             self.process_call(context, body_id, point, choice, &terminator.kind)?;
                         }
@@ -1980,9 +2010,11 @@ impl<'a> ProgramSolver<'a> {
                         }
                     }
                 };
-                let members = caller_shape.indexed_callables(
+                let members = super::transfer::indexed_callables(
+                    caller_shape,
+                    caller,
+                    &input,
                     *callable_place,
-                    &caller.places[*callable_place],
                     callable_slot,
                 );
                 if !self.callable_slot_available(caller_shape, &input, callable_slot)
@@ -2007,10 +2039,30 @@ impl<'a> ProgramSolver<'a> {
                     .unwrap_or(std::slice::from_ref(&callable_slot));
                 let mut candidates = Vec::new();
                 for &slot in slots {
-                    let ids = self.implementations_on(caller_shape, &input, slot);
+                    let mut ids = self.implementations_on(caller_shape, &input, slot);
                     if ids.is_empty() {
                         candidates.clear();
                         break;
+                    }
+                    // An erased family shares positional capture slots. Once a
+                    // body opens its environment, the declared capture type
+                    // rules out implementations that belong to other bodies.
+                    if caller_shape.is_env_field(slot) {
+                        if let Some(ty) = caller_shape.place_value_type(*callable_place) {
+                            ids.retain(|id| {
+                                self.implementations
+                                    .get(id)
+                                    .and_then(|(body, _)| self.prepared.get(*body))
+                                    .is_none_or(|callee| self.callable_plan_types_match(ty, callee))
+                            });
+                            if ids.is_empty() {
+                                return Err(AnalysisFailure::Unsupported(UnsupportedOp::new(
+                                    caller_body,
+                                    point,
+                                    UnsupportedFeature::Callable,
+                                )));
+                            }
+                        }
                     }
                     candidates.extend(ids.into_iter().map(|id| (slot, id)));
                 }
@@ -2262,13 +2314,18 @@ impl<'a> ProgramSolver<'a> {
                 return Ok(());
             }
             let caller_shape = &self.context_shapes[&context];
-            prepared.shape.import_borrowed_layouts(
-                caller_shape,
-                mapping
-                    .shared_targets
-                    .difference(&mapping.callee_local_roles)
-                    .copied(),
-            );
+            prepared
+                .shape
+                .import_borrowed_layouts(caller_shape, mapping.borrowed_targets());
+            for loan in &mapping.shared_loans {
+                if let Some(projection) = caller_shape.indexed_reborrows.get(loan) {
+                    prepared
+                        .shape
+                        .indexed_reborrows
+                        .entry(*loan)
+                        .or_insert_with(|| projection.clone());
+                }
+            }
             // Import the frame layout so a resume in the callee observes the
             // suspension point and retains references to inline frame cells.
             for target in mapping.borrowed_frames(caller_shape) {
@@ -2355,27 +2412,17 @@ impl<'a> ProgramSolver<'a> {
                     suspended_caller
                 },
             };
-            let previous_waiter = self
-                .waiters
-                .id_for(&waiter)
-                .and_then(|id| self.waiters.get(id));
-            let previous_size = previous_waiter.map(|w| StateUsage::size(&w.suspended_caller));
-            let grew = match self.waiters.id_for(&waiter) {
-                Some(id) => self
-                    .waiters
-                    .get(id)
-                    .map(|existing| !waiter.suspended_caller.leq(&existing.suspended_caller))
-                    .unwrap_or(true),
-                None => true,
-            };
+            let previous_waiter = self.waiters.id_for(&waiter);
+            let previous_size = previous_waiter.and_then(|id| self.waiters.size(id));
+            let grew = previous_waiter
+                .and_then(|id| self.waiters.get(id))
+                .is_none_or(|existing| !waiter.suspended_caller.leq(&existing.suspended_caller));
             let (waiter_id, created) = self
                 .waiters
                 .insert_dedup(waiter)
                 .map_err(|error| self.internal(error.to_string(), caller_body, Some(point)))?;
-            self.usage.replace(
-                previous_size,
-                &self.waiters.get(waiter_id).unwrap().suspended_caller,
-            );
+            self.usage
+                .replace_size(previous_size, self.waiters.size(waiter_id).unwrap());
             if let Some(data) = self.contexts.get_mut(callee_context) {
                 data.waiters.insert(waiter_id);
             }
@@ -2491,7 +2538,7 @@ impl<'a> ProgramSolver<'a> {
             .or_default()
             .insert(GeneratorSite::Constructor { context, point });
 
-        let (callee_entry, caller_suspended, _mapping) = match enter_call_with_suspended(
+        let (callee_entry, caller_suspended, mapping) = match enter_call_with_suspended(
             &input,
             &caller_shape,
             &callee,
@@ -2508,6 +2555,10 @@ impl<'a> ProgramSolver<'a> {
                 return Ok(());
             }
         };
+        // A frame can borrow a field introduced by a generic caller's concrete layout.
+        callee
+            .shape
+            .import_borrowed_layouts(&caller_shape, mapping.borrowed_targets());
         let generator_shape = callee.shape;
         let callee_context = {
             let key = ContextKey::new(generator, type_arguments.to_vec(), callee_entry.clone());
@@ -3519,7 +3570,7 @@ impl<'a> ProgramSolver<'a> {
     }
 
     fn process_apply_exit(&mut self, waiter_id: WaiterId) -> Result<(), AnalysisFailure> {
-        let Some(waiter) = self.waiters.get(waiter_id).cloned() else {
+        let Some(waiter) = self.waiters.load(waiter_id) else {
             return Err(self.internal("work item names a missing waiter", None, None));
         };
         for result in self.apply_summary(&waiter)? {
@@ -4045,10 +4096,7 @@ impl<'a> ProgramSolver<'a> {
         // repeatedly specialize the entire downstream call graph.
         let (context, point) = match item {
             WorkItem::Visit { context, point } => (context, point),
-            WorkItem::ApplyExit { waiter } => {
-                let caller = self.waiters.get(waiter).expect("registered waiter");
-                (caller.caller, caller.call_point)
-            }
+            WorkItem::ApplyExit { waiter } => self.waiters.site(waiter),
         };
         let body = self.body_of(context).expect("registered context");
         let order = self
@@ -4679,6 +4727,8 @@ fn loan_fact_id(fact: &MayFact) -> Option<crate::ids::LoanRoleId> {
         | MayFact::NeedsLifetime(loan, _)
         | MayFact::RestoreOnEnd(loan, _)
         | MayFact::SuspendsExclusive(loan)
+        | MayFact::Suspends(loan, _)
+        | MayFact::MemberPath(loan, _)
         | MayFact::ViewOffset(loan, ..)
         | MayFact::DropGuard(loan, _)
         | MayFact::Parent(loan, _) => Some(*loan),
@@ -5285,18 +5335,20 @@ fn closed_loop_blocks(
                 else_block,
             } => {
                 let input = reached.get(&point).expect("reached branch");
-                [(true, *then_block), (false, *else_block)]
+                let mut reachable = [false; 2];
+                for (key, base) in input.iter() {
+                    let [yes, no] =
+                        super::transfer::branch_arms(shape, point, *condition, key, base);
+                    reachable[0] |= yes;
+                    reachable[1] |= no;
+                    if reachable == [true; 2] {
+                        break;
+                    }
+                }
+                reachable
                     .into_iter()
-                    .filter_map(|(taken, target)| {
-                        input
-                            .iter()
-                            .any(|(key, base)| {
-                                super::transfer::branch_possible(
-                                    shape, point, *condition, taken, key, base,
-                                )
-                            })
-                            .then_some(target)
-                    })
+                    .zip([*then_block, *else_block])
+                    .filter_map(|(reached, target)| reached.then_some(target))
                     .collect()
             }
             TerminatorKind::Suspend { .. } => {
@@ -5330,7 +5382,7 @@ fn missing_exit_target(
     caller_shape: &ContextShape,
     label: ExitLabel,
 ) -> Option<SlotId> {
-    if let Some(target) = super::boundary::unrestored_member(exit, mapping) {
+    if let Some(target) = super::boundary::unrestored_member(exit, mapping, caller_shape) {
         return Some(target);
     }
     for target in &mapping.shared_targets {
@@ -5422,6 +5474,7 @@ fn prepare_failure(error: PrepareError, body: BodyId) -> AnalysisFailure {
     match error {
         PrepareError::IdOverflow { .. }
         | PrepareError::InlineArrayTooLarge { .. }
+        | PrepareError::UnresolvedCapture
         | PrepareError::EnvironmentTooLarge => AnalysisFailure::Preparation { body, error },
         _ => AnalysisFailure::Internal(AnalysisError::new(error.to_string(), Some(body), None)),
     }

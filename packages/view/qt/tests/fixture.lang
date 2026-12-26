@@ -1,0 +1,72 @@
+import /bytes as bytes;
+import /wait as w;
+import view/platform as p;
+import view/qt as qt;
+
+extern "C" fn some_qt_test_visible(visible: bool) -> bool no_affinity;
+
+export fn set_visible(visible: bool) -> void {
+    if (!unsafe { some_qt_test_visible(visible) }) { abort(); }
+}
+
+export fn next_event(b: &qt::Qt) -> p::Event {
+    while (true) {
+        match (p::poll(b)) {
+            Option::Some(e) => { return move e; },
+            Option::None => {
+                let ready = w::event();
+                p::arm(b, &ready);
+                w::wait(&ready);
+            },
+        }
+    }
+    abort()
+}
+
+export fn expect(b: &qt::Qt, kind: i32, frame: u64) -> p::Event {
+    while (true) {
+        let e = next_event(b);
+        if (e.input.kind == kind) {
+            if (e.input.frame != frame) { abort(); }
+            return move e;
+        }
+        if (e.input.kind == 13 || e.input.kind == 14 || e.input.kind == 16) { abort(); }
+    }
+    abort()
+}
+
+export fn scene(number: u64) -> p::Scene {
+    let @s = p::scene(number);
+    bytes::append(&mut s.bytes, "Name");
+    // The value has six UTF-8 bytes and four UTF-16 code units.
+    bytes::append(&mut s.bytes, &[65, 240, 159, 154, 128, 120]);
+    bytes::append(&mut s.bytes, "Run");
+    let field = p::rect(16.0, 20.0, 200.0, 32.0);
+    let button = p::rect(16.0, 72.0, 100.0, 32.0);
+    push(&mut s.nodes, p::Semantic {
+        id: 72, role: 3, flags: 9, rect: field, caret: p::rect(88.0, 26.0, 1.0, 20.0),
+        offset: 0, length: 4, value_offset: 4, value_length: 6, anchor: 1, cursor: 5, range: p::no_range(),
+        replace_start: 0, replace_length: 0,
+    });
+    push(&mut s.nodes, p::Semantic {
+        id: number + 60, role: 2, flags: 0, rect: button, caret: p::rect(0.0, 0.0, 0.0, 0.0),
+        offset: 10, length: 3, value_offset: 0, value_length: 0, anchor: 0, cursor: 0, range: p::no_range(),
+        replace_start: 0, replace_length: 0,
+    });
+    push(&mut s.commands, p::draw(1, p::rect(0.0, 0.0, 320.0, 240.0), 0xff183453));
+    push(&mut s.commands, p::draw(1, button, 0xff226ccc));
+    push(&mut s.commands, p::Draw {
+        op: 3, rect: field, size: 17.0, flags: 8, offset: 4, length: 6,
+        resource: 72, radius: 0.0, color: 0xffffffff, text_start: 0,
+    });
+    move s
+}
+
+export fn measure(b: &qt::Qt, s: &p::Scene) -> void {
+    let request = p::TextRequest { width: 200.0, size: 17.0, flags: 8, offset: 4,
+        length: 6, cursor: 5, x: 0.0, y: 0.0 };
+    let @out = [p::metrics(), p::metrics()];
+    if (p::measure(b, &[request], &(*s).bytes[..], &mut out[..])) { abort(); }
+    if (!p::measure(b, &[request, request], &(*s).bytes[..], &mut out[..])) { abort(); }
+    if (out[0].w <= 0.0 || out[1].h <= 0.0 || out[0].prev != 1 || out[1].next != 6) { abort(); }
+}

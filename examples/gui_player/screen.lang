@@ -1,0 +1,189 @@
+import view;
+import view/effects as fx;
+import /path as path;
+import view/qt/media as media;
+import ./captions as captions;
+import ./model as m;
+import view/controls/timeline as controls;
+
+export fn colors() -> Theme {
+    let @t = dark_theme();
+    t.background = 0xff0b0e17;
+    t.surface = 0xff1e2434;
+    t.outline = 0x40dae1ff;
+    t.accent = 0xffadf6db;
+    t.hover_accent = 0xffccffeb;
+    t.down_accent = 0xff80dabb;
+    t.on_accent = 0xff092e2b;
+    t.focus = 0xff93c6ff;
+    t
+}
+
+fn glass(t: &Theme) -> Paint {
+    paint().background(0xc0101420).border(0x35ffffff, 1.0)
+}
+
+fn quiet(t: &Theme, state: ButtonStatus) -> Paint {
+    let bg: u32 = match (state) {
+        ButtonStatus::Hovered => 0x3dffffff,
+        ButtonStatus::Pressed => 0x52ffffff,
+        _ => 0x1fffffff,
+    };
+    paint().background(bg).color((*t).foreground).focus_ring((*t).focus)
+}
+
+fn choose(p: &m::Player) -> View<m::Msg> {
+    let @items: Array<View<m::Msg>> = [
+        text("Local player").size(30).bold().into_view(),
+        text("Playback starts muted. You can add subtitles while you watch.")
+            .size(15).foreground(0xffcbd5e5).wrap().into_view(),
+    ];
+    if (len(&(*p).error[..]) > 0) {
+        push(&mut items, text(&(*p).error[..]).size(14).foreground(0xffffb39e).wrap().into_view());
+    }
+    push(&mut items, button("Open video").on_press(m::Msg::Browse(m::Source::Video))
+        .height(46).width(layout::Length::Fill).rounded(12).request_focus(1).into_view());
+    let card = column(move items).spacing(18).padding(30).width(layout::Length::Fill)
+        .constraints(0.0, 0.0, 440.0, -1.0)
+        .style(glass).backdrop_filter(fx::gaussian(10.0)).rounded(24).into_view();
+    stack([
+        poster(),
+        container(move card).padding(18).width(layout::Length::Fill).height(layout::Length::Fill)
+            .align_x(layout::Align::Center).align_y(layout::Align::Center).into_view(),
+    ]).clip().into_view()
+}
+
+fn disc(size: i64, color: u32, position: layout::Edges) -> View<m::Msg> {
+    text("").width(size).height(size).rounded(size / 2).insets(position).fill(color).into_view()
+}
+
+fn poster() -> View<m::Msg> {
+    let upper = layout::Edges { left: 36.0, top: 28.0, bottom: -1.0, right: -1.0 };
+    let lower = layout::Edges { right: 40.0, bottom: 32.0, top: -1.0, left: -1.0 };
+    stack([
+        disc(396, 0xff285968, upper),
+        disc(270, 0xff3d948b, upper),
+        disc(154, 0xff83d2b5, upper),
+        disc(344, 0xff423c71, lower),
+        disc(228, 0xff765f9b, lower),
+        disc(112, 0xffe4ad99, lower),
+    ]).width(layout::Length::Fill).height(layout::Length::Fill).fill(0xff121726).into_view()
+}
+
+fn two(out: &mut Array<u8>, n: i64) -> void {
+    push(out, (48 + (n / 10) % 10) as u8);
+    push(out, (48 + n % 10) as u8);
+}
+
+// Reserve both timecode columns for the duration format. Changing digits
+// must not move the seek target while the user drags it.
+fn clock(ms: i64, duration: i64) -> View<m::Msg> {
+    let @time = array::<u8>();
+    let seconds = ms / 1000;
+    if (duration >= 3600000) {
+        two(&mut time, seconds / 3600);
+        push(&mut time, 58);
+    }
+    two(&mut time, (seconds / 60) % 60);
+    push(&mut time, 58);
+    two(&mut time, seconds % 60);
+    let width = if (duration >= 3600000) { 68 } else { 44 };
+    container(text(&time[..]).bold().size(13).into_view())
+        .width(width).align_x(layout::Align::Center).into_view()
+}
+
+fn header(p: &m::Player) -> View<m::Msg> {
+    let name = match (path::file_name(&(*p).path[..])) {
+        Option::Some(label) => label,
+        _ => "Local video",
+    };
+    let state = match ((*p).mode) {
+        m::Mode::Loading => "Loading",
+        m::Mode::Playing => "Playing",
+        m::Mode::Paused => "Paused",
+        m::Mode::Ended => "Finished",
+        _ => "",
+    };
+    let @labels: Array<View<m::Msg>> = [
+        text("").width(7).height(7).rounded(4).fill(0xffadf6db).into_view(),
+        text(state).size(13).foreground(0xffadf6db).bold().flex(0.0, 0.0, -1.0).into_view(),
+    ];
+    if ((*p).width >= 540) { push(&mut labels, text(name).size(13).bold().clip().into_view()); }
+    let badge = row(move labels).spacing(9).align_y(layout::Align::Center).height(38).padding([0, 16])
+        .constraints(0.0, 0.0, ((*p).width - 290) as f64, -1.0)
+        .style(glass).rounded(19).backdrop_filter(fx::gaussian(6.0)).into_view();
+    row([
+        move badge,
+        text("").width(layout::Length::Fill).into_view(),
+        button("Subtitles").on_press(m::Msg::Browse(m::Source::Subtitles))
+            .style(secondary).rounded(19).width(104).height(38).into_view(),
+        button("Open file").on_press(m::Msg::Browse(m::Source::Video))
+            .style(secondary).rounded(19).width(104).height(38).into_view(),
+    ]).align_y(layout::Align::Center).inset_horizontal(20).inset_top(18).spacing(12).into_view()
+}
+
+fn warning(p: &m::Player) -> View<m::Msg> {
+    if (len(&(*p).error[..]) == 0) { return fragment([]).into_view(); }
+    text(&(*p).error[..]).size(14).wrap().foreground(0xffffb39e).fill(0xee101420)
+        .padding([8, 14]).rounded(12).inset_horizontal(20).inset_top(66).into_view()
+}
+
+fn timeline_action(signal: Signal) -> m::Msg {
+    match (move signal) {
+        Signal::Value(ms) => m::Msg::Seek(ms),
+        Signal::Press => m::Msg::Toggle,
+        _ => abort(),
+    }
+}
+
+fn transport(p: &m::Player) -> View<m::Msg> {
+    let label = match ((*p).mode) {
+        m::Mode::Playing => "Pause",
+        m::Mode::Ended => "Replay",
+        _ => "Play",
+    };
+    let action: View<m::Msg> = button(label).on_press(m::Msg::Toggle).width(88).height(40).rounded(13).into_view();
+    let volume = if ((*p).muted) { "Unmute" } else { "Mute" };
+    let audio: View<m::Msg> = button(volume).on_press(m::Msg::Sound).style(quiet).width(94).height(40).rounded(13).into_view();
+    let @cc = array::<View<m::Msg>>();
+    if (len(&(*p).cues[..]) != 0) {
+        let button_cc: Button<m::Msg> = button("CC").on_press(m::Msg::Captions).width(56).height(40).rounded(13);
+        let styled = if ((*p).subtitles) { move button_cc } else { (move button_cc).style(quiet) };
+        push(&mut cc, (move styled).into_view());
+    }
+    let progress: View<m::Msg> = row([
+        clock((*p).position, (*p).duration),
+        controls::timeline((*p).position, (*p).duration).on_action(timeline_action).into_view(),
+        clock((*p).duration, (*p).duration),
+    ]).spacing(8).width(layout::Length::Fill).align_y(layout::Align::Center).into_view();
+    let controls: Layout<m::Msg> = if ((*p).width < 620) {
+        let buttons: View<m::Msg> = row([move action, move audio, fragment(move cc).into_view()])
+            .align_x(layout::Align::Center).spacing(10).width(layout::Length::Fill).into_view();
+        column([move progress, move buttons]).spacing(6)
+    } else {
+        row([move action, move progress, move audio, fragment(move cc).into_view()])
+            .spacing(16).align_y(layout::Align::Center)
+    };
+    let inset = layout::Edges { top: -1.0, bottom: 18.0, left: 20.0, right: 20.0 };
+    (move controls).style(glass).rounded(22).padding(14).insets(inset).backdrop_filter(fx::gaussian(7.0)).key(1).into_view()
+}
+
+fn subtitle(p: &m::Player) -> View<m::Msg> {
+    let cue = captions::at(&(*p).cues[..], (*p).position);
+    if (!(*p).subtitles || len(cue) == 0) { return fragment([]).into_view(); }
+    let bottom = if ((*p).width < 620) { 146.0 } else { 108.0 };
+    let padding = layout::Edges { top: -1.0, bottom: bottom, left: -1.0, right: -1.0 };
+    text(cue).size(21).bold().wrap().foreground(0xffffffff).padding([6, 12]).rounded(8)
+        .fill(0xb3000000).insets(padding).constraints(0.0, 0.0, 640.0, -1.0).into_view()
+}
+
+export fn screen(p: &m::Player) -> View<m::Msg> {
+    match ((*p).mode) {
+        m::Mode::Choose => choose(p),
+        _ => stack([
+            video_surface(media::stream(&(*p).session)).width(layout::Length::Fill)
+                .height(layout::Length::Fill).into_view(),
+            header(p), warning(p), subtitle(p), transport(p),
+        ]).align_x(layout::Align::Center).clip().fill(0xff070912).into_view(),
+    }
+}

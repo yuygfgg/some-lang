@@ -12,6 +12,7 @@ Use [`/path`](../path/README.md) to combine or split path components.
 | [List a directory](#list-a-directory) | [`DirEntry`](#direntry-struct) · [`read_dir`](#read_dir) |
 | [Create and remove entries](#create-and-remove-entries) | [`create_dir`](#create_dir) · [`create_dir_all`](#create_dir_all) · [`remove_file`](#remove_file) · [`remove_dir`](#remove_dir) |
 | [Move and copy files](#move-and-copy-files) | [`rename`](#rename) · [`copy`](#copy) |
+| [Save a complete file](#save-a-complete-file) | [`write_atomic`](#write_atomic) · [`write_atomic_if_unchanged`](#write_atomic_if_unchanged) |
 
 [Standard library](../README.md) · [File ownership](../../skills/some-lang/references/08-io.md#85-lifetimes-of-files-and-descriptors) · [Generators](../../skills/some-lang/references/05-iteration.md)
 
@@ -23,8 +24,8 @@ Other system errors carry a positive errno.
 
 The C shim performs path and directory operations synchronously. A slow
 filesystem can block a worker. A cancellation request cannot interrupt
-these calls. The data transfers in [`copy`](#copy) use `/io` and can
-park the task. Run each example in an empty working directory.
+these calls. File copies and writes to temporary files use `/io` and
+can park the task. Run each example in an empty working directory.
 
 ## Inspect a path
 
@@ -301,6 +302,106 @@ fn main() -> void {
 
 ```output
 6 bytes
+```
+
+[Quick lookup](#quick-lookup)
+
+## Save a complete file
+
+Both functions write a temporary file in the destination directory.
+They sync and close the file before one [`rename`](#rename) publishes it.
+Readers that open the path see the old file or the complete new file.
+Open descriptors and other hard links still refer to the old file.
+The functions try to remove the temporary file on failure. A process
+crash can leave a temporary file. The functions do not sync the directory.
+
+An existing destination must be a writable regular file. A final
+symbolic link stays in place. The operation follows the link to its
+target. The replacement copies the nine permission bits. It does not
+copy ownership, special mode bits, ACLs or extended attributes.
+
+### `write_atomic`
+
+Create or replace a file in one step visible to readers.
+
+`fn write_atomic(path: &[u8], data: &[u8]) -> Result<void, io::IoError>`
+
+**Args**
+- `path` — The destination under an existing writable directory.
+- `data` — All bytes to save. An empty slice produces an empty file.
+
+**Returns** — `Ok(())` after the rename. A new file requests mode `0600`
+subject to the process creation mask. Both slices remain with the caller.
+
+**Errors** — An [`IoError`](../io/README.md#ioerror-enum) if the path,
+temporary file, write, sync, close or rename fails. A dangling symbolic
+link gives `Os(ENOENT)`. The operation never truncates the destination.
+
+**Example — replace a settings file**
+
+```some-lang
+import /fs as fs;
+import /io as io;
+import /unwrap;
+
+fn main() -> void {
+    fs::write_atomic("settings", "zoom=1\n").unwrap();
+    fs::write_atomic("settings", "zoom=2\n").unwrap();
+    let @buf: [u8; 2] = [0, 0];
+    let saved = io::read_file("settings", &mut buf[..]).unwrap();
+    io::write_all(io::stdout(), &saved[..]).unwrap();
+    fs::remove_file("settings").unwrap();
+}
+```
+
+```output
+zoom=2
+```
+
+### `write_atomic_if_unchanged`
+
+Check the previous contents before replacing a file.
+
+`fn write_atomic_if_unchanged(path: &[u8], expected: &[u8], data: &[u8]) -> Result<bool, io::IoError>`
+
+**Args**
+- `path` — A readable and writable file under a writable directory.
+- `expected` — The exact bytes from the last read or successful save.
+  An empty slice requires an existing empty file.
+- `data` — Complete replacement contents, including any line endings.
+
+**Returns** — `Ok(true)` after a successful replacement. `Ok(false)` if
+the file disappeared, the contents differ or the name changed to another
+file during the comparison. The caller retains all three slices.
+
+The comparison reads the file in blocks before the rename. It can block
+a worker. It does not lock the file. A concurrent writer can still change
+the file between the check and the rename.
+
+**Errors** — The same errors as [`write_atomic`](#write_atomic), plus
+errors when reading the current contents. A missing target, including a
+dangling link, gives `Ok(false)`.
+
+**Example — detect an external edit**
+
+```some-lang
+import /fmt as fmt;
+import /fs as fs;
+import /unwrap;
+
+fn main() -> void {
+    fs::write_atomic("note", "draft").unwrap();
+    let saved = fs::write_atomic_if_unchanged("note", "draft", "reviewed").unwrap();
+    if (saved) { @(fmt::println) { "saved" }; }
+    let stale = fs::write_atomic_if_unchanged("note", "draft", "older edit").unwrap();
+    if (!stale) { @(fmt::println) { "changed on disk" }; }
+    fs::remove_file("note").unwrap();
+}
+```
+
+```output
+saved
+changed on disk
 ```
 
 [Quick lookup](#quick-lookup)

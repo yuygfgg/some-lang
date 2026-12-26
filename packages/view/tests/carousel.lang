@@ -1,0 +1,53 @@
+import view;
+import view/platform as p;
+import view/headless as h;
+import /unwrap;
+
+struct Model { hits: i64; }
+
+fn boot() -> Model { Model { hits: 0 } }
+fn update(m: &mut Model, n: i64) -> void { (*m).hits = (*m).hits * 10 + n; }
+
+fn page(label: &[u8], n: i64) -> View<i64> {
+    button(label).on_press(n).key(n).into_view()
+}
+
+fn screen(m: &Model) -> View<i64> {
+    let first = carousel_options().interval_ms(100).transition(Transition::Instant);
+    let second = carousel_options().interval_ms(200).transition(Transition::Slide);
+    let top = if ((*m).hits == 0) { [page("One", 1), page("Two", 2)] }
+        else { [page("Two", 2), page("One", 1)] };
+    column([
+        carousel(first, move top).width(200).height(80).into_view(),
+        carousel(second, [page("Three", 3), page("Four", 4)])
+            .theme(theme().reduced_motion(true)).width(200).height(80).into_view(),
+    ]).into_view()
+}
+
+fn at(ms: u64, kind: i32, x: f64, y: f64) -> p::Event {
+    let @e = h::pointer(kind, x, y);
+    e.input.time_ms = ms;
+    move e
+}
+
+fn main() -> void {
+    let @enter = h::key(7, 2, 0);
+    enter.input.time_ms = 210;
+    let b = h::backend([
+        // A timer changes the page between press and release.
+        at(90, 4, 40.0, 40.0), at(110, 5, 40.0, 40.0),
+        at(115, 4, 40.0, 40.0), at(120, 5, 40.0, 40.0),
+        // The application reordered the keyed pages. Two remains active.
+        at(125, 4, 40.0, 40.0), at(130, 5, 40.0, 40.0),
+        at(140, 4, 40.0, 120.0), at(150, 5, 40.0, 120.0),
+        // Both carousels advance. Focus must stay in the lower one.
+        move enter, h::key(8, 2, 0),
+        // Swipe right without activating the previously pressed button.
+        at(230, 4, 40.0, 120.0), at(231, 3, 160.0, 120.0), at(232, 5, 160.0, 120.0),
+        at(240, 4, 40.0, 120.0), at(245, 5, 40.0, 120.0),
+    ]);
+    let result = application(boot, update, screen).size(200, 160).run_model(&b).unwrap();
+    if (result.hits != 22343) { abort(); }
+    let last = h::last_scene(&b);
+    if (len(&last.nodes[..]) != 2 || h::stats(&b).ticks != 2) { abort(); }
+}

@@ -998,3 +998,60 @@ fn context_keys_and_waiters_are_deterministic() {
     let again: Vec<_> = waiters.iter().map(|(id, _)| id).collect();
     assert_eq!(iter, again);
 }
+
+#[test]
+fn suspended_caller_runs_survive_joins_mutation_and_repeated_inspection() {
+    use some_lang::analysis::ObservationLabel;
+    use some_lang::ids::ContextId;
+
+    let mut waiters = WaiterTable::new();
+    let state = |n: u32| {
+        let mut caller = state_with(
+            [],
+            (0..n).map(|i| MustFact::valid_storage(StorageRoleId::from_u32(i))),
+        );
+        caller.insert(
+            PartitionKey::new(vec![ObservationLabel::Closure(BodyId::from_u32(7))]),
+            BaseState::reachable(
+                BTreeSet::from([MayFact::live_loan(LoanRoleId::from_u32(n))]),
+                (0..n).map(|i| MustFact::full(slot(i))).collect(),
+            ),
+        );
+        caller
+    };
+    let mut waiter = Waiter {
+        caller: ContextId::from_u32(0),
+        call_site: CallSiteId::from_u32(0),
+        call_point: point(BlockId::from_u32(0), 0),
+        callee: ContextId::from_u32(1),
+        continuation: BlockId::from_u32(1),
+        destination: PlaceId::from_u32(0),
+        callable_slot: None,
+        mapping: CallMapping::default(),
+        suspended_caller: state(32),
+    };
+    let (id, created) = waiters.insert_dedup(waiter.clone()).unwrap();
+    assert!(created);
+    assert_eq!(waiters.fact_count(), 3);
+    assert_eq!(waiters.get(id), Some(&waiter));
+    assert_eq!(waiters.iter().next(), Some((id, &waiter)));
+    assert_eq!(waiters.fact_count(), 3);
+
+    let joined = waiter.suspended_caller.join(&state(16));
+    waiter.suspended_caller = state(16);
+    assert_eq!(waiters.insert_dedup(waiter.clone()).unwrap(), (id, false));
+    assert_eq!(waiters.get(id).unwrap().suspended_caller, joined);
+    assert_eq!(waiters.fact_count(), 4);
+    assert_eq!(waiters.insert_dedup(waiter.clone()).unwrap(), (id, false));
+    assert_eq!(waiters.get(id).unwrap().suspended_caller, joined);
+    assert_eq!(waiters.fact_count(), 4);
+
+    waiters.get_mut(id).unwrap().suspended_caller = state(8);
+    assert_eq!(waiters.get(id).unwrap().suspended_caller, state(8));
+    assert_eq!(waiters.fact_count(), 17);
+    let joined = state(8).join(&state(16));
+    assert_eq!(waiters.insert_dedup(waiter).unwrap(), (id, false));
+    assert_eq!(waiters.get(id).unwrap().suspended_caller, joined);
+    assert_eq!(waiters.fact_count(), 4);
+    assert_eq!(waiters.len(), 1);
+}

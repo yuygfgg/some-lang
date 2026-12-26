@@ -1,0 +1,263 @@
+import /wait as wait;
+
+export extern "C" struct Rect {
+    x: f64;
+    y: f64;
+    w: f64;
+    h: f64;
+}
+
+// Colors use 0xAARRGGBB. Text flags are bold (1), center (2), right (4),
+// vertical center (8), wrap (16) and fixed pitch (128). For measurement,
+// bit 256 places a shared soft-break position at the preceding line end.
+// Text offsets and lengths count UTF-8 bytes.
+// 1 fill, 2 stroke, 3 text, 4 push clip, 5 pop clip, 6 backdrop filter,
+// 7 line (w and h are deltas), 8 begin opacity group, 9 end opacity group,
+// 10 video, 11 image, 12 begin content filter, 13 end content filter.
+// For 6 and 12, offset indexes the scene's effect descriptors.
+// 14 highlights a byte range relative to the next text draw. Flag 1
+// underlines preedit text instead of filling a selection background.
+// 15..17 start a path with length segment records, 18 and 19 bracket
+// an affine transform. Only a path can contain opcodes 20..24.
+export extern "C" struct Draw {
+    op: i32;
+    rect: Rect;
+    radius: f64;
+    size: f64;
+    color: u32;
+    flags: u32;
+    offset: usize;
+    length: usize;
+    resource: u64;
+    // First byte of a paragraph in the committed text of a multiline field.
+    text_start: usize;
+}
+
+export extern "C" struct TextRequest {
+    width: f64;
+    size: f64;
+    flags: u32;
+    offset: usize;
+    length: usize;
+    cursor: usize;
+    x: f64;
+    y: f64;
+}
+
+export extern "C" struct Metrics {
+    w: f64;
+    h: f64;
+    baseline: f64;
+    caret_x: f64;
+    caret_y: f64;
+    hit: usize;
+    prev: usize;
+    next: usize;
+    left: usize;
+    right: usize;
+    caret_h: f64;
+    line_start: usize;
+    line_end: usize;
+    word_prev: usize;
+    word_next: usize;
+    hit_start: usize;
+    hit_end: usize;
+    hit_line_start: usize;
+    hit_line_end: usize;
+}
+
+// Sliders and progress bars report values in their own units.
+// A zero record omits the range.
+export extern "C" struct ValueRange {
+    minimum: f64;
+    maximum: f64;
+    current: f64;
+    step: f64;
+}
+
+export fn no_range() -> ValueRange {
+    ValueRange { minimum: 0.0, maximum: 0.0, current: 0.0, step: 0.0 }
+}
+
+// Roles are label (1), button (2), text field (3), group (4), slider (5),
+// checkbox (6), radio button (7), switch (8) and progress bar (9).
+// Flags are focused (1), disabled (2), checked (4), editable (8),
+// focusable group (16), activatable group (32), multiline field (64),
+// text replacement (128), can undo (256), can redo (512).
+// For a text field the label names the field and the value is committed text.
+export extern "C" struct Semantic {
+    id: u64;
+    role: i32;
+    flags: u32;
+    rect: Rect;
+    caret: Rect;
+    offset: usize;
+    length: usize;
+    value_offset: usize;
+    value_length: usize;
+    anchor: usize;
+    cursor: usize;
+    range: ValueRange;
+    // With flag 128, replace this range of the preceding document with
+    // the supplied value. The selection addresses the resulting document.
+    replace_start: usize;
+    replace_length: usize;
+}
+
+// Samples contain a center-to-edge kernel followed by a row-major mask.
+// A zero kernel length selects group opacity from the mask alone.
+export extern "C" struct Effect {
+    radius: f64;
+    offset: usize;
+    length: usize;
+    columns: usize;
+    rows: usize;
+}
+
+export struct Scene {
+    frame: u64;
+    commands: Array<Draw>;
+    bytes: Array<u8>;
+    nodes: Array<Semantic>;
+    effects: Array<Effect>;
+    samples: Array<f64>;
+}
+
+// 1 ready, 2 resize, 3 move, 4 down, 5 up, 6 scroll (positive moves down),
+// 7 key down, 8 key up, 9 commit, 10 preedit, 11 cancel, 12 tick,
+// 13 close, 14 error, 15 appearance, 16 presented, 17 invoke by semantic id,
+// 18 pointer leave, 19 media update, 20 selection by semantic id,
+// 21 resource error (target identifies the resource, bytes contain the message),
+// 22 file dialog (target identifies the request, key is 1 selected, 2 cancelled or 3 failed),
+// 23 auxiliary down, 24 auxiliary up (key 1 right, 2 middle), 25 dropped file
+// (bytes contain one local path, start is its zero-based index, length the file count),
+// 26 window state (key 1 normal, 2 minimized, 3 maximized, 4 fullscreen),
+// 27 window activation (key 0 inactive, 1 active).
+// The platform reports monotonic milliseconds. Close requests use key 0.
+// The final Close at the end of a headless script uses key 1.
+// Key codes: 1 tab, 2 enter, 3 space, 4 escape, 5 left, 6 right, 7 up,
+// 8 down, 9 home, 10 end, 11 backspace, 12 delete, 13 select all,
+// 14 copy, 15 cut, 16 paste, 17 undo, 18 redo, 19 page up, 20 page down,
+// 21 document start, 22 document end, 23 previous word, 24 next word,
+// 25 delete previous word, 26 delete next word, 1001..1024 F1..F24.
+// Letters and digits use upper-case ASCII unless they match a standard command.
+// Cut and paste commits keep their key code. Down uses key for click count.
+// Modifier bits: 1 shift, 2 control, 4 alt, 8 meta, 16 repeat, 32 dark.
+// Ready and Appearance can set bit 64 to request reduced motion.
+// Invoke actions use key 0 for press, 1 for focus, 2 for a value in x,
+// 3 for one increment, 4 for one decrement and 5 to reveal a text range.
+// Selection key 0 requests focus. Key 1 requires the field to retain focus.
+// Commit replacement ranges count UTF-8 bytes. A negative start means selection.
+export extern "C" struct Input {
+    window: u64;
+    kind: i32;
+    frame: u64;
+    time_ms: u64;
+    x: f64;
+    y: f64;
+    dx: f64;
+    dy: f64;
+    width: f64;
+    height: f64;
+    scale: f64;
+    key: i32;
+    mods: u32;
+    target: u64;
+    start: i64;
+    length: usize;
+}
+
+export struct Event {
+    input: Input;
+    bytes: Array<u8>;
+}
+
+export fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
+    Rect { x: x, y: y, w: w, h: h }
+}
+
+export fn input(kind: i32) -> Input {
+    Input { window: 0, kind: kind, frame: 0, time_ms: 0, x: 0.0, y: 0.0, dx: 0.0, dy: 0.0,
+        width: 0.0, height: 0.0, scale: 1.0, key: 0, mods: 0, target: 0, start: -1, length: 0 }
+}
+
+export fn event(kind: i32) -> Event {
+    Event { input: input(kind), bytes: array() }
+}
+
+export fn scene(frame: u64) -> Scene {
+    Scene { frame: frame, commands: array(), bytes: array(), nodes: array(),
+        effects: array(), samples: array() }
+}
+
+export fn draw(op: i32, rect: Rect, color: u32) -> Draw {
+    Draw { op: op, rect: rect, radius: 0.0, size: 0.0, color: color,
+        flags: 0, offset: 0, length: 0, resource: 0, text_start: 0 }
+}
+
+export fn metrics() -> Metrics {
+    Metrics { w: 0.0, h: 0.0, baseline: 0.0, caret_x: 0.0, caret_y: 0.0,
+        hit: 0, prev: 0, next: 0, left: 0, right: 0, caret_h: 0.0,
+        line_start: 0, line_end: 0, word_prev: 0, word_next: 0,
+        hit_start: 0, hit_end: 0, hit_line_start: 0, hit_line_end: 0 }
+}
+
+// Size requests and limits are logical content dimensions at creation.
+export extern "C" struct WindowSpec {
+    width: i32;
+    height: i32;
+    min_width: i32;
+    min_height: i32;
+    max_width: i32;
+    max_height: i32;
+}
+
+export fn window_spec(width: i32, height: i32) -> WindowSpec {
+    WindowSpec { width: width, height: height, min_width: 1, min_height: 1,
+        max_width: 32768, max_height: 32768 }
+}
+
+export interface<B> fn serve_window(b: &B, title: &[u8], spec: WindowSpec) -> void;
+export fn serve<B: serve_window>(b: &B, title: &[u8], width: i32, height: i32) -> void {
+    serve_window(b, title, window_spec(width, height));
+}
+export interface<B> fn poll(b: &B) -> Option<Event>;
+export interface<B> fn arm(b: &B, ready: &wait::Event) -> void;
+export interface<B> fn submit(b: &B, scene: &Scene) -> bool;
+export interface<B> fn measure(b: &B, requests: &[TextRequest], bytes: &[u8], out: &mut [Metrics]) -> bool;
+export interface<B> fn finish(b: &B) -> void;
+export interface<B> fn request(b: &B, delay_ms: u32) -> void;
+
+// Window zero is the main window. The UI task assigns each additional
+// window a fresh handle, even when it reopens with the same application key.
+export interface<B> fn open_window(b: &B, window: u64, key: u64, title: &[u8], spec: WindowSpec) -> bool;
+export interface<B> fn close_window(b: &B, window: u64) -> bool;
+export interface<B> fn set_mode(b: &B, window: u64, mode: i32) -> bool;
+export interface<B> fn set_title(b: &B, window: u64, title: &[u8]) -> bool;
+export interface<B> fn submit_to(b: &B, window: u64, scene: &Scene) -> bool;
+export interface<B> fn measure_at(b: &B, window: u64, requests: &[TextRequest], bytes: &[u8], out: &mut [Metrics]) -> bool;
+export interface<B> fn request_at(b: &B, window: u64, delay_ms: u32) -> void;
+
+export interface Display = submit + measure + request;
+export interface Backend = serve_window + poll + arm + finish + Display
+    + open_window + close_window + set_mode + set_title + submit_to + measure_at + request_at;
+
+// Bind painting, measurement and refresh to one window. Widgets have no
+// access to the native event loop or to other windows through this value.
+export struct Target<B> { private backend: &B; private window: u64; }
+
+export fn target<B: Backend>(b: &B, window: u64) -> Target<B> {
+    Target { backend: b, window: window }
+}
+
+impl<B: Backend> submit(t: &Target<B>, scene: &Scene) {
+    submit_to((*t).backend, (*t).window, scene)
+}
+
+impl<B: Backend> measure(t: &Target<B>, requests: &[TextRequest], bytes: &[u8], out: &mut [Metrics]) {
+    measure_at((*t).backend, (*t).window, requests, bytes, out)
+}
+
+impl<B: Backend> request(t: &Target<B>, delay_ms: u32) {
+    request_at((*t).backend, (*t).window, delay_ms);
+}

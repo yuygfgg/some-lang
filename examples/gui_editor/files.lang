@@ -1,0 +1,51 @@
+import /fs as fs;
+import /io as io;
+import /utf8 as utf8;
+import view;
+
+export enum Error { Read, Encoding, Write, Conflict }
+
+export struct File {
+    path: Array<u8>;
+    original: Array<u8>;
+}
+
+export fn untitled() -> File { File { path: array(), original: array() } }
+
+export fn open(path: Array<u8>, id: i64) -> Result<(File, document::Buffer), Error> {
+    match (utf8::validate(&path[..])) { Result::Err(_) => { return Result::Err(Error::Encoding); }, _ => {}, }
+    match (fs::metadata(&path[..])) {
+        Result::Ok(info) => match (info.kind) {
+            fs::FileKind::File => {},
+            _ => { return Result::Err(Error::Read); },
+        },
+        _ => { return Result::Err(Error::Read); },
+    }
+    let @buffer = array::<u8>();
+    for (i in 0..4096) { push(&mut buffer, 0); }
+    let text = match (io::read_file(&path[..], &mut buffer[..])) {
+        Result::Ok(data) => move data,
+        _ => { return Result::Err(Error::Read); },
+    };
+    let d = match (document::from(&text[..])) {
+        Result::Ok(d) => move d,
+        _ => { return Result::Err(Error::Encoding); },
+    };
+    let file = File { path: move path, original: move text };
+    Result::Ok((move file, document::buffer(id, move d)))
+}
+
+export fn save(path: Array<u8>, data: Array<u8>, expected: Option<Array<u8>>) -> Result<File, Error> {
+    match (move expected) {
+        Option::Some(before) => match (fs::write_atomic_if_unchanged(&path[..], &before[..], &data[..])) {
+            Result::Ok(true) => {},
+            Result::Ok(false) => { return Result::Err(Error::Conflict); },
+            Result::Err(_) => { return Result::Err(Error::Write); },
+        },
+        Option::None => match (fs::write_atomic(&path[..], &data[..])) {
+            Result::Ok(_) => {},
+            Result::Err(_) => { return Result::Err(Error::Write); },
+        },
+    }
+    Result::Ok(File { path: move path, original: move data })
+}

@@ -1,0 +1,290 @@
+// The document indexes paragraphs by ordinal, UTF-8 offset and layout height.
+// An AVL node stores one paragraph and the three sums for its subtree.
+// Slot zero is the empty tree. All other links are indices into the arena.
+import /mem as mem;
+import /bytes as bytes;
+
+export enum Ending { Lf, CrLf, Cr, NextLine, Line, Paragraph }
+export struct Line { text: Array<u8>; ending: Ending; }
+
+struct Span { rows: usize; bytes: usize; height: f64; }
+struct Node {
+    line: Line;
+    left: usize;
+    right: usize;
+    depth: usize;
+    total: Span;
+    total_epoch: u64;
+    height: f64;
+    measured_epoch: u64;
+}
+
+export struct Tree {
+    private nodes: Array<Node>;
+    private free: Array<usize>;
+    private root: usize;
+    private estimate: f64;
+    private epoch: u64;
+}
+
+fn blank() -> Line { Line { text: array(), ending: Ending::Lf } }
+fn zero() -> Span { Span { rows: 0, bytes: 0, height: 0.0 } }
+fn node(line: Line) -> Node {
+    Node { line: move line, left: 0, right: 0, depth: 0, total: zero(),
+        total_epoch: 0, height: 0.0, measured_epoch: 0 }
+}
+
+export fn count(t: &Tree) -> usize { (*t).nodes[(*t).root].total.rows }
+
+// Every paragraph contributes a trailing LF to the index. The last LF
+// is a sentinel, so the insertion point at EOF belongs to the last row.
+export fn length(t: &Tree) -> usize { (*t).nodes[(*t).root].total.bytes - 1 }
+
+export fn reset(t: &mut Tree, estimate: f64) -> void {
+    (*t).epoch += 1;
+    (*t).estimate = estimate;
+}
+
+// A new layout invalidates every cached height in constant time. Reading
+// an older subtree uses the estimate for each paragraph in that subtree.
+fn total(t: &Tree, id: usize) -> Span {
+    let n = &(*t).nodes[id];
+    let @s = (*n).total;
+    if ((*n).total_epoch != (*t).epoch) { s.height = (s.rows as f64) * (*t).estimate; }
+    s
+}
+
+fn own(t: &Tree, id: usize) -> Span {
+    let n = &(*t).nodes[id];
+    let h = if ((*n).measured_epoch == (*t).epoch) { (*n).height } else { (*t).estimate };
+    Span { rows: 1, bytes: len(&(*n).line.text[..]) + 1, height: h }
+}
+
+fn plus(a: Span, b: Span) -> Span {
+    Span { rows: a.rows + b.rows, bytes: a.bytes + b.bytes, height: a.height + b.height }
+}
+
+export fn extent(t: &Tree) -> f64 { total(t, (*t).root).height }
+
+export enum Target { Row(usize), Offset(usize), Y(f64) }
+export struct Position { private id: usize; row: usize; start: usize; top: f64; }
+
+fn before(target: Target, edge: Span) -> bool {
+    match (target) {
+        Target::Row(i) => i < edge.rows,
+        Target::Offset(i) => i < edge.bytes,
+        Target::Y(y) => y < edge.height,
+    }
+}
+
+export fn seek(t: &Tree, target: Target) -> Position {
+    let @id = (*t).root;
+    let @prefix = zero();
+    while (true) {
+        let n = &(*t).nodes[id];
+        let start = plus(prefix, total(t, (*n).left));
+        if ((*n).left != 0 && before(target, start)) {
+            id = (*n).left;
+            continue;
+        }
+        let end = plus(start, own(t, id));
+        if ((*n).right == 0 || before(target, end)) {
+            return Position { id: id, row: start.rows, start: start.bytes, top: start.height };
+        }
+        prefix = end;
+        id = (*n).right;
+    }
+    abort()
+}
+
+export fn line(t: &Tree, p: Position) -> &Line { &(*t).nodes[p.id].line }
+export fn measured(t: &Tree, p: Position) -> bool { (*t).nodes[p.id].measured_epoch == (*t).epoch }
+export fn height(t: &Tree, p: Position) -> f64 { own(t, p.id).height }
+
+fn depth(t: &Tree, id: usize) -> usize { (*t).nodes[id].depth }
+fn children(t: &Tree, id: usize) -> (usize, usize) { ((*t).nodes[id].left, (*t).nodes[id].right) }
+
+fn link(t: &mut Tree, left: usize, id: usize, right: usize) -> usize {
+    let a = depth(&*t, left);
+    let b = depth(&*t, right);
+    let prefix = plus(total(&*t, left), own(&*t, id));
+    let span = plus(prefix, total(&*t, right));
+    let epoch = (*t).epoch;
+    let n = &mut (*t).nodes[id];
+    (*n).left = left;
+    (*n).right = right;
+    (*n).depth = 1 + if (a > b) { a } else { b };
+    (*n).total = span;
+    (*n).total_epoch = epoch;
+    id
+}
+
+fn measure(t: &mut Tree, id: usize, row: usize, height: f64) -> void {
+    let (left, right) = children(&*t, id);
+    let size = (*t).nodes[left].total.rows;
+    if (row < size) { measure(&mut *t, left, row, height); }
+    else if (row > size) { measure(&mut *t, right, row - size - 1, height); }
+    else {
+        (*t).nodes[id].height = height;
+        (*t).nodes[id].measured_epoch = (*t).epoch;
+    }
+    let _ = link(move t, left, id, right);
+}
+
+export fn set_height(t: &mut Tree, row: usize, height: f64) -> void {
+    let root = (*t).root;
+    measure(move t, root, row, height);
+}
+
+// A join can grow one child by one level. Rotate the taller child up
+// once, or rotate its inner child up twice when that child is deeper.
+fn balance(t: &mut Tree, left: usize, id: usize, right: usize) -> usize {
+    if (depth(&*t, left) > depth(&*t, right) + 1) {
+        let (a, b) = children(&*t, left);
+        if (depth(&*t, a) < depth(&*t, b)) {
+            let (c, d) = children(&*t, b);
+            let l = link(&mut *t, a, left, c);
+            let r = link(&mut *t, d, id, right);
+            return link(move t, l, b, r);
+        }
+        let r = link(&mut *t, b, id, right);
+        return link(move t, a, left, r);
+    }
+    if (depth(&*t, right) > depth(&*t, left) + 1) {
+        let (a, b) = children(&*t, right);
+        if (depth(&*t, a) > depth(&*t, b)) {
+            let (c, d) = children(&*t, a);
+            let l = link(&mut *t, left, id, c);
+            let r = link(&mut *t, d, right, b);
+            return link(move t, l, a, r);
+        }
+        let l = link(&mut *t, left, id, a);
+        return link(move t, l, right, b);
+    }
+    link(move t, left, id, right)
+}
+
+// Concatenate two ordered trees with one paragraph between them.
+fn join_rows(t: &mut Tree, left: usize, id: usize, right: usize) -> usize {
+    if (depth(&*t, left) > depth(&*t, right) + 1) {
+        let (a, b) = children(&*t, left);
+        let r = join_rows(&mut *t, b, id, right);
+        return balance(move t, a, left, r);
+    }
+    if (depth(&*t, right) > depth(&*t, left) + 1) {
+        let (a, b) = children(&*t, right);
+        let l = join_rows(&mut *t, left, id, a);
+        return balance(move t, l, right, b);
+    }
+    link(move t, left, id, right)
+}
+
+fn split(t: &mut Tree, id: usize, rows: usize) -> (usize, usize) {
+    if (rows == 0) { return (0, id); }
+    if (rows == (*t).nodes[id].total.rows) { return (id, 0); }
+    let (left, right) = children(&*t, id);
+    let size = (*t).nodes[left].total.rows;
+    if (rows <= size) {
+        let (a, b) = split(&mut *t, left, rows);
+        (a, join_rows(move t, b, id, right))
+    } else {
+        let (a, b) = split(&mut *t, right, rows - size - 1);
+        (join_rows(move t, left, id, a), b)
+    }
+}
+
+fn drain(t: &mut Tree, id: usize, out: &mut Array<Line>) -> void {
+    if (id == 0) { return; }
+    let (left, right) = children(&*t, id);
+    drain(&mut *t, left, &mut *out);
+    push(&mut *out, mem::replace(&mut (*t).nodes[id].line, blank()));
+    push(&mut (*t).free, id);
+    drain(move t, right, move out);
+}
+
+fn allocate(t: &mut Tree, line: Line) -> usize {
+    let n = len(&(*t).free[..]);
+    if (n > 0) {
+        let id = remove(&mut (*t).free, n - 1);
+        (*t).nodes[id] = node(move line);
+        return id;
+    }
+    let id = len(&(*t).nodes[..]);
+    push(&mut (*t).nodes, node(move line));
+    id
+}
+
+// Build a balanced tree in one pass. Only the two outside paths touch
+// pre-existing paragraphs when an edit inserts several lines.
+fn insert(t: &mut Tree, left: usize, lines: &mut [Line], right: usize) -> usize {
+    let mid = len(&*lines) / 2;
+    let l = if (mid > 0) { insert(&mut *t, left, &mut lines[..mid], 0) } else { left };
+    let id = allocate(&mut *t, mem::replace(&mut lines[mid], blank()));
+    let r = if (mid + 1 < len(&*lines)) { insert(&mut *t, 0, &mut lines[mid+1..], right) } else { right };
+    join_rows(move t, l, id, r)
+}
+
+export fn build(@lines: Array<Line>) -> Tree {
+    let @t = Tree { nodes: [node(blank())], free: array(), root: 0, estimate: 1.0, epoch: 1 };
+    let root = insert(&mut t, 0, &mut lines[..], 0);
+    t.root = root;
+    move t
+}
+
+export fn exchange(t: &mut Tree, first: usize, rows: usize, @lines: Array<Line>) -> Array<Line> {
+    let root = (*t).root;
+    let (left, rest) = split(&mut *t, root, first);
+    let (removed, right) = split(&mut *t, rest, rows);
+    let @old = array::<Line>();
+    drain(&mut *t, removed, &mut old);
+    let next = insert(&mut *t, left, &mut lines[..], right);
+    (*t).root = next;
+    move old
+}
+
+fn write_break(out: &mut Array<u8>, ending: Ending) -> void {
+    match (ending) {
+        Ending::Lf => {
+            // Deleting the text between a CR and an LF can put the two
+            // breaks together. Write CRLF then LF to keep both on reload.
+            let n = len(&(*out)[..]);
+            if (n > 0 && (*out)[n-1] == 13) { push(&mut *out, 10); }
+            push(move out, 10);
+        },
+        Ending::Cr => push(move out, 13),
+        Ending::CrLf => { push(&mut *out, 13); push(move out, 10); },
+        Ending::NextLine => { push(&mut *out, 0xc2); push(move out, 0x85); },
+        Ending::Line => { push(&mut *out, 0xe2); push(&mut *out, 0x80); push(move out, 0xa8); },
+        Ending::Paragraph => { push(&mut *out, 0xe2); push(&mut *out, 0x80); push(move out, 0xa9); },
+    }
+}
+
+fn append_range(t: &Tree, id: usize, first: usize, end: usize,
+    original: bool, out: &mut Array<u8>) -> void {
+    let (left, right) = children(t, id);
+    let a = (*t).nodes[left].total.bytes;
+    if (first < a) {
+        append_range(t, left, first, if (end < a) { end } else { a }, original, &mut *out);
+    }
+    if (end <= a) { return; }
+    let text = &(*t).nodes[id].line.text[..];
+    let b = a + len(text);
+    if (first < b) {
+        let start = if (first > a) { first - a } else { 0 };
+        let stop = if (end < b) { end - a } else { len(text) };
+        bytes::append(&mut *out, &text[start..stop]);
+    }
+    if (end > b && first <= b) {
+        write_break(&mut *out, if (original) { (*t).nodes[id].line.ending } else { Ending::Lf });
+    }
+    if (end > b + 1) {
+        let start = if (first > b) { first - b - 1 } else { 0 };
+        append_range(t, right, start, end - b - 1, original, move out);
+    }
+}
+
+export fn read(t: &Tree, first: usize, end: usize, original: bool) -> Array<u8> {
+    let @out = array::<u8>();
+    if (first < end) { append_range(t, (*t).root, first, end, original, &mut out); }
+    move out
+}

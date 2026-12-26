@@ -1,0 +1,95 @@
+import /bytes as bytes;
+import /fs as fs;
+import /io as io;
+import /fmt/raw as out;
+import /sync;
+import /unwrap;
+import view;
+import view/qt as qt;
+import view/qt/driver as driver;
+import ../files as files;
+import ../notebook as book;
+import ../workspace as workspace;
+
+fn filename() -> &[u8] { "margins-notebook-test.txt" }
+
+fn initial() -> &[u8] {
+    "The tide ledger\n\nThe first ferry drew a white seam across the sound.\nFrom the breakwater, we watched the windows on the far shore catch the sun one by one.\n\nA pair of terns followed the boat until it passed the light."
+}
+
+fn check(ok: bool) -> void { if (!ok) { abort(); } }
+
+fn step(stage: &mut i64, m: &book::Model) -> void {
+    if (*stage == -1 && driver::editor("", false)) {
+        check(driver::drop_file(filename()));
+    } else if (*stage == 0 && driver::editor(initial(), false)) {
+        check(driver::capture("notebook.png"));
+        check(driver::key(70, 2));
+    } else if (*stage == 1 && driver::editor("", false) && driver::has_button("Next")) {
+        check(driver::commit("ferry"));
+    } else if (*stage == 2 && driver::editor("ferry", false)) {
+        check(driver::key(2, 0));
+    } else if (*stage == 3 && driver::has_label("Match selected")) {
+        check((*m).buffer.data.try_with(document::selection).unwrap().cursor == 32);
+        check(driver::capture("found.png"));
+        check(driver::key(4, 0));
+    } else if (*stage == 4 && !(*m).searching && !driver::has_button("Next") && driver::selection("ferry")) {
+        check(driver::commit("boat"));
+    } else if (*stage == 5 && book::modified(m) && driver::has_label("margins-notebook-test.txt   *")) {
+        check(driver::key(83, 2));
+    } else if (*stage == 6 && book::ready(m) && !book::modified(m) && driver::has_label("Saved")) {
+        check(driver::key(22, 0));
+        check(driver::key(2, 0));
+        check(driver::commit("Last crossing."));
+    } else if (*stage == 7 && (*m).buffer.data.try_with(document::count).unwrap() == 7 && book::modified(m)) {
+        check(driver::key(70, 2));
+    } else if (*stage == 8 && driver::editor("ferry", false) && driver::has_button("Next")) {
+        check(driver::close());
+    } else if (*stage == 9 && driver::has_button("Discard")) {
+        check(driver::capture("confirmation.png"));
+        check(driver::key(4, 0));
+    } else if (*stage == 10 && book::ready(m) && driver::has_button("Open")) {
+        // The first Escape dismisses the confirmation alone.
+        check((*m).searching && driver::has_button("Next"));
+        check(driver::key(4, 0));
+    } else if (*stage == 11 && !(*m).searching && !driver::has_button("Next")) {
+        check(book::modified(m));
+        check(driver::resize(440, 520));
+    } else if (*stage == 12 && (*m).width == 440.0 && !driver::has_button("Wrap") && !driver::has_button("Unwrap")) {
+        check(driver::capture("narrow.png"));
+        check(driver::close());
+    } else if (*stage == 13 && driver::has_button("Discard")) {
+        fs::write_atomic(filename(), "External revision").unwrap();
+        check(driver::click("Save"));
+    } else if (*stage == 14 && driver::has_label("File changed on disk")) {
+        check(book::modified(m) && !book::done(m));
+        check(driver::has_button("Save As") && !driver::has_button("Discard"));
+        check(driver::capture("conflict.png"));
+        check(driver::key(4, 0));
+    } else if (*stage == 15 && book::ready(m) && !driver::has_button("Save As")) {
+        check(book::modified(m));
+        // The external revision must survive a failed save. Restore the
+        // known version so a new save on close can succeed.
+        check(fs::write_atomic_if_unchanged(filename(), "External revision", &(*m).file.original[..]).unwrap());
+        check(driver::close());
+    } else if (*stage == 16 && driver::has_button("Discard")) {
+        check(driver::click("Save"));
+    } else { return; }
+    out::write_i64(*stage);
+    out::write_bytes("\n");
+    *stage += 1;
+}
+
+fn main() -> void {
+    if (fs::exists(filename()).unwrap()) { abort(); }
+    io::write_file(filename(), initial()).unwrap();
+    let backend = qt::backend();
+    let model = workspace::app().on_event(|m, e| with (stage = -1) {
+        if ((*e).input.kind == 16) { step(&mut stage, m); }
+        book::observe(m, e)
+    }).run_model(&backend).unwrap();
+    check(book::done(&model) && !book::modified(&model));
+    let (file, _) = files::open(bytes::copy(filename()), 2).unwrap();
+    check(bytes::equal(&file.original[..], "The tide ledger\n\nThe first boat drew a white seam across the sound.\nFrom the breakwater, we watched the windows on the far shore catch the sun one by one.\n\nA pair of terns followed the boat until it passed the light.\nLast crossing."));
+    fs::remove_file(filename()).unwrap();
+}

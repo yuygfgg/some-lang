@@ -34,6 +34,21 @@ pub(super) fn common_view_offset(mut offsets: impl Iterator<Item = Option<u64>>)
     offsets.all(|other| other == Some(first)).then_some(first)
 }
 
+/// Keep every start for a descriptor. A callback can return a start in
+/// another body's coordinates alongside one in the current body.
+pub(super) fn view_snapshots(
+    may: &BTreeSet<MayFact>,
+    loan: LoanRoleId,
+    holder: SlotId,
+) -> impl Iterator<Item = (BodyId, Option<u64>)> + '_ {
+    let at = |scope, value| MayFact::ViewOffset(loan, holder, BodyId::from_u32(scope), value);
+    may.range(at(0, None)..=at(u32::MAX, Some(u64::MAX)))
+        .filter_map(|fact| match *fact {
+            MayFact::ViewOffset(_, _, scope, value) => Some((scope, value)),
+            _ => None,
+        })
+}
+
 /// The ownership convention prepared for a slot.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum OwnershipConvention {
@@ -79,6 +94,19 @@ pub enum FieldStep {
 pub(crate) enum MemberStep {
     Field(FieldStep),
     Each,
+}
+
+impl MemberStep {
+    /// A family keeps the structural path but erases individual indices.
+    pub(super) fn from_projection(projection: &Projection) -> Option<Self> {
+        Some(match *projection {
+            Projection::Field(field) => Self::Field(FieldStep::Field(field)),
+            Projection::TupleField(i) => Self::Field(FieldStep::Tuple(i)),
+            Projection::VariantPayload(tag, i) => Self::Field(FieldStep::VariantPayload(tag, i)),
+            Projection::Index(_) | Projection::IndexCursor(_) => Self::Each,
+            _ => return None,
+        })
+    }
 }
 
 impl FieldStep {
@@ -192,10 +220,15 @@ impl VariantObservation {
 
 /// Initialization of a selected array element can change independently
 /// of the rest of the array. Its reference still pins the original storage.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct IndexedReborrow {
     pub holder: SlotId,
     pub member: SlotId,
+    /// A field selected through a local reference needs a live indexed
+    /// ancestor. The possible origins of that local do not prove one.
+    pub through_member: bool,
+    /// A field selector belongs to the grant. A callee need not spell it.
+    pub path: std::sync::Arc<[MemberStep]>,
     pub independent: bool,
 }
 
@@ -205,6 +238,14 @@ pub(super) struct IndexedReborrow {
 pub(super) struct ArrayBorrow {
     pub container: Option<TypeId>,
     pub index: Option<u64>,
+}
+
+/// The declared array behind an exclusive reference. Its slot can be
+/// an entire lender even when only one nested array is editable.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) struct ArrayReferent {
+    pub ty: TypeId,
+    pub independent: bool,
 }
 
 /// The reserved loan roles created by one prepared `Borrow` point.
@@ -830,10 +871,11 @@ pub(super) struct DropAccess {
     pub construction_owner: Option<LocalId>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct ArraySlot {
     depth: u32,
     ty: Option<TypeId>,
+    paths: std::sync::Arc<[Vec<MemberStep>]>,
 }
 
 /// How a slice obtains its start in the current body's coordinates.
@@ -866,13 +908,18 @@ pub struct ContextShape {
     /// handle. A generic parameter without a concrete type proves neither.
     pub(super) non_handle_references: BTreeSet<SlotId>,
     pub(super) indexed_reborrows: BTreeMap<LoanRoleId, IndexedReborrow>,
+    pub(super) array_referents: BTreeMap<SlotId, ArrayReferent>,
+    /// Concrete place types that carry no loans, captures or completion handles.
+    pub(super) independent_types: BTreeSet<TypeId>,
+    /// Direct call parameters whose bodies only access a member through its fields.
+    pub(super) member_parameters: BTreeSet<(BodyId, usize)>,
     pub(super) independent_result: bool,
     pub(super) selected_row_loans: BTreeSet<LoanRoleId>,
     /// Each body shares scalar proofs across all type instantiations. The
     /// layout needs index values early. Other proofs wait for the first call.
     proofs: std::sync::Arc<std::sync::OnceLock<crate::mir::symbolic::Proofs>>,
     pub(super) guarded_moves: BTreeSet<ProgramPoint>,
-    pub(super) scalar_locals: BTreeSet<LocalId>,
+    pub(super) plain_locals: BTreeSet<LocalId>,
     pub(super) scalar_dereferences: BTreeSet<PlaceId>,
     /// Place prefixes whose next dereference opens an owned box. The box
     /// and its payload share a slot, even when the payload is a reference.
@@ -903,7 +950,7 @@ pub struct ContextShape {
     borrow_modes: BTreeMap<ProgramPoint, RefMode>,
     loan_modes: BTreeMap<LoanRoleId, RefMode>,
     pub(crate) shared_slices: BTreeMap<LoanRoleId, (u64, u64)>,
-    /// A single incoming view establishes the callee's coordinate origin.
+    /// A single incoming grant establishes a default relative origin.
     parameter_origins: BTreeSet<LoanRoleId>,
     /// Offsets in a callee are relative to the views passed to that body.
     pub(super) view_scope: Option<BodyId>,
@@ -914,6 +961,9 @@ pub struct ContextShape {
     temporary_slots: BTreeSet<SlotId>,
     callable_environment_slots: BTreeSet<SlotId>,
     env_field_slots: BTreeMap<SlotId, Vec<SlotId>>,
+    /// Share the same set of constructors with later generic instantiations.
+    pub(super) closure_candidates: std::sync::Arc<super::prepare::ClosureCandidates>,
+    capture_owners: BTreeMap<SlotId, SlotId>,
     capture_fields: BTreeMap<PlaceId, (SlotId, u32)>,
     env_parameter: Option<SlotId>,
     generator_internal: Option<GeneratorInternalRoles>,
@@ -929,8 +979,8 @@ pub struct ContextShape {
     split_at_result_slots: BTreeSet<SlotId>,
     matrix_slots: BTreeSet<SlotId>,
     row_view_slots: BTreeSet<SlotId>,
-    /// An unresolved element can share its slot with the array handle.
-    owned_array_slots: BTreeMap<SlotId, ArraySlot>,
+    /// Owned arrays and inline arrays with nested array paths.
+    array_slots: BTreeMap<SlotId, ArraySlot>,
     variant_observations: Vec<VariantObservation>,
     /// Erased function values have a fixed coordinate after the enum and
     /// frame positions. A collection can hold several bodies at once and
@@ -1169,7 +1219,7 @@ impl ContextShape {
         }
     }
 
-    fn visit_array_members(
+    pub(super) fn visit_array_members(
         &self,
         array: SlotId,
         path: &[MemberStep],
@@ -1179,13 +1229,38 @@ impl ContextShape {
             if let Some(&member) = fields.get(path) {
                 visit(member);
             }
-        } else if self.field_children(array).is_empty() && path.is_empty() {
-            visit(array);
         } else {
+            // An append beyond a prepared prefix can put a callback on
+            // the handle. Erasing positions must include that tail too.
+            if path.is_empty()
+                && (self.field_children(array).is_empty() || self.positional_captures(array))
+            {
+                visit(array);
+            }
             for &item in self.field_children(array) {
                 self.visit_member_sources(item, path, visit);
             }
         }
+    }
+
+    pub(super) fn positional_captures(&self, slot: SlotId) -> bool {
+        self.element_summaries(slot).is_none()
+            && (self.env_fields().contains_key(&slot)
+                || self
+                    .foreign_schema
+                    .as_ref()
+                    .is_some_and(|s| s.env_fields().contains_key(&slot)))
+    }
+
+    pub(super) fn independent_place(&self, place: PlaceId) -> bool {
+        self.place_value_type(place)
+            .is_some_and(|ty| self.independent_types.contains(&ty))
+    }
+
+    pub(super) fn accepts_member(&self, body: BodyId, parameter: usize) -> bool {
+        self.foreign_schema
+            .as_ref()
+            .is_some_and(|schema| schema.member_parameters.contains(&(body, parameter)))
     }
 
     pub(super) fn indexed_field_path(
@@ -1201,40 +1276,17 @@ impl ContextShape {
             .projections
             .iter()
             .rposition(|p| matches!(p, Projection::Index(_) | Projection::IndexCursor(_)))?;
-        let path = place.projections[index + 1..]
-            .iter()
+        Some((index, Self::member_fields(&place.projections[index + 1..])?))
+    }
+
+    fn member_fields(tail: &[Projection]) -> Option<Vec<FieldStep>> {
+        tail.iter()
             .map(|step| match *step {
                 Projection::Field(id) => Some(FieldStep::Field(id)),
                 Projection::TupleField(index) => Some(FieldStep::Tuple(index)),
                 _ => None,
             })
-            .collect::<Option<Vec<_>>>()?;
-        Some((index, path))
-    }
-
-    /// A dynamic index erases the element number, not the field selector
-    /// following it. Keep each selected closure paired with its environment.
-    /// The borrow can resolve to an array behind a view in another body.
-    pub(super) fn indexed_callables(
-        &self,
-        id: PlaceId,
-        place: &Place,
-        array: SlotId,
-    ) -> Option<Vec<SlotId>> {
-        let (_, path) = self.indexed_field_path(id, place)?;
-        if path.is_empty() {
-            return None;
-        }
-        if let Some(fields) = self.element_summaries(array) {
-            let path: Vec<_> = path.into_iter().map(MemberStep::Field).collect();
-            return Some(vec![*fields.get(&path)?]);
-        }
-        Some(
-            self.field_children(array)
-                .iter()
-                .filter_map(|&item| self.field_slot_relative(item, &path))
-                .collect(),
-        )
+            .collect()
     }
 
     /// A weak write cannot invalidate a capture or a completion summary.
@@ -1478,6 +1530,18 @@ impl ContextShape {
         }
     }
 
+    /// Slots replaced by a whole-value write. A generator's suspended
+    /// locals can share roles with another instance and are handled separately.
+    pub(crate) fn value_slots(&self, root: SlotId) -> impl Iterator<Item = SlotId> + '_ {
+        let mut pending = vec![root];
+        std::iter::from_fn(move || {
+            let slot = pending.pop()?;
+            pending.extend(self.field_children(slot));
+            pending.extend(self.env_field_slots(slot));
+            Some(slot)
+        })
+    }
+
     /// The structural steps from one aggregate or field slot down to a child.
     pub fn relative_field_steps(&self, source: SlotId, child: SlotId) -> Option<Vec<FieldStep>> {
         let mut steps = Vec::new();
@@ -1518,7 +1582,11 @@ impl ContextShape {
         fn differs(callee: &ContextShape, caller: &ContextShape, slot: SlotId) -> bool {
             let children = caller.field_children(slot);
             let captures = caller.env_field_slots(slot);
-            children != callee.field_children(slot)
+            // An instantiated Array<T> can keep the same slots as its
+            // generic declaration. A helper needs the concrete type to
+            // distinguish this handle from a borrowed inner array.
+            caller.array_slot(slot) != callee.array_slot(slot)
+                || children != callee.field_children(slot)
                 || captures != callee.env_field_slots(slot)
                 || children
                     .iter()
@@ -1600,6 +1668,7 @@ impl ContextShape {
         self.literal_loans.extend(&other.literal_loans);
         self.writable_slots
             .extend(other.writable_slots.iter().copied());
+        self.capture_owners.extend(&other.capture_owners);
         for (slot, fields) in &other.env_field_slots {
             self.env_field_slots
                 .entry(*slot)
@@ -1610,8 +1679,7 @@ impl ContextShape {
         }
         self.box_slots.extend(other.box_slots.clone());
         self.claim_slots.extend(other.claim_slots.iter().copied());
-        self.owned_array_slots
-            .extend(other.owned_array_slots.iter().map(|(&s, &d)| (s, d)));
+        self.array_slots.extend(other.array_slots.clone());
         self.generator_frame_slots
             .extend(other.generator_frame_slots.iter().copied());
     }
@@ -1640,13 +1708,15 @@ impl ContextShape {
 
     /// Whether a slot is a prepared closure environment field.
     pub fn is_env_field(&self, slot: SlotId) -> bool {
-        self.env_field_slots
-            .values()
-            .any(|fields| fields.contains(&slot))
-            || self
-                .foreign_schema
-                .as_ref()
-                .is_some_and(|schema| schema.is_env_field(slot))
+        self.capture_owner(slot).is_some()
+    }
+
+    /// A capture can outlive its concrete layout when a callback is erased.
+    pub(super) fn capture_owner(&self, slot: SlotId) -> Option<SlotId> {
+        self.capture_owners
+            .get(&slot)
+            .or_else(|| self.foreign_schema.as_ref()?.capture_owners.get(&slot))
+            .copied()
     }
 
     /// The capture field slot for a closure environment base slot.
@@ -1738,32 +1808,47 @@ impl ContextShape {
         parameters: &[SlotId],
     ) {
         let mut roots = BTreeMap::<SlotId, BTreeSet<LoanRoleId>>::new();
+        let mut no_default = BTreeSet::new();
         for may in entry.iter().filter_map(|(_, base)| base.may()) {
             let grants = may
                 .iter()
                 .filter_map(|fact| match *fact {
-                    MayFact::HeldBy(loan, holder, _) if parameters.contains(&holder) => Some(loan),
+                    // An array parameter can hold its elements' loans on the
+                    // root. Only a reference parameter defines a view origin.
+                    MayFact::HeldBy(loan, holder, _)
+                        if parameters.contains(&holder)
+                            && self.slot_convention(holder)
+                                == Some(OwnershipConvention::Reference) =>
+                    {
+                        Some(loan)
+                    }
                     _ => None,
                 })
                 .collect::<BTreeSet<_>>();
             for fact in may {
-                if let MayFact::Targets(loan, root) = *fact {
-                    if grants.contains(&loan) {
+                match *fact {
+                    MayFact::Targets(loan, root) if grants.contains(&loan) => {
                         roots.entry(root).or_default().insert(loan);
                     }
+                    // A missing descriptor cannot imply a zero offset.
+                    MayFact::ViewOffset(loan, holder, scope, _)
+                        if parameters.contains(&holder) && self.view_scope == Some(scope) =>
+                    {
+                        no_default.insert(loan);
+                    }
+                    _ => {}
                 }
             }
         }
-        let mut ambiguous = BTreeSet::new();
         for loans in roots.into_values() {
             if loans.len() == 1 {
                 self.parameter_origins.extend(loans);
             } else {
-                ambiguous.extend(loans);
+                no_default.extend(loans);
             }
         }
         self.parameter_origins
-            .retain(|loan| !ambiguous.contains(loan));
+            .retain(|loan| !no_default.contains(loan));
     }
 
     /// Snapshot the start before the source descriptor can be consumed.
@@ -1771,6 +1856,7 @@ impl ContextShape {
     pub(super) fn capture_view_start(
         &self,
         loan: LoanRoleId,
+        holder: SlotId,
         parent: Option<SlotId>,
         may: &mut BTreeSet<MayFact>,
     ) {
@@ -1780,11 +1866,16 @@ impl ContextShape {
             return;
         };
         let Some(offsets) = parent.and_then(|holder| self.view_offsets(holder, may)) else {
-            may.insert(MayFact::ViewOffset(loan, scope, None));
+            may.insert(MayFact::ViewOffset(loan, holder, scope, None));
             return;
         };
         for start in offsets {
-            may.insert(MayFact::ViewOffset(loan, scope, start.checked_add(*lower)));
+            may.insert(MayFact::ViewOffset(
+                loan,
+                holder,
+                scope,
+                start.checked_add(*lower),
+            ));
         }
     }
 
@@ -1817,23 +1908,19 @@ impl ContextShape {
             } else if self.parameter_origins.contains(&loan) {
                 starts.insert(0);
             } else {
-                match self.view_starts.get(&loan) {
-                    Some(ViewStart::Absolute(start)) => {
-                        starts.insert(*start);
+                let mut captured = false;
+                for (scope, value) in view_snapshots(may, loan, holder) {
+                    if self.view_scope != Some(scope) {
+                        return None;
                     }
-                    Some(ViewStart::Unknown) => return None,
-                    Some(ViewStart::Relative(_)) | None => {
-                        let mut snapshots = may.iter().filter_map(|fact| match *fact {
-                            MayFact::ViewOffset(id, scope, value) if id == loan => {
-                                Some(value.filter(|_| self.view_scope == Some(scope)))
-                            }
-                            _ => None,
-                        });
-                        starts.insert(snapshots.next()??);
-                        for offset in snapshots {
-                            starts.insert(offset?);
-                        }
-                    }
+                    starts.insert(value?);
+                    captured = true;
+                }
+                if !captured {
+                    let Some(ViewStart::Absolute(start)) = self.view_starts.get(&loan) else {
+                        return None;
+                    };
+                    starts.insert(*start);
                 }
             }
             if starts.len() > MAX_STARTS {
@@ -2164,27 +2251,42 @@ impl ContextShape {
     /// Whether a prepared slot holds an owned `Array` handle whose backing
     /// cells are separate from the handle value.
     pub fn is_owned_array_slot(&self, slot: SlotId) -> bool {
-        self.array_slot(slot).is_some()
+        self.array_depth(slot) > 0
     }
 
     fn array_slot(&self, slot: SlotId) -> Option<&ArraySlot> {
-        self.owned_array_slots
+        self.array_slots
             .get(&slot)
-            .or_else(|| self.foreign_schema.as_ref()?.owned_array_slots.get(&slot))
+            .or_else(|| self.foreign_schema.as_ref()?.array_slots.get(&slot))
     }
 
     pub(super) fn array_depth(&self, slot: SlotId) -> u32 {
         self.array_slot(slot).map_or(0, |array| array.depth)
     }
 
-    pub(crate) fn nested_arrays(&self) -> impl Iterator<Item = (SlotId, u32)> + '_ {
-        self.owned_array_slots
+    /// Paths begin at an element of this array. A path without a
+    /// selector denotes the element itself, as in Array<Array<T>>.
+    pub(crate) fn array_paths(&self, slot: SlotId) -> &[Vec<MemberStep>] {
+        self.array_slot(slot).map_or(&[], |array| &array.paths)
+    }
+
+    pub(super) fn array_path_count(&self, slot: SlotId) -> u32 {
+        self.array_slot(slot)
+            .map_or(0, |array| 1 + array.paths.len() as u32)
+    }
+
+    pub(crate) fn nested_arrays(&self) -> impl Iterator<Item = SlotId> + '_ {
+        self.array_slots
             .iter()
-            .filter_map(|(&slot, array)| (array.depth > 1).then_some((slot, array.depth)))
+            .filter_map(|(&slot, array)| (!array.paths.is_empty()).then_some(slot))
+    }
+
+    pub(super) fn array_layout_type(&self, slot: SlotId) -> Option<TypeId> {
+        self.array_slot(slot)?.ty
     }
 
     pub(super) fn array_type(&self, slot: SlotId) -> Option<TypeId> {
-        self.array_slot(slot)?.ty
+        self.array_slot(slot).filter(|a| a.depth > 0)?.ty
     }
 
     pub(super) fn fixed_array_length(&self, slot: SlotId) -> Option<u64> {
@@ -2510,6 +2612,13 @@ impl ContextShape {
                 }
                 for &child in &fields {
                     must.extend([MustFact::field_full(child), MustFact::can_read(child)]);
+                    must.extend(
+                        inputs
+                            .footprint(child)
+                            .iter()
+                            .copied()
+                            .map(MustFact::valid_storage),
+                    );
                 }
             }
         }
@@ -2822,9 +2931,16 @@ impl ContextShapeBuilder {
     where
         I: IntoIterator<Item = SlotId>,
     {
+        let fields: Vec<_> = fields.into_iter().collect();
+        if let Some(old) = self.shape.env_field_slots.remove(&slot) {
+            for field in old {
+                self.shape.capture_owners.remove(&field);
+            }
+        }
         self.shape
-            .env_field_slots
-            .insert(slot, fields.into_iter().collect());
+            .capture_owners
+            .extend(fields.iter().map(|&field| (field, slot)));
+        self.shape.env_field_slots.insert(slot, fields);
         self
     }
 
@@ -3003,13 +3119,19 @@ impl ContextShapeBuilder {
 
     /// Mark a slot as an owned `Array` handle.
     pub fn owned_array_slot(self, slot: SlotId) -> Self {
-        self.array_with_depth(slot, 1, None)
+        self.array_layout(slot, 1, None, Default::default())
     }
 
-    pub(super) fn array_with_depth(mut self, slot: SlotId, depth: u32, ty: Option<TypeId>) -> Self {
+    pub(super) fn array_layout(
+        mut self,
+        slot: SlotId,
+        depth: u32,
+        ty: Option<TypeId>,
+        paths: std::sync::Arc<[Vec<MemberStep>]>,
+    ) -> Self {
         self.shape
-            .owned_array_slots
-            .insert(slot, ArraySlot { depth, ty });
+            .array_slots
+            .insert(slot, ArraySlot { depth, ty, paths });
         self
     }
 

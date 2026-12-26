@@ -1,0 +1,73 @@
+// The sample ID is a stable key. Generate one record on demand so a jump
+// to the last page costs the same as opening the first page.
+import /bytes as bytes;
+import /num as num;
+import /unwrap;
+
+export fn count() -> usize { 100000 }
+
+export fn id_at(index: usize, descending: bool) -> i64 {
+    if (descending) { (count() - index) as i64 } else { (index + 1) as i64 }
+}
+
+export fn index_of(id: i64, descending: bool) -> usize {
+    if (descending) { count() - (id as usize) } else { (id as usize) - 1 }
+}
+
+export fn number(n: i64) -> Array<u8> { num::format_radix(n, 10).unwrap() }
+
+export fn serial(id: i64) -> Array<u8> {
+    let digits = number(id);
+    let @out = bytes::copy("#");
+    bytes::append(&mut out, &digits[..]);
+    move out
+}
+
+export fn station(id: i64) -> &[u8] {
+    match ((id - 1) % 8) {
+        0 => "Pine Ridge", 1 => "East Basin", 2 => "Willow Creek", 3 => "High Meadow",
+        4 => "North Point", 5 => "Cedar Pass", 6 => "Silver Lake", _ => "Glen Falls",
+    }
+}
+
+fn pair(out: &mut Array<u8>, n: i64) -> void {
+    push(out, (48 + n / 10) as u8);
+    push(out, (48 + n % 10) as u8);
+}
+
+export fn timestamp(id: i64) -> Array<u8> {
+    let minutes = ((id - 1) % 288) * 5;
+    let day = number((id - 1) / 288 + 1);
+    let @out = bytes::copy("Day ");
+    bytes::append(&mut out, &day[..]);
+    bytes::append(&mut out, "  ");
+    pair(&mut out, minutes / 60);
+    push(&mut out, 58);
+    pair(&mut out, minutes % 60);
+    move out
+}
+
+export enum Quality { Normal, Review, Missing }
+
+export fn quality(id: i64) -> Quality {
+    if (id % 17 == 7) { return Quality::Missing; }
+    if (humidity(id) >= 82) { Quality::Review } else { Quality::Normal }
+}
+
+export fn temperature(id: i64) -> Array<u8> {
+    match (quality(id)) { Quality::Missing => { return bytes::copy("-"); }, _ => {}, }
+    let n = 158 + ((id * 37) % 134);
+    let @out = number(n / 10);
+    push(&mut out, 46);
+    push(&mut out, (48 + n % 10) as u8);
+    move out
+}
+
+fn humidity(id: i64) -> i64 { 35 + ((id * 17) % 59) }
+
+export fn relative_humidity(id: i64) -> Array<u8> {
+    match (quality(id)) { Quality::Missing => { return bytes::copy("-"); }, _ => {}, }
+    let @out = number(humidity(id));
+    push(&mut out, 37);
+    move out
+}

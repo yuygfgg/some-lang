@@ -1,0 +1,11 @@
+import view;
+import view/qt as qt;
+import ./archive as archive;
+
+fn main() -> void {
+    let backend = qt::backend();
+    match (archive::app().run(&backend)) {
+        Result::Ok(_) => {},
+        Result::Err(_) => abort(),
+    }
+}

@@ -1,0 +1,19 @@
+manifest_version = 1
+
+[package]
+name = "gui_rejections"
+kind = "project"
+
+[dependencies.view]
+path = "../../../packages/view"
+
+[project]
+default = "owned"
+
+[project.entries]
+owned = "owned.lang"
+builders = "builders.lang"
+signatures = "signatures.lang"
+escape_input = "escape_input.lang"
+escape_job = "escape_job.lang"
+repeat_input = "repeat_input.lang"

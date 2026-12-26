@@ -1,0 +1,41 @@
+import view;
+import ../core/actions as a;
+
+struct Message { id: Box<i64>; depth: usize; }
+
+fn forward(@m: Message) -> Message {
+    m.depth += 1;
+    move m
+}
+
+fn four(v: View<Message>) -> View<Message> {
+    (move v).map(forward).map(forward).map(forward).map(forward)
+}
+
+fn sixteen(v: View<Message>) -> View<Message> {
+    four(four(four(four(move v))))
+}
+
+gen items(ids: &[i64]) -> View<Message> {
+    for (id in ids) {
+        let msg = Message { id: boxed(*id), depth: 0 };
+        yield button("Open").key(*id).on_press(move msg).into_view();
+    }
+}
+
+fn main() -> void {
+    let ids = [7, 9];
+    let @v = sixteen(sixteen(column(items(&ids[..])).into_view()));
+    if (v.root.span != 3 || len(&v.bindings[..]) != 1) { abort(); }
+    for (i in [1 as usize, 0 as usize]) {
+        match (a::dispatch(&mut v.bindings[..], i, Signal::Press)) {
+            Option::Some(m) => {
+                if (m.depth != 32 || unbox(move m.id) != ids[i]) { abort(); }
+            },
+            _ => abort(),
+        }
+        match (a::dispatch(&mut v.bindings[..], i, Signal::Press)) {
+            Option::None => {}, _ => abort(),
+        }
+    }
+}

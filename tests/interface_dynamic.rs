@@ -489,6 +489,256 @@ fn mutable_dynamic_view_can_dispatch_twice() {
     );
 }
 
+const MUTABLE_VIEW: &str = r#"
+    interface<T> fn bump(value: &mut T) -> void;
+    interface<T> fn read(value: &T) -> i64;
+    interface Counter = bump + read;
+    impl bump(value: &mut i64) -> void { *value += 1; }
+    impl read(value: &i64) -> i64 { *value }
+    fn once(v: &mut dyn bump) -> void = .once { bump(v); }
+    fn relay(v: &mut dyn bump) -> &mut dyn bump { move v }
+"#;
+
+#[test]
+fn exclusive_view_parameters_reborrow_at_direct_selector_and_indirect_calls() {
+    expect_output(
+        &format!(
+            r#"import /fmt/raw as out;
+            {MUTABLE_VIEW}
+            fn consume<T>(value: T) -> void {{ drop value; }}
+            fn forward(v: &mut dyn bump, @op: fn(&mut dyn bump) -> void) -> void {{
+                once(v);
+                v.once();
+                op(v);
+                let child = relay(v);
+                once(move child);
+                once((v));
+                consume::<&mut dyn bump>(move v);
+            }}
+            fn concrete<T: bump>(v: &mut T) -> void {{ once(v); once(v); }}
+            fn main() -> void {{
+                let @n: i64 = 0;
+                concrete(&mut n);
+                forward(&mut n, |v: &mut dyn bump| {{ once(v); once(v); }});
+                out::write_i64(n);
+            }}"#
+        ),
+        b"8",
+    );
+}
+
+#[test]
+fn generic_value_parameters_do_not_reborrow_exclusive_references() {
+    for target in ["i64", "dyn bump"] {
+        let source = format!(
+            r#"{MUTABLE_VIEW}
+            fn consume<T>(value: T) -> void {{ drop value; }}
+            fn bad(v: &mut {target}) -> void {{ consume::<&mut {target}>(v); }}
+            fn main() -> void {{ let @n = 0; bad(&mut n); }}"#
+        );
+        let errors = compile_source("consume.lang", &source).unwrap_err();
+        assert!(
+            errors.iter().any(|d| d.message.contains("move required")),
+            "{target}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn exclusive_fields_can_lend_narrower_shared_and_mutable_views() {
+    expect_output(
+        &format!(
+            r#"import /fmt/raw as out;
+            {MUTABLE_VIEW}
+            struct Data {{ counter: &mut dyn Counter; }}
+            fn inspect(v: &dyn read) -> i64 {{ read(v) }}
+            fn step(data: &mut Data) -> void {{
+                once((*data).counter);
+                once((*data).counter);
+            }}
+            fn main() -> void {{
+                let @n: i64 = 5;
+                let view: &mut dyn Counter = &mut n;
+                once(&mut *view);
+                out::write_i64(inspect(&*view));
+                let @data = Data {{ counter: move view }};
+                step(&mut data);
+                drop data;
+                out::write_i64(n);
+            }}"#
+        ),
+        b"68",
+    );
+}
+
+#[test]
+fn generic_view_parameters_can_infer_slot_types_before_or_after_the_receiver() {
+    expect_output(
+        r#"
+        import /fmt/raw as out;
+        interface<T, U> fn add(value: &mut T, n: U) -> void;
+        impl add<i64>(value: &mut i64, n: i64) -> void { *value += n; }
+        fn apply<U>(v: &mut dyn add<U>, n: U) -> void { add(v, move n); }
+        fn relay<U>(v: &mut dyn add<U>) -> &mut dyn add<U> { move v }
+        fn twice<U>(v: &mut dyn add<U>, a: U, b: U) -> void {
+            let first = relay(v);
+            apply(move first, move a);
+            apply(v, move b);
+        }
+        fn main() -> void {
+            let @n: i64 = 0;
+            twice(&mut n, 2, 3);
+            out::write_i64(n);
+        }
+        "#,
+        b"5",
+    );
+}
+
+#[test]
+fn reborrowed_views_keep_their_owner_and_exclusivity() {
+    use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
+
+    for (body, code) in [
+        ("pair(v, v); move v", CapabilityCode::ConflictingBorrow),
+        (
+            "let child = relay(v); once(v); move child",
+            CapabilityCode::ConflictingBorrow,
+        ),
+        ("once(move v); relay(v)", CapabilityCode::UseAfterMove),
+        (
+            "let @n = 0; let r: &mut dyn bump = &mut n; &mut *r",
+            CapabilityCode::SurvivingDependency,
+        ),
+    ] {
+        let source = format!(
+            r#"{MUTABLE_VIEW}
+            fn pair(a: &mut dyn bump, b: &mut dyn bump) -> void {{ once(a); once(b); }}
+            fn bad(v: &mut dyn bump) -> &mut dyn bump {{ {body} }}
+            fn main() -> void {{ let @n = 0; once(bad(&mut n)); }}"#
+        );
+        let program = compile_source("loan.lang", &source).unwrap();
+        let errors = check_main(program, &AnalysisLimits::default()).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Capability(code)),
+            "{body}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn reborrowing_does_not_strengthen_shared_views_or_copy_locals() {
+    for (body, message) in [
+        ("let r: &mut dyn bump = &mut n; once(r);", "move required"),
+        (
+            "let r: &dyn read = &n; let w: &mut dyn read = &mut *r;",
+            "shared reference",
+        ),
+        (
+            "let r: &mut dyn bump = &mut n; let w: &mut dyn Counter = &mut *r;",
+            "does not guarantee",
+        ),
+    ] {
+        let source = format!("{MUTABLE_VIEW} fn main() -> void {{ let @n = 0; {body} }}");
+        let errors = compile_source("invalid.lang", &source).unwrap_err();
+        assert!(
+            errors.iter().any(|d| d.message.contains(message)),
+            "{body}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn indexed_exclusive_views_keep_each_receivers_loan_across_calls() {
+    expect_output(
+        r#"
+        import /fmt/raw as out;
+        interface<T> fn bump(value: &mut T) -> void;
+        impl bump(value: &mut i64) { *value += 1; }
+        struct Pair { number: i64; }
+        impl bump(value: &mut Pair) { (*value).number += 2; }
+        fn once(v: &mut dyn bump) -> void { bump(v); }
+        fn apply(views: &mut [&mut dyn bump]) -> void {
+            for (i in 0..len(&*views)) {
+                once(views[i]);
+                bump(views[i]);
+            }
+        }
+        fn main() -> void {
+            let @a = 0;
+            let @b = 2;
+            let @c = Pair { number: 3 };
+            {
+                let @views: Array<&mut dyn bump> = [&mut a, &mut b, &mut c];
+                bump(views[0]);
+                apply(&mut views[..]);
+            }
+            out::write_i64(a);
+            out::write_i64(b);
+            out::write_i64(c.number);
+        }
+        "#,
+        b"347",
+    );
+}
+
+#[test]
+fn shared_projections_of_indexed_views_end_before_exclusive_dispatch() {
+    use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
+
+    let source = format!(
+        r#"import /fmt/raw as out;
+        {MUTABLE_VIEW}
+        fn inspect(view: &dyn read) -> i64 {{ read(view) }}
+        fn visit(items: &mut [&mut dyn Counter]) -> i64 {{
+            let @total = 0;
+            for (i in 0..len(&*items)) {{
+                let shared: &dyn read = &*items[i];
+                total += inspect(shared);
+                bump(items[i]);
+            }}
+            total
+        }}
+        fn main() -> void {{
+            let @x = 2;
+            let @y = 4;
+            {{
+                let @views: Array<&mut dyn Counter> = [&mut x, &mut y];
+                out::write_i64(visit(&mut views[..]));
+            }}
+            out::write_i64(x);
+            out::write_i64(y);
+        }}"#
+    );
+    expect_output(&source, b"635");
+    for (invalid, expected) in [
+        (
+            source.replace(
+                "bump(items[i]);",
+                "bump(items[i]); total += inspect(shared);",
+            ),
+            CapabilityCode::ConflictingBorrow,
+        ),
+        (
+            source
+                .replace("&mut [", "&[")
+                .replace("&mut views", "&views"),
+            CapabilityCode::MissingPermission,
+        ),
+    ] {
+        let program = compile_source("access.lang", &invalid).unwrap();
+        let errors = check_main(program, &AnalysisLimits::default()).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Capability(expected)),
+            "{errors:?}"
+        );
+    }
+}
+
 #[test]
 fn dynamic_dispatch_forwards_owned_and_vacant_arguments() {
     expect_output(

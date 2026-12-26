@@ -1,0 +1,99 @@
+import view;
+import view/controls/forms as controls;
+import view/headless as h;
+import view/platform as p;
+import /bytes as bytes;
+import /unwrap;
+
+struct Model { checked: bool; selected: i64; on: bool; value: i64; changes: i64; }
+enum Msg { Check, Select(i64), Switch, Set(i64) }
+
+fn boot() -> Model {
+    Model { checked: false, selected: 1, on: true, value: 30, changes: 0 }
+}
+
+fn set_value(signal: Signal) -> Msg {
+    match (move signal) { Signal::Value(n) => Msg::Set(n), _ => abort(), }
+}
+
+fn update(m: &mut Model, msg: Msg) -> void {
+    match (msg) {
+        Msg::Check => { (*m).checked = !(*m).checked; },
+        Msg::Select(id) => { (*m).selected = id; },
+        Msg::Switch => { (*m).on = !(*m).on; },
+        Msg::Set(n) => { (*m).value = n; (*m).changes += 1; },
+    }
+}
+
+fn screen(m: &Model) -> View<Msg> {
+    column([
+        controls::checkbox("First", (*m).checked).on_press(Msg::Check).height(36).into_view(),
+        controls::checkbox("Disabled", true).height(36).into_view(),
+        controls::radio("A", (*m).selected == 1).on_press(Msg::Select(1)).height(36).into_view(),
+        controls::radio("B", (*m).selected == 2).on_press(Msg::Select(2)).height(36).into_view(),
+        controls::switch("Power", (*m).on).on_press(Msg::Switch).height(36).into_view(),
+        controls::progress("Progress", 0, 100, (*m).value),
+        controls::slider("Gain", -20, 95, (*m).value, 10).on_action(set_value).width(248).into_view(),
+        controls::slider("Fixed", 7, 7, 10, 1).on_action(set_value).into_view(),
+    ]).into_view()
+}
+
+fn invoke(id: u64, action: i32, x: f64) -> p::Event {
+    let @e = p::event(17);
+    e.input.target = id;
+    e.input.key = action;
+    e.input.x = x;
+    move e
+}
+
+// Clicking the caption toggles the checkbox. Tab skips disabled choices,
+// the passive progress bar and the slider with a fixed range.
+fn keys() -> Array<p::Event> {
+    [
+        h::pointer(4, 46.0, 16.0), h::pointer(5, 46.0, 16.0),
+        h::key(7, 1, 0), h::key(7, 1, 0), h::key(7, 3, 0), h::key(8, 3, 0),
+        h::key(7, 1, 0), h::key(7, 2, 0), h::key(8, 2, 0),
+        h::key(7, 1, 0), h::key(7, 10, 0), h::key(7, 5, 0), h::key(7, 1, 0),
+    ]
+}
+
+fn actions(scene: &p::Scene) -> Array<p::Event> {
+    let controls = &(*scene).nodes[..];
+    if (len(controls) != 8 || controls[0].role != 6 || controls[0].flags != 5 ||
+        controls[1].flags != 6 || controls[2].role != 7 || controls[2].flags != 0 ||
+        controls[3].role != 7 || controls[3].flags != 4 || controls[4].role != 8 ||
+        controls[4].flags != 0 || controls[5].role != 9 || controls[5].range.current != 90.0 ||
+        controls[6].role != 5 || controls[6].range.step != 10.0 ||
+        controls[7].flags != 2 || controls[7].range.current != 7.0) { abort(); }
+    let name = controls[0];
+    if (!bytes::equal(&(*scene).bytes[name.offset..name.offset+name.length], "First")) { abort(); }
+    let slider = controls[6];
+    let y = slider.rect.y + 10.0;
+    [
+        invoke(controls[0].id, 0, 0.0), invoke(controls[3].id, 0, 0.0),
+        invoke(controls[4].id, 0, 0.0), invoke(controls[5].id, 2, 87.0),
+        invoke(slider.id, 2, 48.0), invoke(slider.id, 3, 0.0),
+        invoke(slider.id, 3, 0.0), invoke(slider.id, 4, 0.0),
+        // At value 60 the thumb center is at x=169. Preserve the offset
+        // of this grab. Releasing at the last x must emit no second edit.
+        h::pointer(4, 175.0, y), h::pointer(3, 215.0, y), h::pointer(5, 215.0, y),
+        h::pointer(4, 209.0, y), p::event(11), h::pointer(5, 235.0, y),
+    ]
+}
+
+fn main() -> void {
+    let @events = keys();
+    for (i in 0..2) {
+        let b = h::backend(move events);
+        let m = application(boot, update, screen).size(248, 260).run_model(&b).unwrap();
+        if (!m.checked || m.selected != 2 || m.on) { abort(); }
+        if (i == 0) {
+            if (m.value != 90 || m.changes != 2) { abort(); }
+            let initial = h::last_scene(&b);
+            events = actions(&initial);
+        } else {
+            if (m.value != 80 || m.changes != 5) { abort(); }
+            events = array();
+        }
+    }
+}

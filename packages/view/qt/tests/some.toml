@@ -1,0 +1,24 @@
+manifest_version = 1
+
+[package]
+name = "view_qt_driver"
+kind = "library"
+
+[some.exports]
+"view/qt/driver" = "driver.lang"
+
+[project]
+default = "window"
+
+[project.entries]
+window = "window.lang"
+
+[dependencies.view_platform]
+path = "../../platform"
+
+[dependencies.view_qt]
+path = ".."
+
+[[native.cmake]]
+path = "CMakeLists.txt"
+target = "view_qt_driver"

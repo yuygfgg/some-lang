@@ -1,0 +1,131 @@
+import /unwrap;
+import view;
+import view/headless as h;
+
+// An application can add a wrapping container using only public types.
+fn flow_rows(space: &layout::Space, children: &mut [layout::Child]) -> layout::Size {
+    let gap = (*space).spacing;
+    let @x = 0.0;
+    let @y = 0.0;
+    let @line = 0.0;
+    let @width = 0.0;
+    for (item in &mut children[..]) {
+        let r = &mut (*item).bounds;
+        match ((*space).width) {
+            Option::Some(limit) => {
+                if ((*r).w > limit) { (*r).w = limit; }
+                if (x > 0.0 && x + gap + (*r).w > limit) {
+                    y += line + gap;
+                    x = 0.0;
+                    line = 0.0;
+                }
+            },
+            _ => {},
+        }
+        if (x > 0.0) { x += gap; }
+        (*r).x = x;
+        (*r).y = y;
+        x += (*r).w;
+        if (x > width) { width = x; }
+        if ((*r).h > line) { line = (*r).h; }
+    }
+    layout::Size { w: width, h: y + line }
+}
+
+enum Page { Tiles, Text, Group, Popup }
+struct Model { page: Page; hits: i64; }
+
+fn tile() -> View<i64> {
+    column(array::<View<i64>>()).width(72).height(28).into_view()
+}
+
+fn tiles() -> View<i64> {
+    // Two tiles fit exactly. The third must contribute a second line
+    // even when none of the children need a text measurement.
+    let body = custom_layout([
+        tile(), fragment([tile(), tile()]).into_view(),
+        tile().inset_top(4).inset_horizontal(0),
+    ], flow_rows).width(layout::Length::Fill).spacing(6).padding(6).into_view();
+    column([move body, button("Tail").width(72).height(24).on_press(1).into_view()]).into_view()
+}
+
+fn text_flow() -> View<i64> {
+    let body = custom_layout([
+        text("0123456789").size(10).wrap().into_view(),
+        button("B").on_press(2).padding(0).width(30).height(20).into_view(),
+    ], flow_rows).spacing(4).width(30).into_view();
+    scrollable(move body).into_view()
+}
+
+fn activate(signal: Signal) -> i64 {
+    match (move signal) { Signal::Press => 3, _ => abort(), }
+}
+
+fn compound(first: bool) -> View<i64> {
+    let items = [button("Child").on_press(2).width(72).height(28).into_view()];
+    let control = custom::<i64>(77, "Group", button_state(), []).role(2);
+    let inset = if (first) { 2.0 } else { 48.0 };
+    let place = |space: &layout::Space, children: &mut [layout::Child]| {
+        children[0].bounds.x = inset;
+        layout::Size { w: inset + children[0].bounds.w, h: children[0].bounds.h }
+    };
+    if (first) {
+        (move control).on_action(activate).children(move items, move place).into_view()
+    } else {
+        (move control).children(move items, move place).on_action(activate).into_view()
+    }
+}
+
+fn popup() -> View<i64> {
+    let anchor = button("A").padding(0).on_press(1).width(36).height(24).into_view();
+    let items = [
+        button("One").width(88).height(30).on_press(5).into_view(),
+        button("Two").width(88).height(30).on_press(6).into_view(),
+    ];
+    let body = custom_layout(move items, flow_rows).spacing(4).padding(4).into_view();
+    let menu = popover(move anchor, move body).on_dismiss(7).into_view();
+    stack([scrollable(move menu).width(36).height(24).into_view()]).into_view()
+}
+
+fn screen(m: &Model) -> View<i64> {
+    match ((*m).page) {
+        Page::Tiles => tiles(),
+        Page::Text => text_flow(),
+        Page::Group => compound((*m).hits == 0),
+        Page::Popup => popup(),
+    }
+}
+
+fn update(m: &mut Model, hit: i64) -> void { (*m).hits = (*m).hits * 10 + hit; }
+
+fn exercise(page: Page, events: Array<platform::Event>, expected: i64) -> platform::Scene {
+    let b = h::backend(move events);
+    let m = application(|| Model { page: page, hits: 0 }, update, screen)
+        .size(162, 140).run_model(&b).unwrap();
+    if (m.hits != expected) { abort(); }
+    h::last_scene(&b)
+}
+
+fn main() -> void {
+    let tiles = exercise(Page::Tiles, [
+        h::pointer(4, 20.0, 82.0), h::pointer(5, 20.0, 82.0),
+    ], 1);
+    if (tiles.nodes[0].rect.y != 74.0) { abort(); }
+    let text = exercise(Page::Text, [
+        h::pointer(4, 15.0, 40.0), h::pointer(5, 15.0, 40.0),
+    ], 2);
+    if (text.nodes[0].rect.h != 25.0 || text.nodes[1].rect.y != 29.0) { abort(); }
+    let group = exercise(Page::Group, [
+        // The child moves after the first press. Its old position belongs to the parent.
+        h::pointer(4, 20.0, 12.0), h::pointer(5, 20.0, 12.0),
+        h::pointer(4, 20.0, 12.0), h::pointer(5, 20.0, 12.0),
+        h::key(7, 1, 0), h::key(7, 2, 0), h::key(8, 2, 0),
+    ], 232);
+    if (group.nodes[1].rect.x != 48.0 || (group.nodes[1].flags & 1) == 0) { abort(); }
+    let popup = exercise(Page::Popup, [
+        // Focus starts on the first item. The second lies beyond the anchor's clip.
+        h::key(7, 2, 0), h::key(8, 2, 0),
+        h::pointer(4, 72.0, 82.0), h::pointer(5, 72.0, 82.0),
+    ], 56);
+    if (len(&popup.nodes[..]) != 2 || popup.nodes[1].rect.y != 68.0) { abort(); }
+}

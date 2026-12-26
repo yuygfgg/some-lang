@@ -1,0 +1,106 @@
+import /bytes as bytes;
+import /unwrap;
+import /wait as wait;
+import view/platform as p;
+import view/headless as h;
+
+fn expect(b: &h::Headless, kind: i32, handle: u64, frame: u64, at: u64) -> void {
+    let input = p::poll(b).unwrap().input;
+    if (input.kind != kind || input.window != handle || input.frame != frame || input.time_ms != at) {
+        abort();
+    }
+}
+
+fn document(frame: u64, value: &[u8]) -> p::Scene {
+    let @scene = p::scene(frame);
+    let rect = p::rect(0.0, 0.0, 80.0, 48.0);
+    bytes::append(&mut scene.bytes, value);
+    push(&mut scene.nodes, p::Semantic { id: 7, role: 3, flags: 73, rect: rect, caret: rect,
+        offset: 0, length: 0, value_offset: 0, value_length: len(value), anchor: 0, cursor: 0,
+        range: p::no_range(), replace_start: 0, replace_length: 0 });
+    move scene
+}
+
+fn check_document(b: &h::Headless, handle: u64, expected: &[u8]) -> void {
+    let scene = h::last_scene_for(b, handle).unwrap();
+    let field = scene.nodes[0];
+    let value = &scene.bytes[field.value_offset..field.value_offset + field.value_length];
+    if (!bytes::equal(value, expected)) { abort(); }
+}
+
+fn exercise(b: &h::Headless, ready: wait::Event) -> void {
+    wait::wait(&ready);
+    expect(b, 1, 0, 0, 0);
+    let @limits = p::window_spec(100, 60);
+    limits.min_height = 80;
+    limits.max_height = 60;
+    if (p::open_window(b, 1, 0, "Reserved", p::window_spec(100, 60))
+        || p::open_window(b, 1, 9, "Invalid", p::window_spec(0, 60))
+        || p::open_window(b, 1, 9, "Invalid limits", limits)
+        || !p::open_window(b, 1, 9, "Details", p::window_spec(100, 60))
+        || p::open_window(b, 2, 9, "Duplicate", p::window_spec(100, 60))) { abort(); }
+    expect(b, 1, 1, 0, 0);
+    if (p::set_mode(b, 1, 0) || p::set_mode(b, 1, 5) || !p::set_mode(b, 1, 3)) { abort(); }
+    expect(b, 26, 1, 0, 0);
+
+    let first = p::target(b, 1);
+    // Both windows use the same frame number and semantic field ID.
+    let scene = document(1, "A\n1");
+    let other = document(1, "B\n1");
+    if (!p::submit(b, &scene) || !p::submit(&first, &other)) { abort(); }
+    p::request(&first, 3);
+    p::request(b, 5);
+    expect(b, 12, 1, 0, 3);
+    expect(b, 12, 0, 0, 5);
+    expect(b, 16, 0, 1, 10);
+    expect(b, 16, 1, 1, 10);
+
+    // An incremental edit uses only this window's previous document.
+    let @second = document(2, "2");
+    second.nodes[0].flags |= 128;
+    second.nodes[0].replace_start = 2;
+    second.nodes[0].replace_length = 1;
+    if (!p::submit_to(b, 1, &second)) { abort(); }
+    check_document(b, 1, "B\n2");
+    check_document(b, 0, "A\n1");
+    // Retire a window with a pending presentation and timer.
+    p::request_at(b, 1, 2);
+    if (p::close_window(b, 0) || !p::close_window(b, 1) || p::close_window(b, 1)) { abort(); }
+    if (p::submit(&first, &scene) || p::set_title(b, 1, "Stale")) { abort(); }
+    if (p::open_window(b, 1, 9, "Stale", p::window_spec(90, 60)) ||
+        !p::open_window(b, 2, 9, "Reopened", p::window_spec(90, 60))) { abort(); }
+    expect(b, 1, 2, 0, 10);
+    // Reusing an application key cannot revive a closed document.
+    if (p::submit_to(b, 2, &second)) { abort(); }
+    if (!p::set_title(b, 2, "Current") || !p::submit_to(b, 2, &scene)) { abort(); }
+    expect(b, 16, 2, 1, 20);
+    let resized = p::poll(b).unwrap().input;
+    if (resized.window != 0 || resized.kind != 2 || resized.width != 160.0 || resized.height != 120.0) {
+        abort();
+    }
+    expect(b, 4, 2, 1, 24);
+    expect(b, 13, 0, 1, 24);
+    p::finish(b);
+}
+
+fn main() -> void {
+    let @click = h::to_window(2, h::pointer(4, 8.0, 8.0));
+    click.input.time_ms = 24;
+    let @resize = p::event(2);
+    resize.input.width = 40.0;
+    resize.input.height = 700.0;
+    resize.input.time_ms = 22;
+    let b = h::delayed([move resize, move click], 10);
+    let ready = wait::event();
+    p::arm(&b, &ready);
+    let child = spawn(|| with (q = &b, wake = move ready) exercise(q, move wake));
+    let @spec = p::window_spec(180, 90);
+    spec.min_width = 160;
+    spec.max_height = 120;
+    p::serve_window(&b, "Main", spec);
+    join(move child);
+    let title = h::window_title(&b, 2).unwrap();
+    if (!bytes::equal(&title[..], "Current")) { abort(); }
+    let stats = h::stats(&b);
+    if (stats.presented != 3 || stats.submitted != 4 || stats.ticks != 2) { abort(); }
+}

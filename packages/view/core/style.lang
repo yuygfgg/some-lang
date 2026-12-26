@@ -1,0 +1,217 @@
+// A patch uses the same role names as a resolved theme. The mask distinguishes
+// an omitted color from a transparent one.
+export struct Theme {
+    roles: u32;
+    background: u32;
+    surface: u32;
+    foreground: u32;
+    secondary: u32;
+    accent: u32;
+    hover_accent: u32;
+    down_accent: u32;
+    on_accent: u32;
+    muted: u32;
+    outline: u32;
+    focus: u32;
+    font_size: f64;
+    reduced_motion: bool;
+    monospace: bool;
+    spacing: i64;
+    density: f64;
+    button_radius: i64;
+    shadow_color: u32;
+}
+
+export fn light_theme() -> Theme {
+    Theme { roles: 0x3ffff, background: 0xfff5f6fa, surface: 0xffffffff,
+        foreground: 0xff1b2030, secondary: 0xff606b7d, accent: 0xff3658cf,
+        hover_accent: 0xff284ac1, down_accent: 0xff203c9f, on_accent: 0xffffffff,
+        muted: 0xffa3aaba, outline: 0xffdce0e8, focus: 0xff5378ff,
+        font_size: 15.0, reduced_motion: false, monospace: false,
+        spacing: 0, density: 1.0, button_radius: 9, shadow_color: 0 }
+}
+
+export fn dark_theme() -> Theme {
+    Theme { roles: 0x3ffff, background: 0xff15171e, surface: 0xff252832,
+        foreground: 0xfff2f4fc, secondary: 0xffb5bdd1, accent: 0xffa4b7ff,
+        hover_accent: 0xffbdcbff, down_accent: 0xff879ff8, on_accent: 0xff101d4a,
+        muted: 0xff646d80, outline: 0xff404456, focus: 0xff9cc8ff,
+        font_size: 15.0, reduced_motion: false, monospace: false,
+        spacing: 0, density: 1.0, button_radius: 9, shadow_color: 0 }
+}
+
+export fn theme() -> Theme {
+    let @t = light_theme();
+    t.roles = 0;
+    t
+}
+
+export fn set_accent(@t: Theme, color: u32) -> Theme = .accent {
+    t.accent = color;
+    t.roles = t.roles | 16;
+    t
+}
+
+export fn set_motion(@t: Theme, reduce: bool) -> Theme = .reduced_motion {
+    t.reduced_motion = reduce;
+    t.roles = t.roles | 4096;
+    t
+}
+
+export fn set_monospace(@t: Theme, fixed: bool) -> Theme = .monospace {
+    t.monospace = fixed;
+    t.roles = t.roles | 8192;
+    t
+}
+
+export fn set_gap(@t: Theme, units: i64) -> Theme = .gap {
+    t.spacing = units;
+    t.roles = t.roles | 16384;
+    t
+}
+
+export fn set_density(@t: Theme, factor: f64) -> Theme = .density {
+    t.density = factor;
+    t.roles = t.roles | 32768;
+    t
+}
+
+export fn set_button_radius(@t: Theme, units: i64) -> Theme = .button_radius {
+    t.button_radius = units;
+    t.roles = t.roles | 65536;
+    t
+}
+
+export fn set_shadow_color(@t: Theme, color: u32) -> Theme = .shadow_color {
+    t.shadow_color = color;
+    t.roles = t.roles | 131072;
+    t
+}
+
+export fn inherit_theme(@t: Theme, patch: Theme) -> Theme {
+    let mask = patch.roles;
+    if (mask == 0) { return t; }
+    if (mask == 0x3ffff) { return patch; }
+    t.roles = t.roles | mask;
+    if ((mask & 1) != 0) { t.background = patch.background; }
+    if ((mask & 2) != 0) { t.surface = patch.surface; }
+    if ((mask & 4) != 0) { t.foreground = patch.foreground; }
+    if ((mask & 8) != 0) { t.secondary = patch.secondary; }
+    if ((mask & 16) != 0) { t.accent = patch.accent; }
+    if ((mask & 32) != 0) { t.hover_accent = patch.hover_accent; }
+    if ((mask & 64) != 0) { t.down_accent = patch.down_accent; }
+    if ((mask & 128) != 0) { t.on_accent = patch.on_accent; }
+    if ((mask & 256) != 0) { t.muted = patch.muted; }
+    if ((mask & 512) != 0) { t.outline = patch.outline; }
+    if ((mask & 1024) != 0) { t.focus = patch.focus; }
+    if ((mask & 2048) != 0) { t.font_size = patch.font_size; }
+    if ((mask & 4096) != 0) { t.reduced_motion = patch.reduced_motion; }
+    if ((mask & 8192) != 0) { t.monospace = patch.monospace; }
+    if ((mask & 16384) != 0) { t.spacing = patch.spacing; }
+    if ((mask & 32768) != 0) { t.density = patch.density; }
+    if ((mask & 65536) != 0) { t.button_radius = patch.button_radius; }
+    if ((mask & 131072) != 0) { t.shadow_color = patch.shadow_color; }
+    t
+}
+
+export enum ButtonStatus { Active, Hovered, Pressed, Disabled }
+
+export struct Paint {
+    fields: u32;
+    fill: u32;
+    foreground: u32;
+    radius: f64;
+    border: u32;
+    weight: f64;
+    ring: u32;
+    shadow: u32;
+    shadow_x: f64;
+    shadow_y: f64;
+    shadow_sigma: f64;
+}
+
+export fn paint() -> Paint {
+    Paint { fields: 0, fill: 0, foreground: 0, radius: 0.0, border: 0, weight: 0.0, ring: 0,
+        shadow: 0, shadow_x: 0.0, shadow_y: 0.0, shadow_sigma: 0.0 }
+}
+
+export fn background(@p: Paint, color: u32) -> Paint = .background {
+    p.fields = p.fields | 1;
+    p.fill = color;
+    p
+}
+
+export fn color(@p: Paint, color: u32) -> Paint = .color {
+    p.fields = p.fields | 2;
+    p.foreground = color;
+    p
+}
+
+export fn radius(@p: Paint, units: i64) -> Paint = .radius {
+    p.fields = p.fields | 4;
+    p.radius = units as f64;
+    p
+}
+
+export fn border(@p: Paint, color: u32, width: f64) -> Paint = .border {
+    p.fields = p.fields | 8;
+    p.border = color;
+    p.weight = width;
+    p
+}
+
+export fn focus_ring(@p: Paint, color: u32) -> Paint = .focus_ring {
+    p.fields = p.fields | 16;
+    p.ring = color;
+    p
+}
+
+export fn set_shadow(@p: Paint, color: u32, dx: f64, dy: f64, sigma: f64) -> Paint = .shadow {
+    p.fields = p.fields | 32;
+    p.shadow = color;
+    p.shadow_x = dx;
+    p.shadow_y = dy;
+    p.shadow_sigma = sigma;
+    p
+}
+
+export fn merge(@base: Paint, p: Paint) -> Paint {
+    if ((p.fields & 1) != 0) { base.fill = p.fill; }
+    if ((p.fields & 2) != 0) { base.foreground = p.foreground; }
+    if ((p.fields & 4) != 0) { base.radius = p.radius; }
+    if ((p.fields & 8) != 0) { base.border = p.border; base.weight = p.weight; }
+    if ((p.fields & 16) != 0) { base.ring = p.ring; }
+    if ((p.fields & 32) != 0) {
+        base.shadow = p.shadow;
+        base.shadow_x = p.shadow_x;
+        base.shadow_y = p.shadow_y;
+        base.shadow_sigma = p.shadow_sigma;
+    }
+    base.fields = base.fields | p.fields;
+    base
+}
+
+export fn primary(t: &Theme, status: ButtonStatus) -> Paint {
+    let fill = match (status) {
+        ButtonStatus::Active => (*t).accent,
+        ButtonStatus::Hovered => (*t).hover_accent,
+        ButtonStatus::Pressed => (*t).down_accent,
+        ButtonStatus::Disabled => (*t).muted,
+    };
+    paint().background(fill).color((*t).on_accent).radius((*t).button_radius)
+        .focus_ring((*t).focus).shadow((*t).shadow_color, 0.0, 2.0, 3.0)
+}
+
+export fn secondary(t: &Theme, status: ButtonStatus) -> Paint {
+    let color = match (status) {
+        ButtonStatus::Disabled => (*t).muted,
+        _ => (*t).foreground,
+    };
+    let fill: u32 = match (status) {
+        ButtonStatus::Pressed => 0x24717e9d,
+        ButtonStatus::Hovered => 0x16717e9d,
+        _ => (*t).surface,
+    };
+    paint().background(fill).color(color).radius((*t).button_radius)
+        .border((*t).outline, 1.0).focus_ring((*t).focus)
+}

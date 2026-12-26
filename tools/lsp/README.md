@@ -30,6 +30,11 @@ full document changes, and UTF-16 positions.
 
 - Semantic highlighting distinguishes declarations, bindings, types, and members.
 - Completion lists visible names. Use `::` for a module or enum and `.` for fields and receiver selectors.
+- In a call chain, the server follows declared return types. A generic selector
+  that returns its receiver type keeps the current type. For example, in
+  `button("Save").width(90).on_press(Msg::Save).into_view()`, completion
+  after `width(90).` includes `on_press`. Go to Definition on `into_view`
+  opens the selector for `Button`. This also works with `--meta off`.
 - Hover shows signatures, preceding line comments, and local types when available.
 - Inlay hints show inferred types after unannotated `let` bindings, including
   individual names in destructuring patterns. Explicit annotations suppress hints.

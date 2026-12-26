@@ -1,0 +1,39 @@
+manifest_version = 1
+
+[package]
+name = "view_tests"
+kind = "project"
+
+[dependencies.view]
+path = ".."
+
+[project.entries]
+geometry = "geometry.lang"
+toolbar = "toolbar.lang"
+baseline = "baseline.lang"
+appearance = "appearance.lang"
+effects = "effects.lang"
+grid = "grid.lang"
+forms = "forms.lang"
+custom_layout = "custom_layout.lang"
+regions = "regions.lang"
+surface = "surface.lang"
+input = "input.lang"
+counter = "counter.lang"
+popover = "popover.lang"
+timer = "timer.lang"
+canvas = "canvas.lang"
+static = "static.lang"
+editor = "editor.lang"
+document = "document.lang"
+carousel = "carousel.lang"
+gestures = "gestures.lang"
+scrolling = "scrolling.lang"
+scroll_axes = "scroll_axes.lang"
+picker = "picker.lang"
+sources = "sources.lang"
+selected_carousel = "selected_carousel.lang"
+multiline = "multiline.lang"
+page = "page.lang"
+windows = "windows.lang"
+focus = "focus.lang"

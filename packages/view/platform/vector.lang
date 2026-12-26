@@ -1,0 +1,73 @@
+import ./platform as p;
+
+export enum Segment {
+    Move(f64, f64),
+    Line(f64, f64),
+    Quad(f64, f64, f64, f64),
+    Cubic(f64, f64, f64, f64, f64, f64),
+    Close,
+}
+
+export struct Affine {
+    xx: f64;
+    yx: f64;
+    xy: f64;
+    yy: f64;
+    dx: f64;
+    dy: f64;
+}
+
+export fn point(m: Affine, x: f64, y: f64) -> (f64, f64) {
+    (m.xx * x + m.xy * y + m.dx, m.yx * x + m.yy * y + m.dy)
+}
+
+// Curves and transforms each carry six signed coordinates. The wire
+// format uses the same record as every other drawing command.
+fn geometry(op: i32, a: f64, b: f64, c: f64, d: f64, x: f64, y: f64) -> p::Draw {
+    let @cmd = p::draw(op, p::rect(a, b, c, d), 0);
+    cmd.radius = x;
+    cmd.size = y;
+    cmd
+}
+
+fn segment(s: Segment) -> p::Draw {
+    match (s) {
+        Segment::Move(x, y) => p::draw(20, p::rect(x, y, 0.0, 0.0), 0),
+        Segment::Line(x, y) => p::draw(21, p::rect(x, y, 0.0, 0.0), 0),
+        Segment::Quad(a, b, x, y) => p::draw(22, p::rect(a, b, x, y), 0),
+        Segment::Cubic(a, b, c, d, x, y) => geometry(23, a, b, c, d, x, y),
+        Segment::Close => p::draw(24, p::rect(0.0, 0.0, 0.0, 0.0), 0),
+    }
+}
+
+fn path(scene: &mut p::Scene, op: i32, parts: &[Segment], color: u32, width: f64) -> void {
+    let @header = p::draw(op, p::rect(0.0, 0.0, 0.0, 0.0), color);
+    header.length = len(parts);
+    header.size = width;
+    push(&mut (*scene).commands, header);
+    for (part in parts) { push(&mut (*scene).commands, segment(*part)); }
+}
+
+export fn fill(scene: &mut p::Scene, parts: &[Segment], color: u32) -> void {
+    path(move scene, 15, parts, color, 0.0);
+}
+
+export fn stroke(scene: &mut p::Scene, parts: &[Segment], color: u32, width: f64) -> void {
+    path(move scene, 16, parts, color, width);
+}
+
+export fn push_clip(scene: &mut p::Scene, parts: &[Segment]) -> void {
+    path(move scene, 17, parts, 0, 0.0);
+}
+
+export fn pop_clip(scene: &mut p::Scene) -> void {
+    push(&mut (*scene).commands, p::draw(5, p::rect(0.0, 0.0, 0.0, 0.0), 0));
+}
+
+export fn push_transform(scene: &mut p::Scene, m: Affine) -> void {
+    push(&mut (*scene).commands, geometry(18, m.xx, m.yx, m.xy, m.yy, m.dx, m.dy));
+}
+
+export fn pop_transform(scene: &mut p::Scene) -> void {
+    push(&mut (*scene).commands, p::draw(19, p::rect(0.0, 0.0, 0.0, 0.0), 0));
+}

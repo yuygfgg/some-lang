@@ -1,0 +1,22 @@
+manifest_version = 1
+
+[package]
+name = "view_dialogs"
+kind = "library"
+
+[some.exports]
+"view/qt/dialogs" = "dialogs.lang"
+
+[dependencies.view_qt]
+path = ".."
+
+[dependencies.view_platform]
+path = "../../platform"
+
+[[native.cmake]]
+path = "CMakeLists.txt"
+target = "view_dialogs"
+
+[project.entries]
+responses = "tests/responses.lang"
+window = "tests/window.lang"

@@ -10,6 +10,7 @@ pub(super) struct SelectorCall {
     pub(super) borrow: Option<bool>,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Receiver<'a> {
     Known(&'a Type),
     OpenEnum(&'a EnumDef),

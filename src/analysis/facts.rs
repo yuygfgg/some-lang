@@ -462,9 +462,15 @@ pub enum MayFact {
     LiveLoan(LoanRoleId),
     /// A returned reborrow keeps its exclusive lender suspended.
     SuspendsExclusive(LoanRoleId),
-    /// Start of a slice reborrow in this activation's coordinates. A missing
-    /// index is an explicit unknown, so a join retains every possibility.
-    ViewOffset(LoanRoleId, crate::ids::BodyId, Option<u64>),
+    /// A returned field reference keeps the argument borrowed at its
+    /// original extent, while Targets identifies the precise referent.
+    Suspends(LoanRoleId, SlotId),
+    /// An exclusive grant to an inner array keeps its path after the
+    /// parent holder dies. The index belongs to the lender's layout.
+    MemberPath(LoanRoleId, Option<(TypeId, u32)>),
+    /// A descriptor keeps its own origin even when several live slices
+    /// share a borrow site. A missing index represents an unknown start.
+    ViewOffset(LoanRoleId, SlotId, crate::ids::BodyId, Option<u64>),
     /// Protection on an exclusive access path, including a forwarded reborrow.
     DropGuard(LoanRoleId, DropGuard),
     /// A slot retains a loan. An optional summary describes the public
@@ -512,6 +518,18 @@ pub enum MayFact {
 }
 
 impl MayFact {
+    /// The holder of a restriction that survives erasure of a nested value.
+    /// An implementation or initialization state applies only to its own slot.
+    pub(super) fn retained_holder(self) -> Option<SlotId> {
+        match self {
+            Self::Depends(slot, _)
+            | Self::HeldBy(_, slot, _)
+            | Self::Outstanding(slot, _)
+            | Self::CapturedField(slot, ..) => Some(slot),
+            _ => None,
+        }
+    }
+
     pub(super) fn captured_resource(self) -> Option<(SlotId, CapturedResource)> {
         match self {
             Self::HeldBy(loan, slot, _) => Some((slot, CapturedResource::Loan(loan))),
@@ -527,9 +545,11 @@ impl MayFact {
             Self::LiveLoan(loan)
             | Self::HeldBy(loan, _, _)
             | Self::Targets(loan, _)
+            | Self::Suspends(loan, _)
             | Self::NeedsAddress(loan, _)
             | Self::NeedsLifetime(loan, _)
             | Self::SuspendsExclusive(loan)
+            | Self::MemberPath(loan, _)
             | Self::ViewOffset(loan, ..)
             | Self::DropGuard(loan, _)
             | Self::RestoreOnEnd(loan, _) => ending.contains(loan),
@@ -638,9 +658,11 @@ impl fmt::Display for MayFact {
         match self {
             MayFact::Depends(slot, target) => write!(f, "Depends({slot}, {target})"),
             MayFact::LiveLoan(loan) => write!(f, "LiveLoan({loan})"),
+            MayFact::Suspends(loan, slot) => write!(f, "Suspends({loan}, {slot})"),
             MayFact::SuspendsExclusive(loan) => write!(f, "SuspendsExclusive({loan})"),
-            MayFact::ViewOffset(loan, scope, offset) => {
-                write!(f, "ViewOffset({loan}, {scope}, {offset:?})")
+            MayFact::MemberPath(loan, path) => write!(f, "MemberPath({loan}, {path:?})"),
+            MayFact::ViewOffset(loan, holder, scope, offset) => {
+                write!(f, "ViewOffset({loan}, {holder}, {scope}, {offset:?})")
             }
             MayFact::DropGuard(loan, guard) => write!(f, "DropGuard({loan}, {guard:?})"),
             MayFact::HeldBy(loan, slot, None) => write!(f, "HeldBy({loan}, {slot})"),
@@ -697,8 +719,8 @@ pub enum MustFact {
     /// The next insertion lies in or just past the prepared prefix.
     /// The finite prefix bounds this exact length observation.
     AppendPosition(SlotId, u64),
-    /// Every subarray reached by exactly this many indices is empty.
-    /// Depth is positive and bounded by the declared array nesting.
+    /// Every member's array at this prepared path is empty.
+    /// The path number is one-based and bounded by the element type.
     EmptyArraysAt(SlotId, u32),
     /// Every path enrolled a child at this site in the given task group.
     /// Different implementations of the same site remain alternatives.

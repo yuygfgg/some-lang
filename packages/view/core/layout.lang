@@ -1,0 +1,629 @@
+import /math as math;
+import view/platform as p;
+
+export enum Flow { Leaf, Row, Column, Stack, Scroll, ScrollX, ScrollBoth, Fragment }
+export enum Length { Auto, Fill, Fixed(f64) }
+export enum Align { Start, Center, End, Stretch, Baseline }
+
+export struct Size { w: f64; h: f64; }
+
+export struct Space {
+    width: Option<f64>;
+    height: Option<f64>;
+    spacing: f64;
+    align_x: Align;
+    align_y: Align;
+}
+
+export struct Child {
+    bounds: p::Rect;
+    width: Length;
+    height: Length;
+    min_w: f64;
+    min_h: f64;
+    max_w: f64;
+    max_h: f64;
+}
+
+export struct Edges {
+    top: f64;
+    right: f64;
+    bottom: f64;
+    left: f64;
+}
+
+// Nodes are in paint order. Each subtree occupies [index, end).
+export struct BoxSpec {
+    flow: Flow;
+    layout_slot: Option<usize>;
+    parent: i64;
+    end: usize;
+    width: Length;
+    height: Length;
+    min_w: f64;
+    min_h: f64;
+    max_w: f64;
+    max_h: f64;
+    grow: f64;
+    shrink: f64;
+    basis: f64;
+    padding: Edges;
+    spacing: f64;
+    align: Align;
+    justify: Align;
+    insets: Edges;
+    scroll_x: f64;
+    scroll_y: f64;
+    offset_x: f64;
+    offset_y: f64;
+    intrinsic_w: f64;
+    intrinsic_h: f64;
+    baseline: f64;
+    center_text: bool;
+    clip: bool;
+    hit: bool;
+    radius: f64;
+}
+
+export struct Placement {
+    bounds: p::Rect;
+    clip: p::Rect;
+    scroll_x: f64;
+    max_scroll_x: f64;
+    scroll_y: f64;
+    max_scroll: f64;
+}
+
+export fn edges(vertical: f64, horizontal: f64) -> Edges {
+    Edges { top: vertical, right: horizontal, bottom: vertical, left: horizontal }
+}
+
+export fn spec(flow: Flow, parent: i64, end: usize) -> BoxSpec {
+    BoxSpec {
+        flow: flow, layout_slot: Option::None, parent: parent, end: end,
+        width: Length::Auto, height: Length::Auto,
+        min_w: 0.0, min_h: 0.0, max_w: -1.0, max_h: -1.0,
+        grow: -1.0, shrink: -1.0, basis: -1.0,
+        padding: edges(0.0, 0.0), spacing: 0.0, align: Align::Start, justify: Align::Start,
+        insets: edges(-1.0, -1.0), scroll_x: 0.0, scroll_y: 0.0, offset_x: 0.0, offset_y: 0.0,
+        intrinsic_w: 0.0, intrinsic_h: 0.0, baseline: -1.0, center_text: false,
+        clip: scroll(flow), hit: false, radius: 0.0,
+    }
+}
+
+fn min(a: f64, b: f64) -> f64 { if (a < b) { a } else { b } }
+fn max(a: f64, b: f64) -> f64 { if (a > b) { a } else { b } }
+
+export fn intersect(a: p::Rect, b: p::Rect) -> p::Rect {
+    let x = max(a.x, b.x);
+    let y = max(a.y, b.y);
+    p::rect(x, y, max(0.0, min(a.x + a.w, b.x + b.w) - x),
+        max(0.0, min(a.y + a.h, b.y + b.h) - y))
+}
+
+fn scroll(flow: Flow) -> bool {
+    match (flow) { Flow::Scroll => true, Flow::ScrollX => true, Flow::ScrollBoth => true, _ => false, }
+}
+fn fragment(flow: Flow) -> bool { match (flow) { Flow::Fragment => true, _ => false, } }
+
+export fn contains(bounds: p::Rect, radius: f64, x: f64, y: f64) -> bool {
+    if (!(x >= bounds.x && x < bounds.x + bounds.w && y >= bounds.y && y < bounds.y + bounds.h)) {
+        return false;
+    }
+    if (radius <= 0.0) { return true; }
+    let r = min(radius, min(bounds.w, bounds.h) * 0.5);
+    let dx = max(0.0, max(bounds.x + r - x, x - (bounds.x + bounds.w - r)));
+    let dy = max(0.0, max(bounds.y + r - y, y - (bounds.y + bounds.h - r)));
+    dx * dx + dy * dy <= r * r
+}
+
+export fn visible_at(specs: &[BoxSpec], places: &[Placement], index: usize, x: f64, y: f64) -> bool {
+    if (index >= len(specs) || len(places) != len(specs) || fragment(specs[index].flow)) { return false; }
+    if (!contains(places[index].clip, 0.0, x, y)) { return false; }
+    let @i = index;
+    while (true) {
+        if (i == index || (!fragment(specs[i].flow) && (specs[i].clip || scroll(specs[i].flow)))) {
+            if (!contains(places[i].bounds, specs[i].radius, x, y)) { return false; }
+        }
+        let parent = specs[i].parent;
+        if (parent < 0) { break; }
+        if (parent as usize >= i) { return false; }
+        i = parent as usize;
+    }
+    true
+}
+
+export fn hit_test(specs: &[BoxSpec], places: &[Placement], x: f64, y: f64) -> Option<usize> {
+    let @i = len(specs);
+    while (i > 0) {
+        i -= 1;
+        if (specs[i].hit && visible_at(specs, places, i, x, y)) { return Option::Some(i); }
+    }
+    Option::None
+}
+
+// The same axis rules apply to rows and columns. Negative maxima and
+// insets indicate absent constraints.
+struct Axis {
+    length: Length;
+    low: f64;
+    high: f64;
+    near: f64;
+    far: f64;
+}
+
+fn axis(box: &BoxSpec, horizontal: bool) -> Axis {
+    if (horizontal) {
+        Axis { length: (*box).width, low: (*box).min_w, high: (*box).max_w,
+            near: (*box).insets.left, far: (*box).insets.right }
+    } else {
+        Axis { length: (*box).height, low: (*box).min_h, high: (*box).max_h,
+            near: (*box).insets.top, far: (*box).insets.bottom }
+    }
+}
+
+fn extent(rect: p::Rect, horizontal: bool) -> f64 {
+    if (horizontal) { rect.w } else { rect.h }
+}
+
+fn clamp(a: Axis, value: f64) -> f64 {
+    let capped = if (a.high < 0.0) { value } else { min(a.high, value) };
+    max(0.0, max(a.low, capped))
+}
+
+fn preferred(a: Axis, natural: f64) -> f64 {
+    match (a.length) { Length::Fixed(n) => max(0.0, n), _ => natural, }
+}
+
+fn absolute(e: Edges) -> bool {
+    e.top >= 0.0 || e.right >= 0.0 || e.bottom >= 0.0 || e.left >= 0.0
+}
+
+fn content(r: p::Rect, e: Edges) -> p::Rect {
+    p::rect(r.x + e.left, r.y + e.top,
+        max(0.0, r.w - e.left - e.right), max(0.0, r.h - e.top - e.bottom))
+}
+
+fn row(flow: Flow) -> bool {
+    match (flow) { Flow::Row => true, Flow::ScrollX => true, _ => false, }
+}
+fn linear(flow: Flow) -> bool {
+    match (flow) { Flow::Row => true, Flow::Column => true, _ => scroll(flow), }
+}
+
+// Validate subtree boundaries before using them to skip siblings. A popup
+// shares the window's rule table but can contain no custom boxes itself.
+fn check_tree(specs: &[BoxSpec], slots: usize) -> bool {
+    if (specs[0].parent != -1 || specs[0].end != len(specs)) { abort(); }
+    let @reflow = false;
+    for (i in 0..len(specs)) {
+        match (specs[i].layout_slot) {
+            Option::Some(slot) => {
+                if (slot >= slots) { abort(); }
+                match (specs[i].flow) { Flow::Stack => {}, _ => abort(), }
+                reflow = true;
+            },
+            _ => {},
+        }
+        let @child = i + 1;
+        while (child < specs[i].end) {
+            let end = specs[child].end;
+            if (end <= child || end > specs[i].end || specs[child].parent != i as i64) { abort(); }
+            child = end;
+        }
+    }
+    reflow
+}
+
+// A fragment contributes its children directly to the enclosing layout.
+fn next_child(specs: &[BoxSpec], @i: usize, end: usize) -> usize {
+    while (i < end && fragment(specs[i].flow)) { i += 1; }
+    i
+}
+
+fn preferred_size(box: &BoxSpec, natural: p::Rect) -> Size {
+    let x = axis(box, true);
+    let y = axis(box, false);
+    Size { w: clamp(x, preferred(x, natural.w)), h: clamp(y, preferred(y, natural.h)) }
+}
+
+fn padded(box: &BoxSpec, w: f64, h: f64) -> p::Rect {
+    let e = (*box).padding;
+    p::rect(0.0, 0.0, max(w, (*box).intrinsic_w) + e.left + e.right,
+        max(h, (*box).intrinsic_h) + e.top + e.bottom)
+}
+
+// The rule sees only children in normal flow, in logical order. It cannot
+// replace a mounted child, change its constraints or move a sibling's clip.
+fn custom(specs: &[BoxSpec], places: &[Placement], i: usize, width: Option<f64>,
+    height: Option<f64>, rules: &mut [fn(&Space, &mut [Child]) -> Size], slot: usize) -> (Size, Array<Child>) {
+    let @children = array::<Child>();
+    let end = specs[i].end;
+    let @j = next_child(specs, i + 1, end);
+    while (j < end) {
+        let box = &specs[j];
+        if (!absolute((*box).insets)) {
+            let size = preferred_size(box, places[j].bounds);
+            push(&mut children, Child {
+                bounds: p::rect(0.0, 0.0, size.w, size.h), width: (*box).width, height: (*box).height,
+                min_w: (*box).min_w, min_h: (*box).min_h, max_w: (*box).max_w, max_h: (*box).max_h,
+            });
+        }
+        j = next_child(specs, (*box).end, end);
+    }
+    let space = Space { width: width, height: height, spacing: specs[i].spacing,
+        align_x: specs[i].align, align_y: specs[i].justify };
+    let size = rules[slot](&space, &mut children[..]);
+    if (size.w < 0.0 || size.h < 0.0 || !math::is_finite(size.w) || !math::is_finite(size.h)) { abort(); }
+    (size, move children)
+}
+
+// Text fields and button captions center the run inside the padded box.
+// Measure from the box top so that the same rule handles unequal padding.
+fn first_line(box: &BoxSpec, height: f64) -> f64 {
+    let e = (*box).padding;
+    let shift = if ((*box).center_text) {
+        (max(0.0, height - e.top - e.bottom) - (*box).intrinsic_h) * 0.5
+    } else { 0.0 };
+    e.top + shift + (*box).baseline
+}
+
+fn baseline(align: Align) -> bool {
+    match (align) { Align::Baseline => true, _ => false, }
+}
+
+// Natural sizes are independent of the outer constraints. A Fill child
+// contributes its measured size on an unbounded axis.
+fn measure(specs: &[BoxSpec], places: &[Placement], i: usize, reflow: bool,
+    rules: &mut [fn(&Space, &mut [Child]) -> Size]) -> p::Rect {
+    match (specs[i].layout_slot) {
+        Option::Some(slot) => {
+            let width = if (reflow) { Option::Some(content(places[i].bounds, specs[i].padding).w) }
+                else { Option::None };
+            let (size, _) = custom(specs, places, i, width, Option::None, rules, slot);
+            return padded(&specs[i], size.w, size.h);
+        },
+        _ => {},
+    }
+    let flow = specs[i].flow;
+    let end = specs[i].end;
+    let horizontal = row(flow);
+    let @w = 0.0;
+    let @h = 0.0;
+    let @above = 0.0;
+    let @below = 0.0;
+    let @gap = 0.0;
+    let @j = next_child(specs, i + 1, end);
+    while (j < end) {
+        if (!absolute(specs[j].insets)) {
+            let x = axis(&specs[j], true);
+            let y = axis(&specs[j], false);
+            let child = places[j].bounds;
+            let cw = clamp(x, preferred(x, child.w));
+            let ch = clamp(y, preferred(y, child.h));
+            let basis = if (scroll(flow)) { -1.0 } else { specs[j].basis };
+            if (horizontal) {
+                w += gap + if (basis >= 0.0) { clamp(x, basis) } else { cw };
+                h = max(h, ch);
+                if (baseline(specs[i].align) && specs[j].baseline >= 0.0) {
+                    let y = first_line(&specs[j], ch);
+                    above = max(above, y);
+                    below = max(below, ch - y);
+                }
+            } else {
+                w = max(w, cw);
+                if (linear(flow)) {
+                    h += gap + if (basis >= 0.0) { clamp(y, basis) } else { ch };
+                } else {
+                    h = max(h, ch);
+                }
+            }
+            gap = specs[i].spacing;
+        }
+        j = next_child(specs, specs[j].end, end);
+    }
+    padded(&specs[i], w, max(h, above + below))
+}
+
+fn aligned(align: Align, space: f64) -> f64 {
+    let free = max(0.0, space);
+    match (align) { Align::Center => 0.5 * free, Align::End => free, _ => 0.0, }
+}
+
+// Resolve the cross axis, or either axis of an overlaid child.
+fn fit(a: Axis, natural: f64, align: Align, span: f64) -> (f64, f64) {
+    let room = max(0.0, span - max(0.0, a.near) - max(0.0, a.far));
+    let requested = match (a.length) {
+        Length::Fill => room,
+        Length::Fixed(n) => n,
+        Length::Auto => match (align) { Align::Stretch => room, _ => min(natural, room), },
+    };
+    let size = clamp(a, if (a.near >= 0.0 && a.far >= 0.0) { room } else { requested });
+    let start = if (a.near >= 0.0) {
+        a.near
+    } else if (a.far >= 0.0) {
+        span - a.far - size
+    } else {
+        aligned(align, span - size)
+    };
+    (start, size)
+}
+
+struct Track {
+    index: usize;
+    axis: Axis;
+    base: f64;
+    size: f64;
+    weight: f64;
+    violation: f64;
+}
+
+fn track(box: &BoxSpec, index: usize, natural: p::Rect, horizontal: bool, unbounded: bool) -> Track {
+    let a = axis(box, horizontal);
+    let measured = preferred(a, extent(natural, horizontal));
+    let base = if (unbounded) {
+        measured
+    } else if ((*box).basis >= 0.0) {
+        (*box).basis
+    } else {
+        match (a.length) { Length::Fill => 0.0, _ => measured, }
+    };
+    Track { index: index, axis: a, base: base, size: clamp(a, base), weight: 0.0, violation: 0.0 }
+}
+
+fn grow(box: &BoxSpec, a: Axis) -> f64 {
+    if ((*box).grow >= 0.0) { return (*box).grow; }
+    match (a.length) { Length::Fill => 1.0, _ => 0.0, }
+}
+
+fn shrink(box: &BoxSpec, a: Axis) -> f64 {
+    if ((*box).shrink >= 0.0) { return (*box).shrink; }
+    match (a.length) { Length::Fixed(_) => 0.0, _ => 1.0, }
+}
+
+fn total(tracks: &[Track]) -> f64 {
+    let @sum = 0.0;
+    for (t in tracks) { sum += (*t).size; }
+    sum
+}
+
+// Solve the weighted distribution with clamped items. A zero weight
+// freezes an item. Each retry freezes at least one more item.
+fn distribute(specs: &[BoxSpec], tracks: &mut [Track], available: f64) -> void {
+    let growing = total(&*tracks) < available;
+    for (t in &mut tracks[..]) {
+        let box = &specs[(*t).index];
+        if (growing && (*t).base <= (*t).size) {
+            (*t).weight = grow(box, (*t).axis);
+        }
+        if (!growing && (*t).base >= (*t).size) {
+            (*t).weight = shrink(box, (*t).axis) * (*t).base;
+        }
+    }
+    for (round in 0..len(&*tracks)) {
+        let @free = available;
+        let @weight = 0.0;
+        for (t in &tracks[..]) {
+            free -= if ((*t).weight == 0.0) { (*t).size } else { (*t).base };
+            weight += (*t).weight;
+        }
+        if (weight == 0.0) { break; }
+        let @violation = 0.0;
+        for (t in &mut tracks[..]) {
+            if ((*t).weight > 0.0) {
+                let raw = (*t).base + free * ((*t).weight / weight);
+                (*t).size = clamp((*t).axis, raw);
+                (*t).violation = (*t).size - raw;
+                violation += (*t).violation;
+            }
+        }
+        if (violation == 0.0) { break; }
+        // A lower and an upper bound can conflict in the same round.
+        // Freeze only the bounds that oppose the remaining adjustment.
+        for (t in &mut tracks[..]) {
+            if (((*t).violation > 0.0 && violation > 0.0)
+                || ((*t).violation < 0.0 && violation < 0.0)) {
+                (*t).weight = 0.0;
+            }
+        }
+    }
+}
+
+fn placement(bounds: p::Rect, clip: p::Rect) -> Placement {
+    Placement { bounds: bounds, clip: clip, scroll_x: 0.0, max_scroll_x: 0.0, scroll_y: 0.0, max_scroll: 0.0 }
+}
+
+fn place(box: &BoxSpec, @bounds: p::Rect, parent_clip: p::Rect) -> Placement {
+    bounds.x += (*box).offset_x;
+    bounds.y += (*box).offset_y;
+    let clip = if ((*box).clip || scroll((*box).flow)) {
+        intersect(bounds, parent_clip)
+    } else {
+        parent_clip
+    };
+    placement(bounds, clip)
+}
+
+fn scroll_offset(box: &BoxSpec, place: &mut Placement, horizontal: bool, overflow: f64) -> f64 {
+    let limit = max(0.0, overflow);
+    let requested = if (horizontal) { (*box).scroll_x } else { (*box).scroll_y };
+    let offset = min(limit, max(0.0, requested));
+    if (horizontal) {
+        (*place).max_scroll_x = limit;
+        (*place).scroll_x = offset;
+    } else {
+        (*place).max_scroll = limit;
+        (*place).scroll_y = offset;
+    }
+    offset
+}
+
+fn place_children(specs: &[BoxSpec], places: &mut [Placement], i: usize, area: p::Rect,
+    tracks: &mut Array<Track>, children: &[Child]) -> void {
+    let flow = specs[i].flow;
+    let horizontal = row(flow);
+    let clip = places[i].clip;
+    let end = specs[i].end;
+    let align = specs[i].align;
+    let justify = specs[i].justify;
+    let on_line = horizontal && baseline(align);
+    // A two-axis viewport stacks rows vertically. All rows share the
+    // same scroll plane, as wide as the widest in-flow paragraph or row.
+    let both = match (flow) { Flow::ScrollBoth => true, _ => false, };
+    let @cross_span = extent(area, !horizontal);
+    let @line = 0.0;
+    let @child: usize = 0;
+    clear(tracks);
+    let @j = next_child(specs, i + 1, end);
+    while (j < end) {
+        let natural = places[j].bounds;
+        let in_flow = !absolute(specs[j].insets);
+        if (in_flow && len(children) > 0) {
+            let local = children[child].bounds;
+            if (!math::is_finite(local.x) || !math::is_finite(local.y)
+                || !math::is_finite(local.w) || !math::is_finite(local.h)) { abort(); }
+            let size = preferred_size(&specs[j], local);
+            let r = p::rect(area.x + local.x, area.y + local.y, size.w, size.h);
+            places[j] = place(&specs[j], r, clip);
+            child += 1;
+        } else if (in_flow && linear(flow)) {
+            if (both) {
+                let x = axis(&specs[j], true);
+                cross_span = max(cross_span, clamp(x, preferred(x, natural.w)));
+            }
+            if (on_line && specs[j].baseline >= 0.0) {
+                let (_, height) = fit(axis(&specs[j], false), natural.h, align, area.h);
+                line = max(line, first_line(&specs[j], height));
+            }
+            push(tracks, track(&specs[j], j, natural, horizontal, scroll(flow)));
+        } else {
+            let ax = if (horizontal) { justify } else { align };
+            let ay = if (horizontal) { align } else { justify };
+            let (x, w) = fit(axis(&specs[j], true), natural.w, ax, area.w);
+            let (y, h) = fit(axis(&specs[j], false), natural.h, ay, area.h);
+            places[j] = place(&specs[j], p::rect(area.x + x, area.y + y, w, h), clip);
+        }
+        j = next_child(specs, specs[j].end, end);
+    }
+    let count = len(&(*tracks)[..]);
+    if (count == 0) { return; }
+    let gap = specs[i].spacing;
+    let available = extent(area, horizontal) - gap * ((count - 1) as f64);
+    if (!scroll(flow)) {
+        distribute(specs, &mut (*tracks)[..], available);
+    }
+    let remaining = available - total(&(*tracks)[..]);
+    let @cursor = aligned(justify, remaining);
+    if (scroll(flow)) {
+        cursor -= scroll_offset(&specs[i], &mut places[i], horizontal, -remaining);
+    }
+    let cross_offset = if (both) {
+        scroll_offset(&specs[i], &mut places[i], true, cross_span - area.w)
+    } else { 0.0 };
+    for (t in &(*tracks)[..]) {
+        let index = (*t).index;
+        let cross = axis(&specs[index], !horizontal);
+        let natural = extent(places[index].bounds, !horizontal);
+        let (start, size) = fit(cross, natural, align, cross_span);
+        let r = if (horizontal) {
+            let y = if (on_line && specs[index].baseline >= 0.0) {
+                line - first_line(&specs[index], size)
+            } else { start };
+            p::rect(area.x + cursor, area.y + y, (*t).size, size)
+        } else {
+            p::rect(area.x + start - cross_offset, area.y + cursor, size, (*t).size)
+        };
+        places[index] = place(&specs[index], r, clip);
+        cursor += (*t).size + gap;
+    }
+}
+
+fn arrange(specs: &[BoxSpec], places: &mut [Placement], i: usize, tracks: &mut Array<Track>,
+    rules: &mut [fn(&Space, &mut [Child]) -> Size]) -> void {
+    let area = content(places[i].bounds, specs[i].padding);
+    match (specs[i].layout_slot) {
+        Option::Some(slot) => {
+            let (_, items) = custom(specs, &*places, i, Option::Some(area.w), Option::Some(area.h), rules, slot);
+            place_children(specs, places, i, area, tracks, &items[..]);
+        },
+        _ => place_children(specs, places, i, area, tracks, &[]),
+    }
+}
+
+fn solve(specs: &[BoxSpec], viewport: p::Rect, popup: bool,
+    rules: &mut [fn(&Space, &mut [Child]) -> Size]) -> Array<Placement> {
+    let @out = array::<Placement>();
+    if (len(specs) == 0) { return move out; }
+    let reflow = check_tree(specs, len(&*rules));
+    let zero = p::rect(0.0, 0.0, 0.0, 0.0);
+    for (i in 0..len(specs)) {
+        push(&mut out, placement(zero, viewport));
+    }
+    // The first pass assigns widths. Custom flows can need more height
+    // at those widths. Retain the intrinsic widths during the second pass
+    // so a shorter final line cannot change the parent's distribution.
+    let passes: usize = if (reflow) { 2 } else { 1 };
+    let @widths = array::<f64>();
+    let @tracks = array::<Track>();
+    for (pass in 0..passes) {
+        let @i = len(specs);
+        while (i > 0) {
+            i -= 1;
+            if ((i > 0 && fragment(specs[i].flow)) || (i == 0 && !popup)) { continue; }
+            let @size = measure(specs, &out[..], i, pass > 0, &mut *rules);
+            if (pass > 0) { size.w = widths[i]; }
+            out[i].bounds = size;
+        }
+        if (pass == 0 && passes == 2) {
+            for (item in &out[..]) { push(&mut widths, (*item).bounds.w); }
+        }
+        let @bounds = viewport;
+        if (popup) {
+            let size = preferred_size(&specs[0], out[0].bounds);
+            bounds.w = min(viewport.w, size.w);
+            bounds.h = min(viewport.h, size.h);
+            if (specs[0].clip || scroll(specs[0].flow)) { out[0].clip = bounds; }
+        }
+        out[0].bounds = bounds;
+        for (index in 0..len(specs)) {
+            if (index > 0 && fragment(specs[index].flow)) {
+                out[index].clip = out[specs[index].parent as usize].clip;
+            } else if (specs[index].end > index + 1) {
+                arrange(specs, &mut out[..], index, &mut tracks, &mut *rules);
+            }
+        }
+    }
+    move out
+}
+
+export fn layout(specs: &[BoxSpec], viewport: p::Rect) -> Array<Placement> {
+    let @rules = array::<fn(&Space, &mut [Child]) -> Size>();
+    layout_with(specs, viewport, &mut rules[..])
+}
+
+export fn layout_with(specs: &[BoxSpec], viewport: p::Rect,
+    rules: &mut [fn(&Space, &mut [Child]) -> Size]) -> Array<Placement> {
+    solve(specs, viewport, false, rules)
+}
+
+export fn popup_layout(specs: &[BoxSpec], root: usize, viewport: p::Rect) -> Array<Placement> {
+    let @rules = array::<fn(&Space, &mut [Child]) -> Size>();
+    popup_layout_with(specs, root, viewport, &mut rules[..])
+}
+
+export fn popup_layout_with(specs: &[BoxSpec], root: usize, viewport: p::Rect,
+    rules: &mut [fn(&Space, &mut [Child]) -> Size]) -> Array<Placement> {
+    // Rebase only this subtree. The anchor and its clips do not constrain
+    // the popup. The caller positions the result after measuring it.
+    let end = specs[root].end;
+    if (end <= root || end > len(specs)) { abort(); }
+    let @local = array::<BoxSpec>();
+    for (i in root..end) {
+        let @item = specs[i];
+        if (item.end <= i || item.end > end) { abort(); }
+        item.parent = if (i == root) { -1 } else { item.parent - (root as i64) };
+        item.end -= root;
+        push(&mut local, item);
+    }
+    solve(&local[..], viewport, true, rules)
+}

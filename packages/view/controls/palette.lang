@@ -1,0 +1,369 @@
+import view;
+import view/platform as p;
+import /collections as c;
+import ./swatch_paint as paint_tile;
+
+export struct Swatch { id: i64; color: u32; }
+
+export fn swatches() -> Array<Swatch> {
+    let colors: Array<u32> = [
+        0xff3453ad, 0xff5574e7, 0xff89a5fa, 0xffbacdff,
+        0xff6147ad, 0xff8c6cdc, 0xffbc9aee, 0xffe0c6fa,
+        0xffa93971, 0xffd95c87, 0xfff08eaa, 0xffffc2ce,
+        0xffc05937, 0xffe87b4c, 0xfff4aa70, 0xffffd7a2,
+        0xff216758, 0xff359985, 0xff63c8ac, 0xffa9e7ce,
+        0xff1c6285, 0xff358eb9, 0xff70bfdc, 0xffb6e8f8,
+    ];
+    let @items = array::<Swatch>();
+    for (i in 0..len(&colors[..])) {
+        push(&mut items, Swatch { id: (i + 1) as i64, color: colors[i] });
+    }
+    move items
+}
+
+// Move the source to the target's old position and keep other items in order.
+export fn reorder(items: &mut Array<Swatch>, source: i64, target: i64) -> bool {
+    if (source == target) { return false; }
+    let count = len(&(*items)[..]);
+    let @from = count;
+    let @to = count;
+    for (i in 0..count) {
+        if ((*items)[i].id == source) { from = i; }
+        if ((*items)[i].id == target) { to = i; }
+    }
+    if (from == count || to == count) { return false; }
+    let item = (*items)[from];
+    while (from != to) {
+        let next = if (from < to) { from + 1 } else { from - 1 };
+        (*items)[from] = (*items)[next];
+        from = next;
+    }
+    (*items)[to] = item;
+    true
+}
+
+struct Drag {
+    source: i64;
+    fill: u32;
+    fraction_x: f64;
+    fraction_y: f64;
+    start_x: f64;
+    start_y: f64;
+    x: f64;
+    y: f64;
+    moved: bool;
+    target: Option<i64>;
+}
+
+struct Palette {
+    selection: Option<i64>;
+    drag: Option<Drag>;
+}
+
+fn rows(count: usize, columns: usize) -> usize {
+    if (count == 0) { 0 } else { 1 + (count - 1) / columns }
+}
+
+export fn palette<M>(items: &[Swatch], columns: usize) -> Custom<M> {
+    build(items, columns, Option::None)
+}
+
+export fn selected_palette<M>(items: &[Swatch], columns: usize, selected: i64) -> Custom<M> {
+    build(items, columns, Option::Some(selected))
+}
+
+// The header owns the column count and optional selection. Each remaining
+// pair stores one stable ID and its ARGB color.
+fn build<M>(items: &[Swatch], columns: usize, selected: Option<i64>) -> Custom<M> {
+    if (columns == 0 || columns > 0x7fffffffffffffff) { abort(); }
+    let @seen = c::set::<i64>();
+    let @data = match (selected) {
+        Option::Some(key) => [columns as i64, 1, key],
+        Option::None => [columns as i64, 0, 0],
+    };
+    for (item in items) {
+        if (!c::set_insert(&mut seen, (*item).id)) { abort(); }
+        push(&mut data, (*item).id);
+        push(&mut data, (*item).color as i64);
+    }
+    let state = Palette { selection: retained(selected, &data[..]), drag: Option::None };
+    let height = 96.0 * (rows(len(items), columns) as f64);
+    custom::<M>(0x7377617463686573, "Color palette", boxed(move state), move data)
+        .regions(tile_regions).width(layout::Length::Fill).height(height)
+}
+
+fn count(data: &[i64]) -> usize { (len(data) - 3) / 2 }
+fn id(data: &[i64], i: usize) -> i64 { data[3 + 2 * i] }
+fn swatch_color(data: &[i64], i: usize) -> u32 { data[4 + 2 * i] as u32 }
+
+fn find(data: &[i64], key: i64) -> Option<usize> {
+    for (i in 0..count(data)) {
+        if (id(data, i) == key) { return Option::Some(i); }
+    }
+    Option::None
+}
+
+struct Grid {
+    bounds: p::Rect;
+    visible: p::Rect;
+    columns: usize;
+    first: usize;
+    limit: usize;
+    dx: f64;
+    dy: f64;
+    gap: f64;
+}
+
+fn min(x: f64, y: f64) -> f64 { if (x < y) { x } else { y } }
+
+fn grid(bounds: p::Rect, clip: p::Rect, data: &[i64]) -> Option<Grid> {
+    let columns = data[0] as usize;
+    let n = rows(count(data), columns);
+    let visible = layout::intersect(bounds, clip);
+    if (n == 0 || visible.w <= 0.0 || visible.h <= 0.0) { return Option::None; }
+    let dx = bounds.w / (columns as f64);
+    let dy = bounds.h / (n as f64);
+    if (dx <= 0.0 || dy <= 0.0) { return Option::None; }
+    let first = ((visible.y - bounds.y) / dy) as usize;
+    let beyond = ((visible.y + visible.h - bounds.y) / dy) as usize + 1;
+    let limit = if (beyond < n) { beyond * columns } else { count(data) };
+    Option::Some(Grid { bounds: bounds, visible: visible, columns: columns,
+        first: first * columns, limit: limit, dx: dx, dy: dy,
+        gap: min(6.0, min(dx, dy) * 0.08) })
+}
+
+fn cell(g: Grid, index: usize) -> p::Rect {
+    p::rect(g.bounds.x + ((index % g.columns) as f64) * g.dx + g.gap,
+        g.bounds.y + ((index / g.columns) as f64) * g.dy + g.gap,
+        g.dx - 2.0 * g.gap, g.dy - 2.0 * g.gap)
+}
+
+gen visible_cells(g: Grid) -> (usize, p::Rect) {
+    for (i in g.first..g.limit) {
+        let bounds = cell(g, i);
+        let area = layout::intersect(bounds, g.visible);
+        if (area.w > 0.0 && area.h > 0.0) { yield (i, bounds); }
+    }
+}
+
+fn tile_regions(bounds: p::Rect, clip: p::Rect, data: &[i64]) -> Array<Region> {
+    let @out = array::<Region>();
+    let g = match (grid(bounds, clip, data)) {
+        Option::Some(g) => g, _ => { return move out; },
+    };
+    let @cells = visible_cells(g);
+    for ((i, r) in &mut cells) {
+        let name = paint_tile::rgb(swatch_color(data, i));
+        push(&mut out, region(id(data, i), r, paint_tile::tile_radius()).named(&name[..]));
+    }
+    move out
+}
+
+fn retained(item: Option<i64>, data: &[i64]) -> Option<i64> {
+    match (item) {
+        Option::Some(key) => match (find(data, key)) {
+            Option::Some(_) => item,
+            _ => Option::None,
+        },
+        _ => Option::None,
+    }
+}
+
+fn refresh(state: &mut Palette, data: &[i64]) -> void {
+    let current = if (data[1] != 0) { Option::Some(data[2]) } else { (*state).selection };
+    (*state).selection = retained(current, data);
+    (*state).drag = match ((*state).drag) {
+        Option::Some(@drag) => match (find(data, drag.source)) {
+            Option::Some(i) => {
+                drag.fill = swatch_color(data, i);
+                drag.target = retained(drag.target, data);
+                Option::Some(drag)
+            },
+            _ => Option::None,
+        },
+        _ => Option::None,
+    };
+}
+
+fn selected(state: &Palette, data: &[i64]) -> usize {
+    match ((*state).selection) {
+        Option::Some(item) => match (find(data, item)) { Option::Some(i) => i, _ => 0, },
+        _ => 0,
+    }
+}
+
+fn navigate(i: usize, n: usize, columns: usize, key: i32) -> usize {
+    if (key == 5 && i > 0) { return i - 1; }
+    if (key == 6 && i + 1 < n) { return i + 1; }
+    if (key == 7 && i >= columns) { return i - columns; }
+    if (key == 8 && i + columns < n) { return i + columns; }
+    if (key == 9) { return 0; }
+    if (key == 10) { return n - 1; }
+    i
+}
+
+fn keyboard(state: &mut Palette, data: &[i64], input: p::Input) -> Reply {
+    let @reply = idle();
+    if (input.key == 4) {
+        (*state).drag = Option::None;
+        reply.redraw = true;
+    } else if (input.key >= 5 && input.key <= 10 && count(data) > 0) {
+        (*state).drag = Option::None;
+        let i = selected(&*state, data);
+        let next = navigate(i, count(data), data[0] as usize, input.key);
+        if ((input.mods & 1) != 0 && i != next) {
+            (*state).selection = Option::Some(id(data, i));
+            reply.signal = Option::Some(Signal::Reorder(id(data, i), id(data, next)));
+        } else {
+            (*state).selection = Option::Some(id(data, next));
+        }
+        reply.redraw = true;
+    }
+    move reply
+}
+
+// The display can still show the previous order. Use the pointer only to
+// locate the grab point in a cell. The committed region supplies the ID.
+fn grab(distance: f64, pitch: f64, gap: f64) -> f64 {
+    let cell = (distance / pitch) as usize;
+    let local = distance - (cell as f64) * pitch;
+    let fraction = (local - gap) / (pitch - 2.0 * gap);
+    if (fraction >= 0.0 && fraction <= 1.0) { fraction } else { 0.5 }
+}
+
+fn start_drag(event: &Interaction, data: &[i64]) -> Option<Drag> {
+    let key = match ((*event).region) { Option::Some(key) => key, _ => { return Option::None; }, };
+    let i = match (find(data, key)) { Option::Some(i) => i, _ => { return Option::None; }, };
+    let bounds = (*event).bounds;
+    let g = match (grid(bounds, bounds, data)) {
+        Option::Some(g) => g, _ => { return Option::None; },
+    };
+    let input = (*event).input;
+    Option::Some(Drag { source: key, fill: swatch_color(data, i),
+        fraction_x: grab(input.x - bounds.x, g.dx, g.gap),
+        fraction_y: grab(input.y - bounds.y, g.dy, g.gap),
+        start_x: input.x, start_y: input.y, x: input.x, y: input.y,
+        moved: false, target: Option::Some(key) })
+}
+
+fn track(@drag: Drag, event: &Interaction, data: &[i64]) -> Drag {
+    drag.x = (*event).input.x;
+    drag.y = (*event).input.y;
+    let dx = drag.x - drag.start_x;
+    let dy = drag.y - drag.start_y;
+    drag.moved = drag.moved || dx * dx + dy * dy >= 16.0;
+    drag.target = retained((*event).region, data);
+    drag
+}
+
+impl interact(state: &mut Palette, event: &Interaction, data: &[i64]) -> Reply {
+    let @reply = idle();
+    let input = (*event).input;
+    match ((*event).phase) {
+        Phase::Mount => {},
+        Phase::Refresh => refresh(state, data),
+        Phase::Down => {
+            (*state).drag = start_drag(event, data);
+            match ((*state).drag) {
+                Option::Some(_) => {
+                    reply.capture = Capture::Drag;
+                    reply.focus = true;
+                    reply.redraw = true;
+                },
+                _ => {},
+            }
+        },
+        Phase::Move => match ((*state).drag) {
+            Option::Some(drag) => {
+                (*state).drag = Option::Some(track(drag, event, data));
+                reply.redraw = true;
+            },
+            _ => {},
+        },
+        Phase::Up => match ((*state).drag) {
+            Option::Some(active) => {
+                let drag = track(active, event, data);
+                (*state).drag = Option::None;
+                reply.redraw = true;
+                match (drag.target) {
+                    Option::Some(target) => {
+                        if (drag.moved && target != drag.source) {
+                            (*state).selection = Option::Some(drag.source);
+                            reply.signal = Option::Some(Signal::Reorder(drag.source, target));
+                        }
+                        if (!drag.moved && target == drag.source) {
+                            (*state).selection = Option::Some(target);
+                            reply.signal = Option::Some(Signal::Value(target));
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        },
+        Phase::Cancel => {
+            (*state).drag = Option::None;
+            reply.redraw = true;
+        },
+        Phase::Activate => {
+            if (count(data) == 0) { return move reply; }
+            let item = match ((*event).region) {
+                Option::Some(key) => match (find(data, key)) {
+                    Option::Some(_) => key, _ => { return move reply; },
+                },
+                Option::None => id(data, selected(&*state, data)),
+            };
+            (*state).drag = Option::None;
+            (*state).selection = Option::Some(item);
+            reply.signal = Option::Some(Signal::Value(item));
+            reply.redraw = true;
+        },
+        Phase::Key => { return keyboard(state, data, input); },
+        Phase::Tick => {},
+    }
+    move reply
+}
+
+fn matches_id(item: Option<i64>, key: i64) -> bool {
+    match (item) { Option::Some(value) => value == key, _ => false, }
+}
+
+impl draw_widget(state: &mut Palette, drawing: &Drawing, data: &[i64], scene: &mut p::Scene) {
+    let g = match (grid((*drawing).bounds, (*drawing).clip, data)) {
+        Option::Some(g) => g, _ => { return; },
+    };
+    let ring = match ((*state).drag) {
+        Option::Some(drag) => drag.target,
+        _ => if ((*drawing).focused) {
+            match ((*state).selection) { Option::None => Option::Some(id(data, 0)), value => value, }
+        } else { Option::None },
+    };
+    let preview = match ((*state).drag) {
+        Option::Some(drag) => if (drag.moved) { Option::Some(drag) } else { Option::None },
+        _ => Option::None,
+    };
+    let @cells = visible_cells(g);
+    for ((i, bounds) in &mut cells) {
+        let item = id(data, i);
+        let mark = paint_tile::Mark {
+            selected: matches_id((*state).selection, item),
+            ring: matches_id(ring, item),
+            lifted: match (preview) { Option::Some(drag) => drag.source == item, _ => false, },
+        };
+        paint_tile::tile(scene, bounds, swatch_color(data, i), &(*drawing).theme, mark);
+    }
+    // Keep the preview under the pointer even when a scroll moves the
+    // original tile out of view or a refresh changes its index.
+    match (preview) {
+        Option::Some(drag) => {
+            let @r = cell(g, 0);
+            r.x = drag.x - drag.fraction_x * r.w;
+            r.y = drag.y - drag.fraction_y * r.h;
+            push(&mut (*scene).commands, p::draw(4, g.bounds, 0));
+            let mark = paint_tile::Mark { selected: false, ring: false, lifted: false };
+            paint_tile::tile(scene, r, drag.fill, &(*drawing).theme, mark);
+            push(&mut (*scene).commands, p::draw(5, g.bounds, 0));
+        },
+        _ => {},
+    }
+}

@@ -1,0 +1,2 @@
+export enum BuildError { DuplicateKey(i64), InvalidTree, Exhausted }
+export enum RunError { Platform, View(BuildError), DuplicateWindow(u64), DuplicateSubscription(i64), InvalidPeriod(i64) }

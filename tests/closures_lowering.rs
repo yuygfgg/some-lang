@@ -60,6 +60,59 @@ fn is_i64(types: &TypeInterner, id: TypeId) -> bool {
 }
 
 #[test]
+fn named_functions_share_code_and_keep_separate_construction_sites() {
+    let program = finalized(
+        r#"
+        fn add(n: i64) -> i64 { n + 1 }
+        fn first() -> fn(i64) -> i64 { add }
+        fn second() -> fn(i64) -> i64 { add }
+        fn main() -> void {
+            let a = first();
+            let b = second();
+            if (a(1) != 2 || b(3) != 4) { abort(); }
+        }
+        "#,
+    );
+    let construction = |function| {
+        program
+            .body(function)
+            .iter_blocks()
+            .flat_map(|(_, block)| &block.operations)
+            .find_map(|op| match &op.kind {
+                OperationKind::Construct {
+                    kind: AggregateKind::ClosureEnvironment { body },
+                    fields,
+                    ..
+                } if fields.is_empty() => Some((*body, op.source.primary)),
+                _ => None,
+            })
+            .expect("empty function environment")
+    };
+    let (left, first) = construction("first");
+    let (right, second) = construction("second");
+    assert_eq!(left, right);
+    assert_ne!(first, second);
+    assert_eq!(program.closures().len(), 1);
+}
+
+#[test]
+fn different_instantiations_keep_their_own_function_signatures() {
+    let program = finalized(
+        r#"
+        fn id<T>(value: T) -> T { move value }
+        fn main() -> void {
+            let number = id::<i64>;
+            let flag = id::<bool>;
+            if (number(17) != 17 || !flag(true)) { abort(); }
+        }
+        "#,
+    );
+    let adapters = program.closures();
+    assert_eq!(adapters.len(), 2);
+    assert_ne!(adapters[0].signature, adapters[1].signature);
+}
+
+#[test]
 fn implicit_capture_builds_environment_and_callable_call() {
     let finalized = finalized(
         "fn main() -> void {\n\

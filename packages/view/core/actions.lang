@@ -1,0 +1,83 @@
+import /mem as mem;
+import /string as str;
+import ./widget as w;
+
+// A map owns one converter for a contiguous range of child actions. It adds
+// no layout node and never duplicates either a message or the converter.
+export struct Binding<M> {
+    count: usize;
+    emit: fn(usize, w::Signal) -> Option<M>;
+}
+
+export fn once<M>(message: M) -> Binding<M> {
+    Binding { count: 1, emit: |index, signal| with (pending = Option::Some(move message)) {
+        match (move signal) {
+            w::Signal::Press => mem::take(&mut pending),
+            _ => Option::None,
+        }
+    } }
+}
+
+export fn edit<M>(f: fn(str::String) -> M, submit: Option<M>) -> Binding<M> {
+    Binding { count: 1, emit: |index, signal| with (send = move f, pending = move submit) {
+        match (move signal) {
+            w::Signal::Input(value) => Option::Some(send(move value)),
+            w::Signal::Press => mem::take(&mut pending),
+            _ => Option::None,
+        }
+    } }
+}
+
+export fn listen<M>(f: fn(w::Signal) -> M) -> Binding<M> {
+    Binding { count: 1, emit: |index, signal| with (send = move f) Option::Some(send(move signal)) }
+}
+
+export fn dispatch<M>(bindings: &mut [Binding<M>], @index: usize, signal: w::Signal) -> Option<M> {
+    for (i in 0..len(&bindings[..])) {
+        let count = bindings[i].count;
+        if (index < count) { return bindings[i].emit(index, move signal); }
+        index -= count;
+    }
+    Option::None
+}
+
+export fn map_actions<A, B>(bindings: Array<Binding<A>>, f: fn(A) -> B) -> Array<Binding<B>> {
+    let @count: usize = 0;
+    for (b in &bindings[..]) { count += (*b).count; }
+    if (count == 0) { return array(); }
+    [Binding { count: count, emit: |index, signal| with (items = move bindings, convert = move f) {
+        match (dispatch(&mut items[..], index, move signal)) {
+            Option::Some(message) => Option::Some(convert(move message)),
+            Option::None => Option::None,
+        }
+    } }]
+}
+
+export fn scroll<M>(f: fn(f64) -> M, horizontal: bool) -> Binding<M> {
+    Binding { count: 1, emit: |index, signal| with (send = move f, across = horizontal) {
+        match (move signal) {
+            w::Signal::Scroll(offset) => Option::Some(send(offset)),
+            w::Signal::ScrollXY(x, y) => Option::Some(send(if (across) { x } else { y })),
+            _ => Option::None,
+        }
+    } }
+}
+
+export fn scroll_xy<M>(f: fn(f64, f64) -> M) -> Binding<M> {
+    Binding { count: 1, emit: |index, signal| with (send = move f) {
+        match (move signal) {
+            w::Signal::Scroll(y) => Option::Some(send(0.0, y)),
+            w::Signal::ScrollXY(x, y) => Option::Some(send(x, y)),
+            _ => Option::None,
+        }
+    } }
+}
+
+export fn page<M>(f: fn(i64) -> M) -> Binding<M> {
+    Binding { count: 1, emit: |index, signal| with (send = move f) {
+        match (move signal) {
+            w::Signal::Value(key) => Option::Some(send(key)),
+            _ => Option::None,
+        }
+    } }
+}

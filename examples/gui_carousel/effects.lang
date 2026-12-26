@@ -1,0 +1,91 @@
+import /num as num;
+import /unwrap;
+import view;
+import view/controls/forms as forms;
+import view/effects as fx;
+import view/qt as qt;
+import ./gallery as gallery;
+import ./prints as prints;
+
+export struct Model { kernel: i64; radius: i64; gradient: bool; picture: i64; }
+export enum Change { Kernel(i64), Radius(i64), Gradient, Picture }
+
+fn boot() -> Model { Model { kernel: 0, radius: 24, gradient: true, picture: 2 } }
+
+fn update(m: &mut Model, change: Change) -> void {
+    match (change) {
+        Change::Kernel(k) => { (*m).kernel = k; },
+        Change::Radius(n) => { (*m).radius = n; },
+        Change::Gradient => { (*m).gradient = !(*m).gradient; },
+        Change::Picture => { (*m).picture = (*m).picture % 3 + 1; },
+    }
+}
+
+// Favor samples near the two ends of the interval. The two passes
+// produce four displaced copies of high-contrast features.
+fn split(d: f64) -> f64 { d * d * d * d }
+fn fade(x: f64, y: f64) -> f64 { x * x * (3.0 - 2.0 * x) }
+
+fn effect(m: &Model) -> fx::Effect {
+    let r = (*m).radius as f64;
+    let kernel = match ((*m).kernel) {
+        0 => fx::gaussian(r / 3.0),
+        1 => fx::box_blur(r),
+        2 => fx::triangle(r),
+        _ => fx::separable(r, split),
+    };
+    if ((*m).gradient) { (move kernel).mask(fade) } else { move kernel }
+}
+
+fn choice(m: &Model, id: i64, name: &[u8]) -> View<Change> {
+    let b = button(name).on_press(Change::Kernel(id)).height(36).rounded(18);
+    if (id == (*m).kernel) { (move b).into_view() } else { (move b).style(secondary).into_view() }
+}
+
+fn adjust_radius(event: Signal) -> Change {
+    match (move event) { Signal::Value(value) => Change::Radius(value), _ => abort(), }
+}
+
+fn preview(m: &Model) -> View<Change> {
+    let id = (*m).picture;
+    let left = layout::Edges { left: 24.0, bottom: 20.0, top: -1.0, right: -1.0 };
+    let right = layout::Edges { right: 24.0, bottom: 22.0, top: -1.0, left: -1.0 };
+    stack([
+        canvas(|d, s| prints::landscape(id, d, move s)).width(layout::Length::Fill)
+            .height(layout::Length::Fill).filter(effect(m)).into_view(),
+        text("").width(layout::Length::Fill).height(layout::Length::Fill)
+            .fill(0xc00a1725).mask(|x, y| y * y * y * y).into_view(),
+        text(gallery::print_title(id)).insets(left).size(36).bold().foreground(0xfffffdf4).into_view(),
+        button("Next print").on_press(Change::Picture).style(secondary)
+            .backdrop_filter(fx::gaussian(5.0)).fill(0xcafffdf4).rounded(19)
+            .height(38).insets(right).into_view(),
+    ]).width(layout::Length::Fill).height(layout::Length::Fill).rounded(22).clip().into_view()
+}
+
+fn screen(m: &Model) -> View<Change> {
+    let value = num::format_radix((*m).radius as usize, 10).unwrap();
+    column([
+        row([
+            text("Frost").size(28).bold().width(layout::Length::Fill).into_view(),
+            choice(m, 0, "Gaussian"), choice(m, 1, "Box"),
+            choice(m, 2, "Triangle"), choice(m, 3, "Split"),
+        ]).align_y(layout::Align::Center).spacing(8).width(layout::Length::Fill).into_view(),
+        preview(m),
+        row([
+            text("Radius").bold().into_view(),
+            forms::slider("Radius", 1, 36, (*m).radius, 1).on_action(adjust_radius).into_view(),
+            text(&value[..]).bold().width(32).into_view(),
+            forms::switch("Gradient", (*m).gradient).on_press(Change::Gradient).into_view(),
+        ]).align_y(layout::Align::Center).spacing(16).width(layout::Length::Fill).into_view(),
+    ]).spacing(18).padding(24).into_view()
+}
+
+export fn app() -> Application<Model, Change, void> {
+    application(boot, update, screen).title("Frost").window_theme(gallery::colors())
+        .size(860, 580).min_size(560, 380)
+}
+
+fn main() -> void {
+    let window = qt::backend();
+    app().run(&window).unwrap();
+}

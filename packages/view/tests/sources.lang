@@ -1,0 +1,45 @@
+import view;
+import view/headless as h;
+import view/platform as p;
+import /unwrap;
+
+fn boot() -> i64 { 0 }
+fn screen(n: &i64) -> View<i64> { text("Sources").into_view() }
+fn update(n: &mut i64, digit: i64) -> void { *n = *n * 10 + digit; }
+fn one(now: u64) -> i64 { 1 }
+fn two(now: u64) -> i64 { 2 }
+fn three(now: u64) -> i64 { 3 }
+
+fn schedule(n: &i64) -> Array<Subscription<i64>> {
+    if (*n == 0) { return [every(10, 100, one), every(20, 100, two), every(30, 200, three)]; }
+    // Cancel the second timer before it can fire. Keep both other deadlines.
+    if (*n == 1) { return [every(30, 200, three), every(10, 100, one)]; }
+    // A new callback for the same timer takes effect on its due tick.
+    if (*n == 13) { return [no_subscription(), every(10, 100, two)]; }
+    []
+}
+
+fn must_not_start(cancel: &Cancellation) -> Option<i64> { abort() }
+fn duplicate(n: &i64) -> Array<Subscription<i64>> {
+    [watch(0, must_not_start), every(0, 100, one)]
+}
+
+fn invalid(n: &i64) -> Array<Subscription<i64>> { [Subscription::Timer(-1, 0, two)] }
+
+fn main() -> void {
+    let @close = p::event(13);
+    close.input.time_ms = 501;
+    let b = h::backend([move close]);
+    let n = application(boot, update, screen).subscriptions(schedule).run_model(&b).unwrap();
+    if (n != 132 || h::stats(&b).ticks != 2) { abort(); }
+    let other = h::backend([]);
+    match (application(boot, update, screen).subscriptions(duplicate).run(&other)) {
+        Result::Err(RunError::DuplicateSubscription(0)) => {},
+        _ => abort(),
+    }
+    let bad = h::backend([]);
+    match (application(boot, update, screen).subscriptions(invalid).run(&bad)) {
+        Result::Err(RunError::InvalidPeriod(-1)) => {},
+        _ => abort(),
+    }
+}

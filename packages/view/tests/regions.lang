@@ -1,0 +1,133 @@
+import /bytes as bytes;
+import /unwrap;
+import view;
+import view/platform as p;
+import view/headless as h;
+
+struct Strip { pressed: Option<i64>; }
+
+fn tiles(r: p::Rect, clip: p::Rect, data: &[i64]) -> Array<Region> {
+    let a = p::rect(r.x + 10.0, r.y + 5.0, 60.0, 30.0);
+    let b = p::rect(r.x + r.w - 70.0, r.y + 5.0, 60.0, 30.0);
+    [region(data[0], a, 10.0).named("Left"), region(data[1], b, 10.0).named("Right")]
+}
+
+impl draw_widget(w: &mut Strip, d: &Drawing, data: &[i64], scene: &mut p::Scene) {
+    for (area in tiles((*d).bounds, (*d).clip, data)) {
+        let @tile = p::draw(1, area.bounds, (*d).theme.accent);
+        tile.radius = area.radius;
+        push(&mut (*scene).commands, tile);
+    }
+}
+
+impl interact(w: &mut Strip, e: &Interaction, data: &[i64]) -> Reply {
+    let @reply = idle();
+    match ((*e).phase) {
+        Phase::Mount => { reply.size = Option::Some(layout::Size { w: 180.0, h: 40.0 }); },
+        Phase::Key => { reply.size = Option::Some(layout::Size { w: 240.0, h: 40.0 }); },
+        Phase::Down => {
+            reply.focus = true;
+            reply.capture = Capture::Click;
+            (*w).pressed = (*e).region;
+        },
+        Phase::Up => {
+            match (((*w).pressed, (*e).region)) {
+                (Option::Some(a), Option::Some(b)) => {
+                    if (a == b) { reply.signal = Option::Some(Signal::Value(a)); }
+                },
+                _ => {},
+            }
+            (*w).pressed = Option::None;
+        },
+        Phase::Cancel => { (*w).pressed = Option::None; },
+        Phase::Activate => match ((*e).region) {
+            Option::Some(key) => { reply.signal = Option::Some(Signal::Value(key)); },
+            _ => {},
+        },
+        _ => {},
+    }
+    move reply
+}
+
+fn action(s: Signal) -> i64 {
+    match (move s) { Signal::Value(key) => key, _ => abort(), }
+}
+
+fn strip(right: i64) -> View<i64> {
+    let left = if (right == 7) { 9 } else { 7 };
+    custom(1, "Strip", boxed(Strip { pressed: Option::None }), [left, right])
+        .regions(tiles).on_action(action).into_view()
+}
+
+enum Case { Tiles, Popup, Duplicate }
+struct Model { example: Case; hits: i64; }
+
+fn record(m: &mut Model, value: i64) -> void { (*m).hits = (*m).hits * 10 + value; }
+
+fn screen(m: &Model) -> View<i64> {
+    match ((*m).example) {
+        Case::Tiles => {
+            let under = button("Under").on_press(1).width(300).height(180).into_view();
+            let top = strip(if ((*m).hits == 9) { 7 } else { 9 });
+            stack([move under, move top]).into_view()
+        },
+        Case::Popup => {
+            let body = button("Pick").on_press(2).width(96).height(36).into_view();
+            popover(strip(9), move body).anchor_region(9).on_dismiss(3).into_view()
+        },
+        Case::Duplicate => custom(1, "Duplicate", boxed(Strip { pressed: Option::None }), [7, 7])
+            .regions(tiles).on_action(action).into_view(),
+    }
+}
+
+fn exercise(example: Case, script: Array<p::Event>) -> (i64, p::Scene) {
+    let backend = h::backend(move script);
+    let result = application(|| with (which = example) Model { example: which, hits: 0 }, record, screen)
+        .size(300, 180).run_model(&backend);
+    let hits = match ((example, result)) {
+        (Case::Duplicate, Result::Err(RunError::View(BuildError::DuplicateKey(7)))) => {
+            if (h::stats(&backend).submitted != 0) { abort(); }
+            -1
+        },
+        (_, Result::Ok(model)) => model.hits,
+        _ => abort(),
+    };
+    (hits, h::last_scene(&backend))
+}
+
+fn item(scene: &p::Scene, name: &[u8]) -> p::Semantic {
+    for (n in &(*scene).nodes[..]) {
+        let i = (*n).offset;
+        if (bytes::equal(&(*scene).bytes[i..i + (*n).length], name)) { return *n; }
+    }
+    abort()
+}
+
+fn main() -> void {
+    let (_, before) = exercise(Case::Tiles, []);
+    let nine = item(&before, "Right");
+    if (nine.rect.x != 110.0 || nine.role != 2) { abort(); }
+
+    // The same accessibility handle selects the same key after reordering.
+    let @press = p::event(17);
+    press.input.target = nine.id;
+    let (hits, _) = exercise(Case::Tiles, [
+        h::pointer(4, 130.0, 20.0), h::pointer(5, 130.0, 20.0), move press,
+    ]);
+    if (hits != 99) { abort(); }
+
+    // Gaps and rounded corners pass through. Releasing on a different key
+    // cancels the click. A local size request moves the second target.
+    let (result, after) = exercise(Case::Tiles, [
+        h::pointer(4, 80.0, 20.0), h::pointer(5, 80.0, 20.0),
+        h::pointer(4, 10.0, 5.0), h::pointer(5, 10.0, 5.0),
+        h::pointer(4, 30.0, 20.0), h::pointer(5, 120.0, 20.0),
+        h::key(7, 6, 0), h::pointer(4, 190.0, 20.0), h::pointer(5, 190.0, 20.0),
+    ]);
+    if (result != 119 || item(&after, "Right").rect.x != 170.0) { abort(); }
+
+    let (picked, _) = exercise(Case::Popup, [h::pointer(4, 150.0, 52.0), h::pointer(5, 150.0, 52.0)]);
+    if (picked != 2) { abort(); }
+    let (rejected, _) = exercise(Case::Duplicate, []);
+    if (rejected != -1) { abort(); }
+}

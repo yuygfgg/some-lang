@@ -1,0 +1,67 @@
+import /env as env;
+import view;
+import view/qt as qt;
+import view/qt/driver as driver;
+import ../archive as a;
+
+fn capture(index: usize) -> void {
+    let files = env::args();
+    if (index < len(&files[..]) && !driver::capture(&files[index][..])) { abort(); }
+}
+
+enum Step { First, Scroll, Down, Up, Select, Dark, Narrow, Done }
+
+fn observe(step: &mut Step, m: &a::Model, e: &platform::Event) -> Option<a::Msg> {
+    let input = (*e).input;
+    if (input.kind == 1) { return Option::Some(a::Msg::Viewport(input.width, input.height, false)); }
+    if (input.kind != 16) { return a::observe(m, e); }
+    // Each step acts on a presented frame. The first command also lets
+    // any initial resize finish before Qt delivers the wheel event.
+    match (*step) {
+        Step::First => {
+            *step = Step::Scroll;
+            return Option::Some(a::Msg::First);
+        },
+        Step::Scroll => {
+            capture(0);
+            *step = Step::Down;
+            if (!driver::wheel(138.0, 164.0, 3519956)) { abort(); }
+        },
+        Step::Down => {
+            *step = Step::Up;
+            if ((*m).offset != 3519956.0 || !driver::pointer(4, 138.0, 164.0)) { abort(); }
+        },
+        Step::Up => {
+            *step = Step::Select;
+            if (!driver::pointer(5, 138.0, 164.0)) { abort(); }
+        },
+        Step::Select => {
+            if ((*m).selected != 80000) { abort(); }
+            *step = Step::Dark;
+            return Option::Some(a::Msg::Appearance(true));
+        },
+        Step::Dark => {
+            capture(1);
+            *step = Step::Narrow;
+            if (!driver::resize(400, 390)) { abort(); }
+        },
+        Step::Narrow => {
+            capture(2);
+            *step = Step::Done;
+            if (!driver::close()) { abort(); }
+        },
+        Step::Done => {},
+    }
+    Option::None
+}
+
+fn main() -> void {
+    let backend = qt::backend();
+    let app = a::app().on_event(|m, e| with (step = Step::First) observe(&mut step, m, e));
+    match (run_model(move app, &backend)) {
+        Result::Ok(m) => {
+            if (m.selected != 80000 || m.offset != 3519956.0 || m.width != 400.0 || !m.dark) { abort(); }
+        },
+        Result::Err(_) => abort(),
+    }
+}

@@ -1,0 +1,91 @@
+import view/platform as p;
+import view/qt as qt;
+
+extern "C" fn some_media_open(
+    previous: u64, path: &[u8], gain: f64, muted: bool
+) -> u64 no_park no_affinity;
+extern "C" fn some_media_play(id: u64) -> bool no_park no_affinity;
+extern "C" fn some_media_pause(id: u64) -> bool no_park no_affinity;
+extern "C" fn some_media_stop(id: u64) -> bool no_park no_affinity;
+extern "C" fn some_media_seek(id: u64, position_ms: i64) -> bool no_park no_affinity;
+extern "C" fn some_media_volume(id: u64, gain: f64) -> bool no_park no_affinity;
+extern "C" fn some_media_mute(id: u64, muted: bool) -> bool no_park no_affinity;
+extern "C" fn some_media_close(id: u64) -> bool no_park no_affinity;
+
+// The model owns the session. Only the stream ID enters a view or a scene.
+export struct Session { private id: u64; private gain: f64; private muted: bool; }
+
+export enum Status {
+    Loading, Ready, Playing, Paused, Stopped, Position, Ended, Failed, FirstFrame,
+}
+
+export struct Notice {
+    status: Status;
+    position_ms: i64;
+    duration_ms: i64;
+    detail: &[u8];
+}
+
+export fn new() -> Session { Session { id: 0, gain: 1.0, muted: true } }
+
+export fn stream(s: &Session) -> u64 = .stream { (*s).id }
+
+export fn open(s: &mut Session, path: &[u8]) -> bool = .open {
+    let id = unsafe { some_media_open((*s).id, path, (*s).gain, (*s).muted) };
+    if (id == 0) { return false; }
+    (*s).id = id;
+    true
+}
+
+export fn play(s: &Session) -> bool = .play { unsafe { some_media_play((*s).id) } }
+export fn pause(s: &Session) -> bool = .pause { unsafe { some_media_pause((*s).id) } }
+export fn stop(s: &Session) -> bool = .stop { unsafe { some_media_stop((*s).id) } }
+
+export fn seek(s: &Session, position_ms: i64) -> bool = .seek {
+    if (position_ms < 0) { return false; }
+    unsafe { some_media_seek((*s).id, position_ms) }
+}
+
+export fn volume(s: &mut Session, gain: f64) -> bool = .volume {
+    if (!(gain >= 0.0 && gain <= 1.0)) { return false; }
+    if ((*s).id != 0 && !unsafe { some_media_volume((*s).id, gain) }) { return false; }
+    (*s).gain = gain;
+    true
+}
+
+export fn mute(s: &mut Session, muted: bool) -> bool = .mute {
+    if ((*s).id != 0 && !unsafe { some_media_mute((*s).id, muted) }) { return false; }
+    (*s).muted = muted;
+    true
+}
+
+export fn close(s: &mut Session) -> bool = .close {
+    let id = (*s).id;
+    (*s).id = 0;
+    id == 0 || unsafe { some_media_close(id) }
+}
+
+drop(s: &mut Session) {
+    let _ = close(s);
+}
+
+export fn notice(s: &Session, event: &p::Event) -> Option<Notice> = .notice {
+    let e = (*event).input;
+    if (e.kind != 19 || (*s).id == 0 || e.target != (*s).id) { return Option::None; }
+    let status = match (e.key) {
+        1 => Status::Loading,
+        2 => Status::Ready,
+        3 => Status::Playing,
+        4 => Status::Paused,
+        5 => Status::Stopped,
+        6 => Status::Position,
+        7 => Status::Ended,
+        8 => Status::Failed,
+        9 => Status::FirstFrame,
+        _ => { return Option::None; },
+    };
+    Option::Some(Notice {
+        status: status, position_ms: e.x as i64, duration_ms: e.y as i64,
+        detail: &(*event).bytes[..],
+    })
+}

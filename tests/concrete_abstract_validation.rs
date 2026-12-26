@@ -99,6 +99,22 @@ fn coverage(name: &str, text: &str) -> usize {
 }
 
 #[test]
+fn nested_array_paths_match_the_storage_after_index_erasure() {
+    coverage(
+        "array_paths.lang",
+        r#"
+struct Row { empty: Array<i64>; filled: Array<i64>; }
+struct Batch { rows: Array<Row>; }
+fn main() -> void {
+    let @rows = [Row { empty: [], filled: [3] }, Row { empty: [], filled: [] }];
+    push(&mut rows[1].filled, 7);
+    let nested = [Batch { rows: move rows }, Batch { rows: [] }];
+    drop nested;
+}"#,
+    );
+}
+
+#[test]
 fn selected_function_matches_the_runtime_after_return_move_and_replacement() {
     let source = r#"
         import /fmt/raw as out;
@@ -164,6 +180,25 @@ fn coverage_holds_for_copy_move_and_drop() {
 #[test]
 fn split_slice_children_retain_the_source_and_distinct_loan_roles() {
     coverage("split.lang", "fn main() -> void { let @a = [1, 2, 3]; let (l, r) = split_at(&mut a[..], 1); drop r; drop l; }");
+}
+
+#[test]
+fn returned_slice_reborrows_name_the_sequence_even_after_the_callee_exits() {
+    for array in ["Array<i64>", "[i64; 3]"] {
+        coverage(
+            "returned_slice.lang",
+            &format!(
+                "fn skip(s: &[i64]) -> &[i64] {{ &s[1..] }}
+                 fn main() -> void {{
+                     let rows: {array} = [1, 2, 3];
+                     let first = skip(&rows[..]);
+                     let second = skip(&rows[1..]);
+                     let empty = skip(&rows[2..]);
+                     if (len(empty) != 0 || first[0] != 2 || second[0] != 3) {{ abort(); }}
+                 }}"
+            ),
+        );
+    }
 }
 
 #[test]
@@ -562,6 +597,88 @@ fn captured_values_match_analysis_before_and_after_a_closure_call() {
 }
 
 #[test]
+fn nested_callbacks_hold_the_loan_and_task_until_dispatch() {
+    let source = r#"
+struct Row { emit: fn() -> i64; }
+fn wrap(input: fn() -> i64) -> fn() -> i64 {
+    || with (row = Row { emit: move input }) row.emit()
+}
+fn group(input: fn() -> i64) -> fn() -> i64 {
+    || with (rows = [Row { emit: move input }]) rows[0].emit()
+}
+fn main() -> void {
+    let @n = 3;
+    let job = spawn(|| 7);
+    let @f = group(wrap(|| with (p = &mut n, t = move job) {
+        let delta = join(move t);
+        *p += delta;
+        *p
+    }));
+    if (f() != 10) { abort(); }
+    drop f;
+    if (n != 10) { abort(); }
+}
+"#;
+    coverage("nested_callback.lang", source);
+}
+
+#[test]
+fn a_moved_capture_is_distinct_from_an_unused_position() {
+    use some_lang::runtime::RuntimeValue;
+
+    let source = r#"
+        fn choose(captures: bool) -> fn() -> i64 {
+            if (captures) { || with (item = boxed(7)) unbox(move item) }
+            else { || 7 }
+        }
+        fn main() -> void {
+            let @take = choose(CAPTURES);
+            if (take() != 7) { abort(); }
+        }
+    "#;
+    let (mut present, mut moved, mut unused) = (false, false, false);
+    for input in ["true", "false"] {
+        let checked = checked("capture_state.lang", &source.replace("CAPTURES", input));
+        let prepared = &checked.report.bodies_prepared;
+        let root = program::body_id(&checked.program, "main");
+        let shape = &prepared.get(root).unwrap().shape;
+        let outcome =
+            execute_checked_with_observer(&checked, ExecutionLimits::unlimited(), |machine, _| {
+                let roles = RoleInterpretation::from_machine(machine, prepared);
+                let observation = observe(machine, prepared);
+                for (&owner, slots) in shape.env_fields() {
+                    let Some(cell) = roles.slot_root(owner) else {
+                        continue;
+                    };
+                    let Ok(RuntimeValue::Closure { fields, .. }) = machine.storage().value(cell)
+                    else {
+                        continue;
+                    };
+                    for (i, &slot) in slots.iter().enumerate() {
+                        let ready = observation.must.contains(&MustFact::CaptureReady(slot));
+                        match fields.get(i) {
+                            Some(&cell) if machine.storage().value(cell).is_ok() => {
+                                assert!(ready);
+                                present = true;
+                            }
+                            Some(_) => {
+                                assert!(!ready);
+                                moved = true;
+                            }
+                            None => {
+                                assert!(ready && !observation.must.contains(&MustFact::full(slot)));
+                                unused = true;
+                            }
+                        }
+                    }
+                }
+            });
+        assert!(matches!(outcome, ExecutionOutcome::Returned { .. }));
+    }
+    assert!(present && moved && unused, "{present} {moved} {unused}");
+}
+
+#[test]
 fn a_live_loan_without_a_prepared_role_fails_correspondence() {
     let mut loans = LoanStore::new();
     let instance = loans
@@ -950,5 +1067,29 @@ fn loan_instances_with_one_origin_stay_distinct() {
     assert_ne!(
         observation.loans[&first].holder_slots, observation.loans[&second].holder_slots,
         "instances that share an origin keep distinct holder evidence"
+    );
+}
+
+#[test]
+fn indexed_enum_calls_keep_the_array_grant_in_the_caller() {
+    coverage(
+        "indexed_enum.lang",
+        r#"
+        enum View { I(&mut i64) }
+        fn double(view: &mut View) -> void {
+            match (move view) { View::I(n) => { **n *= 2; } }
+        }
+        fn choose() -> usize { 1 }
+        fn main() -> void {
+            let @a = 2;
+            let @b = 3;
+            {
+                let @views = [View::I(&mut a), View::I(&mut b)];
+                double(&mut views[0]);
+                double(&mut views[choose()]);
+            }
+            if (a != 4 || b != 6) { abort(); }
+        }
+        "#,
     );
 }

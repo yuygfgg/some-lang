@@ -88,6 +88,85 @@ fn returning_a_wrapper_preserves_its_callbacks_captures() {
 }
 
 #[test]
+fn forwarded_converters_preserve_ownership_across_repeated_wrappers() {
+    let source = r#"
+        struct Msg { n: i64; }
+        fn lift<A, B>(f: fn(usize) -> A, g: fn(A) -> B) -> fn(usize) -> B {
+            |i| with (a = move f, b = move g) b(a(i))
+        }
+        fn through<X, Y>(f: fn(usize) -> X, g: fn(X) -> Y) -> fn(usize) -> Y {
+            lift(move f, move g)
+        }
+        fn add(x: Msg) -> Msg { Msg { n: x.n + 1 } }
+        fn main() -> void {
+            let @total = 1;
+            let job = spawn(|| 3);
+            let @f = through(through(through(through(through(through(
+                |i| with (p = &mut total, job = move job) {
+                    let step = join(move job);
+                    *p += step;
+                    Msg { n: *p + i as i64 }
+                }, add), add), add), add), add), add);
+            if (f(2).n != 12) { abort(); }
+        }
+    "#;
+    assert_eq!(output_of(source), b"");
+    for (use_site, code) in [
+        ("drop f;", CapabilityCode::UnjoinedTask),
+        (
+            "total = 5; let _ = f(2);",
+            CapabilityCode::ConflictingBorrow,
+        ),
+        (
+            "let _ = f(2); let _ = f(3);",
+            CapabilityCode::ConsumedCapture,
+        ),
+    ] {
+        let errors = reject(&source.replace("if (f(2).n != 12) { abort(); }", use_site));
+        assert!(has_capability(&errors, code), "{errors:?}");
+    }
+}
+
+#[test]
+fn overlapping_instantiations_keep_both_callable_paths() {
+    let source = r#"
+        fn lift<A, B>(f: fn(usize) -> A, g: fn(A) -> B) -> fn(usize) -> B {
+            |i| with (a = move f, b = move g) b(a(i))
+        }
+        fn main() -> void {
+            let @total = 2;
+            let job = spawn(|| 3);
+            let @f = lift(|i| i + 1, lift(|j| j + 2, |v| with (p = &mut total, task = move job) {
+                let step = join(move task);
+                *p += step;
+                v as i64 + *p
+            }));
+            if (f(1) != 9) { abort(); }
+        }
+    "#;
+    assert_eq!(output_of(source), b"");
+    let errors = reject(&source.replace("if (f(1) != 9) { abort(); }", "drop f;"));
+    assert!(has_capability(&errors, CapabilityCode::UnjoinedTask));
+}
+
+#[test]
+fn the_last_array_member_keeps_its_leaf_capture() {
+    let source = r#"
+        struct Action { emit: fn() -> i64; }
+        fn wrap(child: Array<Action>) -> Array<Action> {
+            [Action { emit: || with (items = move child) items[0].emit() + 1 }]
+        }
+        fn main() -> void {
+            let @items = [Action { emit: || with (n = 7) n }];
+            items = CHAIN;
+            if (items[0].emit() != 39) { abort(); }
+        }
+    "#;
+    let chain = (0..32).fold("move items".to_owned(), |call, _| format!("wrap({call})"));
+    assert_eq!(output_of(&source.replace("CHAIN", &chain)), b"");
+}
+
+#[test]
 fn yielding_a_callable_preserves_capture_vacancy() {
     let source = r#"
         gen actions() -> fn() -> i64 {

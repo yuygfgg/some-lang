@@ -1,0 +1,18 @@
+import ./work as work;
+
+export enum Subscription<M> {
+    None,
+    Timer(i64, u32, fn(u64) -> M),
+    Reader(i64, fn(&work::Cancellation) -> Option<M>),
+}
+
+export fn no_subscription<M>() -> Subscription<M> { Subscription::None }
+
+export fn every<M>(id: i64, period_ms: u32, tick: fn(u64) -> M) -> Subscription<M> {
+    if (period_ms == 0) { abort(); }
+    Subscription::Timer(id, period_ms, move tick)
+}
+
+export fn watch<M>(id: i64, read: fn(&work::Cancellation) -> Option<M>) -> Subscription<M> {
+    Subscription::Reader(id, move read)
+}

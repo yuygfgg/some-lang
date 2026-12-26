@@ -1,0 +1,284 @@
+import view/platform as p;
+import ./builder as b;
+import ./layout as l;
+import ./pages as pages;
+import ./tree as t;
+import ./regions as areas;
+
+export struct Page { owner: u64; start: usize; }
+
+// Snapshots own geometry, hit regions and stable handles. A model rebuild can
+// replace a binding without changing the identity of its live control.
+export struct Snapshot {
+    number: u64;
+    specs: Array<l::BoxSpec>;
+    places: Array<l::Placement>;
+    handles: Array<u64>;
+    active: Array<bool>;
+    visible: Array<bool>;
+    disabled: Array<bool>;
+    order: Array<usize>;
+    overlays: Array<usize>;
+    pages: Array<Page>;
+    modal: u64;
+    anchor: u64;
+    viewport: p::Rect;
+    groups: Array<areas::Group>;
+    ranges: Array<(u64, p::ValueRange)>;
+}
+
+fn snapshot(number: u64, specs: Array<l::BoxSpec>, places: Array<l::Placement>, viewport: p::Rect) -> Snapshot {
+    Snapshot { number: number, specs: move specs, places: move places, handles: array(),
+        active: array(), visible: array(), disabled: array(), order: array(), overlays: array(), pages: array(),
+        modal: 0, anchor: 0, viewport: viewport, groups: array(), ranges: array() }
+}
+
+export fn empty() -> Snapshot {
+    snapshot(0, array(), array(), p::rect(0.0, 0.0, 0.0, 0.0))
+}
+
+// Pointer input and accessibility must use the same thumb position.
+export fn record_ranges(f: &mut Snapshot, nodes: &[p::Semantic]) -> void {
+    for (node in nodes) {
+        if ((*node).range.step > 0.0) { push(&mut (*f).ranges, ((*node).id, (*node).range)); }
+    }
+}
+
+export fn displayed_range(f: &Snapshot, id: u64) -> p::ValueRange {
+    for (entry in &(*f).ranges[..]) {
+        let (handle, value) = *entry;
+        if (handle == id) { return value; }
+    }
+    p::no_range()
+}
+
+export fn fixed_range(range: p::ValueRange) -> bool {
+    range.step > 0.0 && range.minimum == range.maximum
+}
+
+export fn disabled_at(f: &Snapshot, i: usize) -> bool {
+    if ((*f).disabled[i]) { return true; }
+    if (!(*f).specs[i].hit || len(&(*f).ranges[..]) == 0) { return false; }
+    fixed_range(displayed_range(f, (*f).handles[i]))
+}
+
+export fn handle_index(f: &Snapshot, id: u64) -> Option<usize> {
+    if (id == 0) { return Option::None; }
+    for (i in 0..len(&(*f).handles[..])) {
+        if ((*f).handles[i] == id && (*f).active[i]) { return Option::Some(i); }
+    }
+    Option::None
+}
+
+// The innermost active carousel owns a swipe. Resolve both directions
+// from the displayed order once. A pending rebuild can move the pages.
+export fn swipe_targets(f: &Snapshot, hit: u64) -> Option<pages::Targets> {
+    if (len(&(*f).pages[..]) == 0) { return Option::None; }
+    let at = match (handle_index(f, hit)) { Option::Some(i) => i, _ => { return Option::None; }, };
+    let @count = len(&(*f).pages[..]);
+    while (count > 0) {
+        count -= 1;
+        let page = (*f).pages[count];
+        let active = page.start;
+        let parent = (*f).specs[active].parent;
+        if (parent < 0) { continue; }
+        let owner = parent as usize;
+        if (!(*f).active[owner] || at < owner || at >= (*f).specs[owner].end) { continue; }
+        let first = owner + 1;
+        let end = (*f).specs[owner].end;
+        let stop = if (active == first) { end } else { active };
+        let @before = first;
+        while ((*f).specs[before].end < stop) { before = (*f).specs[before].end; }
+        let following = (*f).specs[active].end;
+        let after = if (following == end) { first } else { following };
+        return Option::Some(pages::Targets { owner: page.owner, source: (*f).handles[active],
+            before: (*f).handles[before], after: (*f).handles[after] });
+    }
+    Option::None
+}
+
+// Transfer focus only between pages of the same carousel. Compare the
+// displayed snapshots because the mounted tree can already be a build ahead.
+export fn incoming_page(old: &Snapshot, next: &Snapshot, focus: u64) -> u64 {
+    if (focus == 0 || len(&(*old).pages[..]) == 0) { return 0; }
+    let at = match (handle_index(old, focus)) {
+        Option::Some(i) => i, _ => { return 0; },
+    };
+    for (page in &(*old).pages[..]) {
+        let i = (*page).start;
+        if (at < i || at >= (*old).specs[i].end) { continue; }
+        for (child in &(*next).pages[..]) {
+            let j = (*child).start;
+            if ((*child).owner == (*page).owner && (*next).handles[j] != (*old).handles[i]) {
+                return (*next).handles[j];
+            }
+        }
+    }
+    0
+}
+
+export fn contains(f: &Snapshot, i: usize, x: f64, y: f64) -> bool {
+    (*f).active[i] && l::visible_at(&(*f).specs[..], &(*f).places[..], i, x, y)
+}
+
+export fn hit(f: &Snapshot, x: f64, y: f64) -> u64 {
+    let @n = len(&(*f).order[..]);
+    while (n > 0) {
+        n -= 1;
+        let i = (*f).order[n];
+        if (!(*f).specs[i].hit && !(*f).disabled[i]) { continue; }
+        if (contains(f, i, x, y)) {
+            if (disabled_at(f, i)) { return 0; }
+            let owner = (*f).handles[i];
+            let (accepted, _) = areas::hit(&(*f).groups[..], owner, x, y);
+            if (accepted) { return owner; }
+        }
+    }
+    0
+}
+
+fn offset(parent: &t::Node, id: u64, now: u64, width: f64) -> f64 {
+    let duration = pages::duration(parent);
+    if (duration == 0 || (*parent).state.previous == 0) { return 0.0; }
+    let start = (*parent).state.started;
+    let elapsed: u64 = if (now > start) { now - start } else { 0 };
+    let fraction = (elapsed as f64) / (duration as f64);
+    let t = if (fraction > 1.0) { 1.0 } else { fraction };
+    let slide = width * t * t * (3.0 - 2.0*t);
+    let shift = if (id == (*parent).state.selected) { width - slide } else { -slide };
+    if ((*parent).state.reverse) { -shift } else { shift }
+}
+
+export fn overlay(kind: b::Kind) -> bool {
+    match (kind) { b::Kind::Overlay => true, b::Kind::Dialog => true, _ => false, }
+}
+
+fn clamp(x: f64, limit: f64) -> f64 {
+    if (x < 0.0 || limit < 0.0) { 0.0 } else if (x > limit) { limit } else { x }
+}
+
+fn unclip(f: &mut Snapshot, root: usize, key: Option<i64>, kind: b::Kind) -> void {
+    let viewport = (*f).viewport;
+    let parent = (*f).specs[root].parent as usize;
+    let fallback = (*f).places[parent].bounds;
+    let anchor = match (key) {
+        Option::Some(k) => areas::anchor(&(*f).groups[..], (*f).handles[parent+1], k, fallback),
+        _ => fallback,
+    };
+    let content = (*f).places[root].bounds;
+    let below = anchor.y + anchor.h + 6.0;
+    let above = anchor.y - content.h - 6.0;
+    let y = if (below + content.h > viewport.y + viewport.h && above >= viewport.y) { above } else { below };
+    let (x, top) = match (kind) {
+        b::Kind::Dialog => ((viewport.w - content.w) * 0.5, (viewport.h - content.h) * 0.5),
+        _ => (anchor.x - viewport.x, y - viewport.y),
+    };
+    let dx = viewport.x + clamp(x, viewport.w - content.w) - content.x;
+    let dy = viewport.y + clamp(top, viewport.h - content.h) - content.y;
+    (*f).specs[root].parent = -1;
+    for (j in root..(*f).specs[root].end) {
+        (*f).places[j].bounds.x += dx;
+        (*f).places[j].bounds.y += dy;
+        let parent = (*f).specs[j].parent;
+        let clip = if (parent < 0) { viewport } else { (*f).places[parent as usize].clip };
+        (*f).places[j].clip = if ((*f).specs[j].clip) {
+            l::intersect(clip, (*f).places[j].bounds)
+        } else { clip };
+    }
+}
+
+export fn prepare(nodes: &[t::Node], number: u64, specs: Array<l::BoxSpec>,
+    places: Array<l::Placement>, viewport: p::Rect, now: u64) -> Snapshot {
+    let @f = snapshot(number, move specs, move places, viewport);
+    let @last_overlay: usize = 0;
+    let @shift = array::<f64>();
+    for (i in 0..len(nodes)) {
+        let parent = nodes[i].spec.parent;
+        let @active = true;
+        let @visible = true;
+        let @dx = 0.0;
+        if (parent >= 0) {
+            let j = parent as usize;
+            active = f.active[j];
+            visible = f.visible[j];
+            dx = shift[j];
+            if (pages::is_carousel(nodes[j].kind)) {
+                let selected = nodes[i].id == nodes[j].state.selected;
+                visible = visible && (selected || nodes[i].id == nodes[j].state.previous);
+                active = active && selected;
+                if (active) { push(&mut f.pages, Page { owner: nodes[j].id, start: i }); }
+                dx += offset(&nodes[j], nodes[i].id, now, f.places[j].bounds.w);
+            }
+            match (nodes[j].kind) {
+                b::Kind::Button => { active = false; },
+                _ => {},
+            }
+            f.places[i].bounds.x += dx;
+            f.places[i].clip = if (f.specs[i].clip) {
+                l::intersect(f.places[j].clip, f.places[i].bounds)
+            } else { f.places[j].clip };
+        }
+        push(&mut shift, dx);
+        push(&mut f.handles, nodes[i].id);
+        push(&mut f.active, active);
+        let disabled = match (nodes[i].kind) {
+            b::Kind::Field => !nodes[i].spec.hit,
+            b::Kind::Button => !nodes[i].spec.hit,
+            _ => false,
+        };
+        push(&mut f.disabled, disabled);
+        push(&mut f.visible, visible);
+        if (overlay(nodes[i].kind)) {
+            push(&mut f.overlays, i);
+            if (nodes[i].spec.end > last_overlay) { last_overlay = nodes[i].spec.end; }
+            match (nodes[i].action) {
+                Option::Some(_) => { if (active) { f.modal = nodes[i].id; } },
+                _ => {},
+            }
+        }
+        if (visible && i >= last_overlay) { push(&mut f.order, i); }
+    }
+    for (k in 0..len(&f.overlays[..])) {
+        let root = f.overlays[k];
+        let @j = root;
+        while (j < nodes[root].spec.end) {
+            if (j != root && overlay(nodes[j].kind)) { j = nodes[j].spec.end; continue; }
+            if (f.visible[j]) { push(&mut f.order, j); }
+            j += 1;
+        }
+    }
+    // Only a dismissible overlay traps input. Its preceding sibling is
+    // the anchor. Keep the anchor's stable handle for focus restoration.
+    match (handle_index(&f, f.modal)) {
+        Option::Some(root) => {
+            let parent = nodes[root].spec.parent as usize;
+            for (i in (parent+1)..root) {
+                if (f.active[i] && f.specs[i].hit) { f.anchor = f.handles[i]; break; }
+            }
+            for (i in 0..len(nodes)) {
+                if (i < root || i >= nodes[root].spec.end) { f.active[i] = false; }
+            }
+        },
+        _ => {},
+    }
+    move f
+}
+
+// Visit anchors before their popups and move a popup before preparing its
+// descendants. The next frame never changes an already displayed region.
+export fn finish(f: &mut Snapshot, tree: &mut t::Tree, prior: &Snapshot) -> Result<void, t::BuildError> {
+    if (len(&(*f).overlays[..]) == 0 && len(&(*tree).regions[..]) == 0) {
+        return Result::Ok(());
+    }
+    for (i in 0..len(&(*tree).nodes[..])) {
+        let n = &(*tree).nodes[i];
+        if (overlay((*n).kind)) { unclip(&mut *f, i, (*n).anchor_region, (*n).kind); }
+        if (!(*f).visible[i]) { continue; }
+        let slot = match ((*n).regions) { Option::Some(s) => s, _ => { continue; }, };
+        let place = (*f).places[i];
+        let regions = (*tree).regions[slot](place.bounds, place.clip, &(*n).data[..]);
+        let group = areas::prepare((*n).id, move regions, &(*prior).groups[..], &mut (*tree).next_id)?;
+        push(&mut (*f).groups, move group);
+    }
+    Result::Ok(())
+}

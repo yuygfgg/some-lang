@@ -1,0 +1,96 @@
+import view;
+import /math as math;
+import view/controls/timeline as c;
+import view/platform as p;
+
+fn send(w: &mut dyn Widget, data: &[i64], phase: Phase, input: p::Input) -> Reply {
+    let interaction = Interaction { phase: phase, input: input, bounds: p::rect(0.0, 0.0, 116.0, 34.0),
+        region: Option::None, displayed_range: p::no_range(), inside: true, focused: true, reduced_motion: false };
+    interact(w, &interaction, data)
+}
+
+fn event(w: &mut dyn Widget, data: &[i64], phase: Phase, x: f64, key: i32, mods: u32) -> Reply {
+    let @input = p::input(0);
+    input.x = x;
+    input.key = key;
+    input.mods = mods;
+    send(w, data, phase, input)
+}
+
+fn invoke(w: &mut dyn Widget, data: &[i64], action: i32, value: f64) -> Reply {
+    let @input = p::input(17);
+    input.key = action;
+    input.x = value;
+    send(w, data, Phase::Key, input)
+}
+
+fn drawing() -> Drawing {
+    Drawing { bounds: p::rect(0.0, 0.0, 116.0, 34.0),
+        clip: p::rect(0.0, 0.0, 116.0, 34.0), paint: paint(), theme: dark_theme(),
+        hovered: false, focused: true, pressed: false }
+}
+
+fn thumb(w: &mut dyn Widget, data: &[i64]) -> f64 {
+    let drawing = drawing();
+    let @scene = p::scene(1);
+    draw_widget(w, &drawing, data, &mut scene);
+    let circle = scene.commands[2].rect;
+    circle.x + circle.w * 0.5
+}
+
+fn check(reply: Reply, expected: i64) -> void {
+    match (move reply.signal) {
+        Option::Some(Signal::Value(ms)) => { if (ms != expected) { abort(); } },
+        Option::None => { if (expected != -1) { abort(); } },
+        _ => abort(),
+    }
+}
+
+fn exercise(w: &mut dyn Widget, data: &[i64]) -> void {
+    let down = event(w, data, Phase::Down, 33.0, 0, 0);
+    match (down.capture) { Capture::Drag => {}, _ => abort(), }
+    if (!down.focus || !down.redraw) { abort(); }
+    check(move down, -1);
+    check(event(w, data, Phase::Move, 83.0, 0, 0), -1);
+    let fresh: [i64; 2] = [9000, 10000];
+    check(event(w, &fresh[..], Phase::Refresh, 0.0, 0, 0), -1);
+    if (thumb(w, &fresh[..]) != 83.0) { abort(); }
+    check(event(w, data, Phase::Cancel, 0.0, 0, 0), -1);
+    check(event(w, data, Phase::Up, 83.0, 0, 0), -1);
+    if (thumb(w, data) != 38.0) { abort(); }
+    check(event(w, data, Phase::Down, 8.0, 0, 0), -1);
+    check(event(w, data, Phase::Up, 1000.0, 0, 0), 10000);
+    check(event(w, data, Phase::Key, 0.0, 5, 0), 0);
+    check(event(w, data, Phase::Key, 0.0, 6, 0), 8000);
+    check(event(w, data, Phase::Key, 0.0, 5, 1), 2000);
+    check(event(w, data, Phase::Key, 0.0, 6, 1), 4000);
+    check(event(w, data, Phase::Key, 0.0, 9, 0), 0);
+    check(event(w, data, Phase::Key, 0.0, 10, 0), 10000);
+    check(invoke(w, data, 2, 1234.75), 1234);
+    check(invoke(w, data, 2, 20000.0), 10000);
+    check(invoke(w, data, 2, math::nan()), -1);
+    check(invoke(w, data, 3, 0.0), 8000);
+    check(invoke(w, data, 4, 0.0), 0);
+    let activate = event(w, data, Phase::Activate, 0.0, 0, 0);
+    match (move activate.signal) { Option::Some(Signal::Press) => {}, _ => abort(), }
+    let empty: [i64; 2] = [0, 0];
+    check(invoke(w, &empty[..], 2, 500.0), -1);
+    let ignored = event(w, &empty[..], Phase::Down, 50.0, 0, 0);
+    match (ignored.capture) { Capture::None => {}, _ => abort(), }
+    if (ignored.focus) { abort(); }
+}
+
+fn main() -> void {
+    let @v: View<i64> = c::timeline(3000, 10000).into_view();
+    if (v.root.role != 5) { abort(); }
+    let d = drawing();
+    let r = match (move v.root.range) {
+        Option::Some(@read) => read(&d, &v.root.data[..]),
+        _ => abort(),
+    };
+    if (r.minimum != 0.0 || r.maximum != 10000.0 || r.current != 3000.0 || r.step != 5000.0) { abort(); }
+    match (move v.root.widget) {
+        Option::Some(@w) => exercise(&mut *w, &v.root.data[..]),
+        _ => abort(),
+    }
+}

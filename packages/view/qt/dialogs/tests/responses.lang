@@ -1,0 +1,32 @@
+import /bytes as bytes;
+import view/qt/dialogs as d;
+import view/platform as p;
+
+fn ignore(id: u64, event: &p::Event) -> void {
+    match (d::response(id, event)) { Option::None => {}, _ => abort(), }
+}
+
+fn main() -> void {
+    let @e = p::event(22);
+    e.input.target = 7;
+    e.input.key = 1;
+    bytes::append(&mut e.bytes, "/tmp/notes.txt");
+    ignore(0, &e);
+    ignore(8, &e);
+    match (d::response(7, &e)) {
+        Option::Some(d::Response::Selected(path)) => {
+            if (!bytes::equal(path, "/tmp/notes.txt")) { abort(); }
+        },
+        _ => abort(),
+    }
+    e.input.key = 2;
+    match (d::response(7, &e)) { Option::Some(d::Response::Cancelled) => {}, _ => abort(), }
+    e.input.key = 3;
+    match (d::response(7, &e)) { Option::Some(d::Response::Failed(_)) => {}, _ => abort(), }
+    e.input.key = 4;
+    ignore(7, &e);
+    e.input.key = 1;
+    e.input.kind = 19;
+    ignore(7, &e);
+    if (d::open_file(0, "Open") != 0) { abort(); }
+}

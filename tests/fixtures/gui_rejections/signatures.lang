@@ -1,0 +1,24 @@
+import view;
+
+enum Msg { Save }
+enum Other { Back }
+
+fn wrong_message() -> View<Msg> {
+    button("Back").on_press(Other::Back).into_view()
+}
+
+fn wrong_style() -> View<Msg> {
+    container(text("Title").into_view()).style(primary).into_view()
+}
+
+fn wrong_theme() -> View<Msg> {
+    text("Title").theme(paint()).into_view()
+}
+
+fn load() -> i64 { 42 }
+fn convert(name: &[u8]) -> Msg { Msg::Save }
+fn wrong_work() -> Command<Msg> {
+    perform(load, convert)
+}
+
+fn main() -> void {}

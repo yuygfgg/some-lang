@@ -252,8 +252,8 @@ impl Default for AnalysisLimits {
         // A single entry point that uses several stateful library APIs can
         // retain millions of facts even after sharing block snapshots.
         Self {
-            max_fact_visits: 128_000_000,
-            ..Self::new(16_000_000, 65_536, 1_000_000)
+            max_fact_visits: 512_000_000,
+            ..Self::new(64_000_000, 65_536, 4_000_000)
         }
     }
 }
@@ -263,11 +263,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_analysis_reports_both_fact_limits_at_the_first_excess() {
+    fn default_analysis_reports_the_first_excess() {
         let limits = AnalysisLimits::default();
         for (kind, limit) in [
-            (LimitKind::Facts, 16_000_000),
-            (LimitKind::FactVisits, 128_000_000),
+            (LimitKind::Facts, 64_000_000),
+            (LimitKind::FactVisits, 512_000_000),
+            (LimitKind::WorkItems, 4_000_000),
         ] {
             limits.check(kind, limit, None, None).unwrap();
             let error = limits.check(kind, limit + 1, None, None).unwrap_err();

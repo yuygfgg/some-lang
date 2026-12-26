@@ -452,3 +452,31 @@ fn callable_transform_forward_with_explicit_repair_is_accepted() {
     );
     accepted("vacancy_forward_callable.lang", &source);
 }
+
+#[test]
+fn repairing_an_inner_record_does_not_require_its_outer_sibling() {
+    let source = r#"
+struct Inner { item: Box<i64>; }
+struct Pair { inner: Inner; other: Box<i64>; }
+fn main() -> void {
+    let @p = Pair { inner: Inner { item: boxed(1) }, other: boxed(2) };
+    let replacement = move p.other;
+    let original = move p.inner.item;
+    p.inner.item = move replacement;
+    let taken = move p.inner;
+    if (*taken.item != 2 || *original != 1) { abort(); }
+}
+"#;
+    assert_eq!(program::run("inner_repair.lang", source), b"");
+    rejected(
+        "outer_vacancy.lang",
+        &source.replace(
+            "let taken = move p.inner;",
+            "let all = move p; let taken = move all.inner;",
+        ),
+    );
+    rejected(
+        "missing_repair.lang",
+        &source.replace("p.inner.item = move replacement;", ""),
+    );
+}

@@ -1,0 +1,74 @@
+import view;
+
+fn max(a: f64, b: f64) -> f64 { if (a > b) { a } else { b } }
+fn min(a: f64, b: f64) -> f64 { if (a < b) { a } else { b } }
+
+// A fixed child keeps the size the engine measured after applying its limits.
+// Reserve that much space in every track so adjacent cells cannot overlap.
+fn minimum(length: layout::Length, measured: f64, low: f64) -> f64 {
+    match (length) { layout::Length::Fixed(_) => measured, _ => low, }
+}
+
+fn extent(space: Option<f64>, count: usize, gaps: f64, natural: f64, low: f64) -> f64 {
+    match (space) {
+        Option::Some(limit) => max(low, (limit - gaps) / (count as f64)),
+        Option::None => natural,
+    }
+}
+
+fn fit(length: layout::Length, measured: f64, low: f64, high: f64,
+    align: layout::Align, span: f64) -> (f64, f64) {
+    let wanted = match (length) {
+        layout::Length::Fixed(_) => measured,
+        layout::Length::Fill => span,
+        layout::Length::Auto => match (align) {
+            layout::Align::Stretch => span,
+            _ => min(measured, span),
+        },
+    };
+    let size = max(low, if (high < 0.0) { wanted } else { min(high, wanted) });
+    let free = max(0.0, span - size);
+    let start = match (align) {
+        layout::Align::Center => free * 0.5,
+        layout::Align::End => free,
+        _ => 0.0,
+    };
+    (start, size)
+}
+
+fn arrange(columns: usize, space: &layout::Space, children: &mut [layout::Child]) -> layout::Size {
+    let count = len(&*children);
+    if (count == 0) { return layout::Size { w: 0.0, h: 0.0 }; }
+    // Avoid adding a potentially large column count to the child count.
+    let rows = 1 + (count - 1) / columns;
+    let gap = max(0.0, (*space).spacing);
+    let across = gap * ((columns - 1) as f64);
+    let down = gap * ((rows - 1) as f64);
+    let @w = 0.0;
+    let @h = 0.0;
+    let @min_w = 0.0;
+    let @min_h = 0.0;
+    for (item in &children[..]) {
+        let c = *item;
+        w = max(w, c.bounds.w);
+        h = max(h, c.bounds.h);
+        min_w = max(min_w, minimum(c.width, c.bounds.w, c.min_w));
+        min_h = max(min_h, minimum(c.height, c.bounds.h, c.min_h));
+    }
+    let width = extent((*space).width, columns, across, w, min_w);
+    let height = extent((*space).height, rows, down, h, min_h);
+    for (i in 0..count) {
+        let c = children[i];
+        let (x, cw) = fit(c.width, c.bounds.w, c.min_w, c.max_w, (*space).align_x, width);
+        let (y, ch) = fit(c.height, c.bounds.h, c.min_h, c.max_h, (*space).align_y, height);
+        let left = ((i % columns) as f64) * (width + gap);
+        let top = ((i / columns) as f64) * (height + gap);
+        children[i].bounds = platform::rect(left + x, top + y, cw, ch);
+    }
+    layout::Size { w: width * (columns as f64) + across, h: height * (rows as f64) + down }
+}
+
+export fn grid<M>(columns: usize, children: Array<View<M>>) -> Layout<M> {
+    let count = if (columns == 0) { 1 } else { columns };
+    custom_layout(move children, |space, items| arrange(count, space, items))
+}

@@ -1,0 +1,37 @@
+struct Row { label: &[u8]; read: fn() -> i64; }
+
+fn row(n: i64) -> Row {
+    Row { label: "value", read: || with (value = n) { value += 1; value } }
+}
+
+fn group(children: Array<Row>) -> Row {
+    Row {
+        label: "group",
+        read: || with (items = move children) {
+            if (len(&items[..]) == 0) { abort(); }
+            items[0].read()
+        },
+    }
+}
+
+fn wrap(child: Row) -> Row {
+    Row { label: child.label, read: || with (get = move child.read) get() + 1 }
+}
+
+gen rows() -> Row { yield group([row(7)]); }
+
+fn panel(enabled: bool) -> Row {
+    if (!enabled) { return Row { label: "empty", read: || 0 }; }
+    let @children = array::<Row>();
+    let @source = rows();
+    for (item in &mut source) { push(&mut children, move item); }
+    group([group(move children)])
+}
+
+fn main() -> void {
+    for (i in 0..2) {
+        let @root = group([wrap(panel(i == 1))]);
+        let expected = if (i == 1) { 9 } else { 1 };
+        if (root.read() != expected) { abort(); }
+    }
+}

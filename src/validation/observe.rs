@@ -166,7 +166,7 @@ impl Default for ObservationConfig {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct ReborrowTarget {
+struct ProjectedTarget {
     slot: SlotId,
     storage: Vec<StorageRoleId>,
     allocation: AllocationRoleId,
@@ -197,7 +197,7 @@ pub struct RoleInterpretation {
     allocation_roles: BTreeMap<AllocationId, AllocationRoleId>,
     loan_roles: BTreeMap<LoanInstanceId, LoanRoleId>,
     task_environments: BTreeMap<LoanInstanceId, ActivationId>,
-    reborrow_targets: BTreeMap<LoanInstanceId, ReborrowTarget>,
+    projected_targets: BTreeMap<LoanInstanceId, ProjectedTarget>,
     loan_storage: BTreeMap<LoanRoleId, Vec<StorageRoleId>>,
     loan_allocation: BTreeMap<LoanRoleId, AllocationRoleId>,
     holder_slots: BTreeMap<ValueOccurrenceId, SlotId>,
@@ -261,11 +261,21 @@ impl RoleInterpretation {
         // Unindexed backing cells belong to the nearest array field. A
         // prepared child can still refine the mapping later in this walk.
         if let Ok(RuntimeValue::Array(_)) = storage.value(cell) {
-            for child in storage.access_footprint(cell) {
-                self.cell_slots.insert(child, slot);
-                if let Some(role) = role {
-                    self.cell_storage.insert(child, role);
-                }
+            self.map_owned_cells(storage, cell, slot, role);
+        }
+    }
+
+    fn map_owned_cells(
+        &mut self,
+        storage: &Storage,
+        cell: CellId,
+        slot: SlotId,
+        role: Option<StorageRoleId>,
+    ) {
+        for child in storage.access_footprint(cell) {
+            self.cell_slots.insert(child, slot);
+            if let Some(role) = role {
+                self.cell_storage.insert(child, role);
             }
         }
     }
@@ -573,16 +583,27 @@ impl RoleInterpretation {
             .iter()
             .chain(prepared.activations.values().flatten().map(|s| (s.body, s)))
         {
-            interpretation.map_environment_fields(machine.storage(), &body.shape);
-            for (slot, depth) in body.shape.nested_arrays() {
-                let Some(root) = interpretation.slot_root(slot) else {
+            interpretation.map_environment_fields(machine.storage(), &body.shape, prepared);
+            for slot in body.shape.nested_arrays() {
+                let Some(root) = interpretation
+                    .slot_root(slot)
+                    .or_else(|| interpretation.field_cell(slot))
+                else {
                     continue;
                 };
-                for level in 1..depth {
-                    if arrays_empty_at(machine.storage(), root, level) {
+                let elements = match machine.storage().value(root) {
+                    Ok(RuntimeValue::Array(array)) => &array.elements,
+                    Ok(RuntimeValue::Aggregate(array)) => &array.components,
+                    _ => continue,
+                };
+                for (index, path) in body.shape.array_paths(slot).iter().enumerate() {
+                    if elements
+                        .iter()
+                        .all(|&cell| arrays_empty_at(machine.storage(), cell, path))
+                    {
                         interpretation
                             .member_facts
-                            .insert(MustFact::EmptyArraysAt(slot, level));
+                            .insert(MustFact::EmptyArraysAt(slot, index as u32 + 1));
                     }
                 }
             }
@@ -673,18 +694,17 @@ impl RoleInterpretation {
                 if let Some(body) = cell_bodies.get(&cell).copied() {
                     holder_bodies.entry(reference.holder).or_insert(body);
                 }
-                // A reborrow's controller identifies its parent loan. The
-                // reference still names the exact root of its access footprint.
-                if reference.elements.is_none() {
-                    for &instance in &reference.loans {
-                        if let Some(target) = interpretation.reborrow_target(
-                            machine,
-                            prepared,
-                            instance,
-                            reference.target.cell,
-                        ) {
-                            interpretation.reborrow_targets.insert(instance, target);
-                        }
+                // A slice's access target starts at its first element. Its
+                // lender is the original sequence, even for an empty suffix.
+                let cell = reference
+                    .source
+                    .as_ref()
+                    .map_or(reference.target.cell, |source| source.slot);
+                for &instance in &reference.loans {
+                    if let Some(target) =
+                        interpretation.projected_target(machine, prepared, instance, cell)
+                    {
+                        interpretation.projected_targets.insert(instance, target);
                     }
                 }
             }
@@ -872,20 +892,57 @@ impl RoleInterpretation {
         interpretation
     }
 
-    fn reborrow_target(
+    fn projected_target(
         &self,
         machine: &Machine<'_>,
         prepared: &PreparedBodyShapeTable,
         instance: LoanInstanceId,
         cell: CellId,
-    ) -> Option<ReborrowTarget> {
-        let Controller::Parent(parent) = machine.permissions().controller(instance)? else {
+    ) -> Option<ProjectedTarget> {
+        let Some((id, point, LoanOutput::Borrow)) = machine.loans().get(instance)?.site else {
             return None;
         };
-        let Some((body, point, LoanOutput::Borrow)) = machine.loans().get(instance)?.site else {
+        let body = machine.program().body(id)?;
+        let crate::mir::OperationKind::Borrow { source, .. } = body.operation_at(point)?.kind
+        else {
             return None;
         };
+        let indexed = matches!(
+            body.place(source)?.projections.last(),
+            Some(crate::mir::Projection::Index(_) | crate::mir::Projection::IndexCursor(_))
+        );
         let slot = self.cell_slot(cell)?;
+        let parent = match machine.permissions().controller(instance)? {
+            Controller::Root(root) => {
+                // A dynamic index into a local array uses its prepared family
+                // role. Check that the concrete cell is a child of that array.
+                if !indexed || root != cell {
+                    return None;
+                }
+                let activation = machine
+                    .loans()
+                    .origin_layouts
+                    .get(&instance)
+                    .copied()
+                    .unwrap_or(0);
+                let shape = &prepared.activation(id, activation)?.shape;
+                let element = shape.element_place(source)?;
+                let (array, _) = shape.element_slot_index(slot)?;
+                if element.index.is_some()
+                    || element.base != array
+                    || shape.place_slot(source)? != array
+                {
+                    return None;
+                }
+                let roles = shape.borrow_roles(point)?;
+                return Some(ProjectedTarget {
+                    slot: array,
+                    storage: roles.storage.clone(),
+                    allocation: roles.allocation,
+                });
+            }
+            Controller::Parent(parent) => machine.loans().get(parent)?,
+        };
         let shape = prepared
             .iter()
             .map(|(_, body)| body)
@@ -898,16 +955,6 @@ impl RoleInterpretation {
         let lender = shape
             .element_slot_index(slot)
             .map_or(slot, |(array, _)| array);
-        let body = machine.program().body(body)?;
-        let crate::mir::OperationKind::Borrow { source, .. } = body.operation_at(point)?.kind
-        else {
-            return None;
-        };
-        let indexed = matches!(
-            body.place(source)?.projections.last(),
-            Some(crate::mir::Projection::Index(_) | crate::mir::Projection::IndexCursor(_))
-        );
-        let parent = machine.loans().get(parent)?;
         let slot = if indexed
             || self
                 .slot_root(lender)
@@ -917,14 +964,20 @@ impl RoleInterpretation {
         } else {
             slot
         };
-        Some(ReborrowTarget {
+        Some(ProjectedTarget {
             slot,
             storage: shape.footprint(slot).to_vec(),
             allocation: shape.storage_allocation(*shape.footprint(lender).first()?)?,
         })
     }
 
-    fn map_environment_fields(&mut self, storage: &Storage, shape: &ContextShape) {
+    fn map_environment_fields(
+        &mut self,
+        storage: &Storage,
+        shape: &ContextShape,
+        prepared: &PreparedBodyShapeTable,
+    ) {
+        let mut captured_arrays = BTreeMap::new();
         for (&owner, slots) in shape.env_fields() {
             let Some(root) = self.slot_root(owner) else {
                 if shape.element_summaries(owner).is_none()
@@ -941,14 +994,17 @@ impl RoleInterpretation {
             if !storage.is_live(root) {
                 continue;
             }
-            let value = match storage.value(root) {
+            let value = match storage.value(slot_content(storage, root)) {
                 Ok(RuntimeValue::Reference(reference)) if shape.env_parameter() == Some(owner) => {
                     storage.value(reference.target.cell)
                 }
                 value => value,
             };
-            if let Some(paths) = shape.element_summaries(owner) {
-                for (path, &slot) in paths {
+            if let Some(paths) = shape
+                .element_summaries(owner)
+                .or_else(|| captured_arrays.get(&owner).copied())
+            {
+                for (path, &slot) in paths.keys().zip(slots) {
                     self.member_facts.extend(
                         shape
                             .footprint(slot)
@@ -959,7 +1015,8 @@ impl RoleInterpretation {
                     let Ok(RuntimeValue::Array(array)) = &value else {
                         continue;
                     };
-                    let inactive = self.map_members(storage, &array.elements, path, slot);
+                    let role = shape.footprint(slot).first().copied();
+                    let inactive = self.map_members(storage, &array.elements, path, slot, role);
                     if inactive
                         && path
                             .iter()
@@ -970,27 +1027,69 @@ impl RoleInterpretation {
                 }
                 continue;
             }
-            let fields: &[CellId] = match value {
-                Ok(RuntimeValue::Closure { fields, .. }) => fields,
-                _ => &[],
+            let value = match value {
+                Ok(RuntimeValue::Array(array)) if array.elements.len() == 1 => {
+                    storage.value(array.elements[0])
+                }
+                other => other,
             };
-            for (&slot, &cell) in slots.iter().zip(fields) {
+            let Ok(RuntimeValue::Closure { body, fields, .. }) = value else {
+                self.member_facts
+                    .extend(slots.iter().copied().map(MustFact::vacant));
+                continue;
+            };
+            for (index, (&slot, &cell)) in slots.iter().zip(fields).enumerate() {
+                // An erased capture keeps only positional holders. The actual
+                // closure body identifies the array member assigned to each.
+                let declared = prepared.get(*body).and_then(|body| {
+                    let layout = &body.shape;
+                    let capture = layout.env_field_slot(layout.env_parameter()?, index as u32)?;
+                    Some((layout, capture))
+                });
+                if let Some((layout, capture)) = declared {
+                    if let Some(paths) = layout.element_summaries(capture) {
+                        captured_arrays.insert(slot, paths);
+                    }
+                }
                 if let Some(role) = shape.footprint(slot).first().copied() {
                     self.map_cell(cell, slot, role);
+                    // Backing cells belong to this capture even when the
+                    // callback sits in a field of another aggregate.
+                    self.map_owned_cells(storage, cell, slot, Some(role));
                     if let (Some(entry), Some(allocation)) =
                         (storage.cell(cell), shape.storage_allocation(role))
                     {
                         self.map_allocation(entry.allocation, allocation);
                     }
                 }
+                // Captured fields have no direct local. Their owner becomes
+                // known here, before any nested callback is visited.
+                for field in shape.field_descendants(slot) {
+                    let Some(path) = shape.field_path(field) else {
+                        continue;
+                    };
+                    if let Some(paths) = declared.and_then(|(layout, capture)| {
+                        layout.element_summaries(layout.field_slot(capture, &path.steps)?)
+                    }) {
+                        captured_arrays.insert(field, paths);
+                    }
+                    let role = shape.footprint(field).first().copied();
+                    match resolve_field_cell(storage, cell, &path.steps) {
+                        Ok(child) => self.map_runtime_field(storage, child, field, role, cell),
+                        Err(missing) => self.map_missing_field(field, missing, role),
+                    }
+                }
+                if capture_present(storage, cell) {
+                    self.member_facts.insert(MustFact::CaptureReady(slot));
+                }
             }
-            self.member_facts.extend(
-                slots
-                    .iter()
-                    .skip(fields.len())
-                    .copied()
-                    .map(MustFact::vacant),
-            );
+            // A shorter implementation does not use the reserved suffix.
+            // A moved field still occupies an index and fails the check above.
+            for &slot in slots.iter().skip(fields.len()) {
+                self.member_facts.insert(MustFact::vacant(slot));
+                self.member_facts
+                    .extend(shape.value_slots(slot).map(MustFact::CaptureReady));
+            }
         }
     }
 
@@ -1002,11 +1101,13 @@ impl RoleInterpretation {
         elements: &[CellId],
         path: &[MemberStep],
         slot: SlotId,
+        role: Option<StorageRoleId>,
     ) -> bool {
         let mut inactive = true;
+        let unique = role.filter(|_| elements.len() == 1);
         for &cell in elements {
             // Visit every holder even after the first active member.
-            inactive &= self.map_member(storage, cell, path, slot);
+            inactive &= self.map_member(storage, cell, path, slot, unique);
         }
         inactive
     }
@@ -1017,15 +1118,23 @@ impl RoleInterpretation {
         cell: CellId,
         path: &[MemberStep],
         slot: SlotId,
+        unique: Option<StorageRoleId>,
     ) -> bool {
         match path {
             [] => {
                 self.member_holders.insert(cell, slot);
+                // Only a unique callback can supply a concrete environment
+                // for the summary slot. A family can contain different bodies.
+                if let Some(role) = unique {
+                    if matches!(storage.value(cell), Ok(RuntimeValue::Closure { .. })) {
+                        self.map_cell(cell, slot, role);
+                    }
+                }
                 false
             }
             [MemberStep::Field(step), rest @ ..] => {
                 match resolve_field_cell(storage, cell, std::slice::from_ref(step)) {
-                    Ok(child) => self.map_member(storage, child, rest, slot),
+                    Ok(child) => self.map_member(storage, child, rest, slot, unique),
                     Err(missing) => missing.inactive,
                 }
             }
@@ -1035,7 +1144,7 @@ impl RoleInterpretation {
                     Ok(RuntimeValue::Aggregate(aggregate)) => &aggregate.components,
                     _ => return false,
                 };
-                self.map_members(storage, children, rest, slot)
+                self.map_members(storage, children, rest, slot, unique)
             }
         }
     }
@@ -1642,12 +1751,14 @@ pub fn observe_parts(
             source = parent;
         }
         let source_role = interpretation.loan_role(source);
-        let reborrow = interpretation.reborrow_targets.get(&source);
-        let root_slot = match permissions.controller(source) {
-            Some(Controller::Root(cell)) => interpretation.cell_slot(cell),
-            Some(Controller::Parent(_)) => reborrow.map(|target| target.slot),
-            _ => None,
-        };
+        let projected = interpretation.projected_targets.get(&source);
+        let root_slot =
+            projected
+                .map(|target| target.slot)
+                .or_else(|| match permissions.controller(source) {
+                    Some(Controller::Root(cell)) => interpretation.cell_slot(cell),
+                    _ => None,
+                });
         let target_slots: BTreeSet<SlotId> = root_slot
             .map(|root| BTreeSet::from([root]))
             .unwrap_or_else(|| {
@@ -1699,7 +1810,7 @@ pub fn observe_parts(
                 observation.may.insert(MayFact::parent(role, parent));
             }
         }
-        let storages = reborrow
+        let storages = projected
             .map(|target| target.storage.as_slice())
             .or_else(|| source_role.and_then(|r| interpretation.loan_storage(r)));
         if let Some(storages) = storages {
@@ -1717,7 +1828,7 @@ pub fn observe_parts(
                 }
             }
         }
-        let allocation = reborrow
+        let allocation = projected
             .map(|target| target.allocation)
             .or_else(|| source_role.and_then(|r| interpretation.loan_allocation(r)));
         if let Some(allocation) = allocation {
@@ -1745,6 +1856,22 @@ fn slot_content(storage: &Storage, mut cell: CellId) -> CellId {
         cell = handle.payload;
     }
     cell
+}
+
+/// Check every concrete field, including array elements without a static index.
+/// A nested callback owns separate captures. Calling it can consume one of
+/// them without moving the callback itself.
+fn capture_present(storage: &Storage, cell: CellId) -> bool {
+    let mut pending = vec![cell];
+    while let Some(cell) = pending.pop() {
+        match storage.value(slot_content(storage, cell)) {
+            Ok(RuntimeValue::Aggregate(value)) => pending.extend(&value.components),
+            Ok(RuntimeValue::Array(value)) => pending.extend(&value.elements),
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 /// Whether every prepared child cell concretely modelled below `root` is
@@ -1832,17 +1959,33 @@ fn derive_slot_access(
     (can_read, can_write)
 }
 
-fn arrays_empty_at(storage: &Storage, root: CellId, depth: u32) -> bool {
-    let Ok(RuntimeValue::Array(array)) = storage.value(root) else {
-        return false;
-    };
-    if depth == 0 {
-        return array.elements.is_empty();
+fn arrays_empty_at(storage: &Storage, root: CellId, path: &[MemberStep]) -> bool {
+    // A consuming cursor leaves a hole. Only remaining values can
+    // contradict a guarantee about the elements of the array.
+    if storage.cell(root).is_some_and(|cell| !cell.is_present()) {
+        return true;
     }
-    array
-        .elements
-        .iter()
-        .all(|&cell| arrays_empty_at(storage, cell, depth - 1))
+    match path {
+        [] => {
+            matches!(storage.value(root), Ok(RuntimeValue::Array(array)) if array.elements.is_empty())
+        }
+        [MemberStep::Field(step), tail @ ..] => {
+            match resolve_field_cell(storage, root, std::slice::from_ref(step)) {
+                Ok(child) => arrays_empty_at(storage, child, tail),
+                Err(missing) => missing.inactive,
+            }
+        }
+        [MemberStep::Each, tail @ ..] => {
+            let children = match storage.value(root) {
+                Ok(RuntimeValue::Array(array)) => &array.elements,
+                Ok(RuntimeValue::Aggregate(aggregate)) => &aggregate.components,
+                _ => return false,
+            };
+            children
+                .iter()
+                .all(|&child| arrays_empty_at(storage, child, tail))
+        }
+    }
 }
 
 /// A prepared element family has one tag exactly when all its members agree.

@@ -1,0 +1,26 @@
+import view;
+import view/qt as qt;
+import view/qt/driver as driver;
+import ../count as count;
+import /env as env;
+
+fn observe(n: &i64, e: &platform::Event) -> Option<count::Msg> {
+    let input = (*e).input;
+    if (input.kind == 16) {
+        if (input.frame == 1) {
+            if (!driver::has_label("0") || !driver::click("+")) { abort(); }
+        } else if (*n == 1 && driver::has_label("1")) {
+            let files = env::args();
+            if (len(&files[..]) != 0 && !driver::capture(&files[0][..])) { abort(); }
+            if (!driver::close()) { abort(); }
+        }
+    }
+    Option::None
+}
+
+fn main() -> void {
+    let backend = qt::backend();
+    let result = application(count::boot, count::update, count::screen)
+        .title("Counter test").size(420, 300).on_event(observe).run_model(&backend);
+    match (result) { Result::Ok(1) => {}, _ => abort(), }
+}

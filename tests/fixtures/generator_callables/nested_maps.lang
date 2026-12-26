@@ -1,0 +1,108 @@
+import /mem as mem;
+import /string;
+
+struct Binding<M> { count: usize; emit: fn(usize) -> Option<M>; }
+struct View<M> { actions: Array<Binding<M>>; }
+
+fn button<M>(message: M) -> View<M> {
+    View { actions: [Binding {
+        count: 1,
+        emit: |i| with (pending = Option::Some(move message)) mem::take(&mut pending),
+    }] }
+}
+
+fn column<M>(children: Array<View<M>>) -> View<M> {
+    let @actions = array::<Binding<M>>();
+    for (child in move children) {
+        for (action in move child.actions) { push(&mut actions, move action); }
+    }
+    View { actions: move actions }
+}
+
+fn dispatch<M>(actions: &mut [Binding<M>], @target: usize) -> Option<M> {
+    for (i in 0..len(&actions[..])) {
+        let count = actions[i].count;
+        if (target < count) { return actions[i].emit(target); }
+        target -= count;
+    }
+    Option::None
+}
+
+fn map<A, B>(child: View<A>, f: fn(A) -> B) -> View<B> = .map {
+    let @count: usize = 0;
+    for (action in &child.actions[..]) { count += (*action).count; }
+    View { actions: [Binding {
+        count: count,
+        emit: |target| with (actions = move child.actions, convert = move f) {
+            match (dispatch(&mut actions[..], target)) {
+                Option::Some(m) => Option::Some(convert(move m)),
+                Option::None => Option::None,
+            }
+        },
+    }] }
+}
+
+enum Local { Open(Box<i64>) }
+enum Parent { Pick(Local) }
+enum App { Panel(Parent) }
+fn pick(m: Local) -> Parent { Parent::Pick(move m) }
+fn panel(m: Parent) -> App { App::Panel(move m) }
+
+struct File { id: i64; name: String; }
+struct Model { files: Array<File>; clicked: i64; }
+fn file(id: i64) -> File { File { id: id, name: new() } }
+fn boot() -> Model { Model { files: [file(7), file(9)], clicked: 0 } }
+
+gen rows(files: &[File]) -> View<Local> {
+    for (item in files) {
+        let name = (*item).name.as_bytes();
+        if (len(name) != 0) { abort(); }
+        yield column([button(Local::Open(boxed((*item).id)))]);
+    }
+}
+
+fn view(model: &Model) -> View<App> {
+    let @items = rows(&(*model).files[..]);
+    let @children = array::<View<Local>>();
+    for (child in &mut items) { push(&mut children, move child); }
+    column(move children).map(pick).map(panel)
+}
+
+fn update(model: &mut Model, msg: App) -> void {
+    match (move msg) {
+        App::Panel(Parent::Pick(Local::Open(id))) => {
+            let value = unbox(move id);
+            if (value != (*model).files[0].id) { abort(); }
+            (*model).clicked += 1;
+            let first = remove(&mut (*model).files, 0);
+            push(&mut (*model).files, move first);
+        },
+    }
+}
+
+fn run<S, M>(@init: fn() -> S, @apply: fn(&mut S, M) -> void, @build: fn(&S) -> View<M>) -> S {
+    let @model = init();
+    for (i in 0..3) {
+        let @v = build(&model);
+        let result = dispatch(&mut v.actions[..], 0);
+        match (dispatch(&mut v.actions[..], 1)) {
+            Option::Some(other) => { drop other; },
+            Option::None => abort(),
+        }
+        match (dispatch(&mut v.actions[..], 0)) {
+            Option::Some(_) => abort(),
+            Option::None => {},
+        }
+        drop v;
+        match (move result) {
+            Option::Some(msg) => apply(&mut model, move msg),
+            Option::None => abort(),
+        }
+    }
+    move model
+}
+
+fn main() -> void {
+    let model = run(boot, update, view);
+    if (model.clicked != 3 || model.files[0].id != 9) { abort(); }
+}

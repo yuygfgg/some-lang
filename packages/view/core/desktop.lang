@@ -1,0 +1,282 @@
+import /bytes as bytes;
+import /collections as c;
+import view/platform as p;
+import ./actions as a;
+import ./builder as b;
+import ./errors;
+import ./input as input;
+import ./style as s;
+import ./surface as u;
+import ./window as w;
+
+// A key identifies a declaration. A handle identifies one native lifetime.
+// The main window keeps both zero for the entire run.
+enum Phase { Opening, Active, Dismissed }
+struct Mounted<M> {
+    key: u64;
+    handle: u64;
+    title: Array<u8>;
+    phase: Phase;
+    pending: bool;
+    requested_mode: i32;
+    keys: c::Deque<p::Event>;
+    ui: u::Surface;
+    bindings: Array<a::Binding<M>>;
+}
+
+export struct Desktop<M> {
+    private windows: Array<Mounted<M>>;
+    private last_handle: u64;
+    private theme: Option<s::Theme>;
+}
+
+fn theme(overrides: Option<s::Theme>, e: p::Input) -> s::Theme {
+    let system = if ((e.mods & 32) == 0) { s::light_theme() } else { s::dark_theme() };
+    let resolved = match (overrides) {
+        Option::Some(t) => s::inherit_theme(system, t),
+        Option::None => system,
+    };
+    if ((e.mods & 64) != 0) { s::set_motion(resolved, true) } else { resolved }
+}
+
+export fn desktop<M>(title: Array<u8>, overrides: Option<s::Theme>, ready: p::Input) -> Desktop<M> {
+    let @ui = u::surface(theme(overrides, ready));
+    ui.now = ready.time_ms;
+    ui.viewport = p::rect(0.0, 0.0, ready.width, ready.height);
+    let main = Mounted { key: 0, handle: 0, title: move title, phase: Phase::Active, pending: false, requested_mode: 1,
+        keys: c::deque::<p::Event>(), ui: move ui, bindings: array::<a::Binding<M>>() };
+    Desktop { windows: [move main], last_handle: 0, theme: overrides }
+}
+
+fn active(phase: Phase) -> bool { match (phase) { Phase::Active => true, _ => false, } }
+
+fn find<M>(windows: &[Mounted<M>], key: u64) -> Option<usize> {
+    for (i in 0..len(windows)) {
+        if (windows[i].key == key) { return Option::Some(i); }
+    }
+    Option::None
+}
+
+fn waiting<M>(windows: &[Mounted<M>], input: p::Input) -> Option<usize> {
+    if ((input.kind < 7 || input.kind > 10) && input.kind != 20) { return Option::None; }
+    for (i in 0..len(windows)) {
+        if (windows[i].handle == input.window && windows[i].ui.pending_focus != 0) {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+// A newly mounted field cannot accept input until its frame establishes
+// that it is reachable. Keep typing in order in that window. Presentations
+// and input for other windows must still reach the application.
+export fn poll<B: p::Backend, M>(backend: &B, d: &mut Desktop<M>) -> Option<p::Event> {
+    for (w in &mut (*d).windows[..]) {
+        if ((*w).ui.pending_focus == 0 && !c::deque_is_empty(&(*w).keys)) {
+            return c::deque_pop_front(&mut (*w).keys);
+        }
+    }
+    while (true) {
+        let event = match (p::poll(backend)) {
+            Option::Some(e) => move e,
+            _ => { return Option::None; },
+        };
+        match (waiting(&(*d).windows[..], event.input)) {
+            Option::Some(i) => c::deque_push_back(&mut (*d).windows[i].keys, move event),
+            _ => { return Option::Some(move event); },
+        }
+    }
+    Option::None
+}
+
+// Reject queued input, timers and presentations for retired handles before
+// allowing either a widget or the application observer to see the event.
+export fn route<M>(d: &Desktop<M>, event: &mut p::Input) -> Option<usize> {
+    let windows = &(*d).windows[..];
+    for (i in 0..len(windows)) {
+        if (windows[i].handle != (*event).window) { continue; }
+        match (windows[i].phase) {
+            Phase::Opening => { if ((*event).kind != 1) { return Option::None; } },
+            Phase::Active => { if ((*event).kind == 1) { return Option::None; } },
+            Phase::Dismissed => { return Option::None; },
+        }
+        (*event).window = windows[i].key;
+        // Escape belongs to the displayed modal. An observer can distinguish
+        // its dismissal from an unhandled application shortcut.
+        if ((*event).kind == 7 && (*event).key == 4 && windows[i].ui.displayed.modal != 0) {
+            (*event).target = windows[i].ui.displayed.modal;
+        }
+        return Option::Some(i);
+    }
+    Option::None
+}
+
+fn close<B: p::Backend, M>(backend: &B, window: &mut Mounted<M>) -> Result<void, RunError> {
+    match ((*window).phase) {
+        Phase::Dismissed => { return Result::Ok(()); },
+        _ => {},
+    }
+    u::cancel(&mut (*window).ui);
+    if (!p::close_window(backend, (*window).handle)) { return Result::Err(RunError::Platform); }
+    Result::Ok(())
+}
+
+// A native close with no application message suppresses this declaration
+// until a build omits its key. Release every widget and callback immediately.
+export fn dismiss<B: p::Backend, M>(backend: &B, d: &mut Desktop<M>, i: usize) -> Result<void, RunError> {
+    let @window = remove(&mut (*d).windows, i);
+    close(backend, &mut window)?;
+    window.phase = Phase::Dismissed;
+    window.pending = false;
+    c::deque_clear(&mut window.keys);
+    window.ui = u::surface(s::light_theme());
+    window.bindings = array();
+    push(&mut (*d).windows, move window);
+    Result::Ok(())
+}
+
+export fn cancel<M>(d: &mut Desktop<M>) -> void {
+    while (len(&(*d).windows[..]) != 0) {
+        let @window = remove(&mut (*d).windows, 0);
+        u::cancel(&mut window.ui);
+    }
+}
+
+fn rename<B: p::Backend, M>(backend: &B, window: &mut Mounted<M>, title: Array<u8>) -> Result<void, RunError> {
+    if (!bytes::equal(&(*window).title[..], &title[..])) {
+        if (!p::set_title(backend, (*window).handle, &title[..])) { return Result::Err(RunError::Platform); }
+        (*window).title = move title;
+    }
+    Result::Ok(())
+}
+
+fn build<B: p::Backend, M>(backend: &B, window: &mut Mounted<M>, body: b::View<M>, now: u64,
+    mode: w::WindowMode) -> Result<void, RunError> {
+    let code = match (mode) {
+        w::WindowMode::Normal => 1, w::WindowMode::Minimized => 2,
+        w::WindowMode::Maximized => 3, w::WindowMode::Fullscreen => 4,
+    };
+    // A user can change the window state without updating the model.
+    // An unrelated view rebuild must not reverse that change.
+    if ((*window).requested_mode != code) {
+        if (!p::set_mode(backend, (*window).handle, code)) { return Result::Err(RunError::Platform); }
+        (*window).requested_mode = code;
+    }
+    (*window).ui.now = now;
+    (*window).pending = true;
+    match (u::rebuild(&mut (*window).ui, move body)) {
+        Result::Ok(bindings) => { (*window).bindings = move bindings; Result::Ok(()) },
+        Result::Err(err) => Result::Err(RunError::View(err)),
+    }
+}
+
+fn reconcile<B: p::Backend, M>(backend: &B, d: &mut Desktop<M>, item: w::Window<M>, now: u64) -> Result<void, RunError> {
+    let window = match (find(&(*d).windows[..], item.key)) {
+        Option::Some(i) => {
+            let @mounted = remove(&mut (*d).windows, i);
+            match (mounted.phase) {
+                Phase::Dismissed => {},
+                _ => rename(backend, &mut mounted, move item.title)?,
+            }
+            if (active(mounted.phase)) { build(backend, &mut mounted, move item.body, now, item.state)?; }
+            move mounted
+        },
+        Option::None => {
+            if ((*d).last_handle == 0xffffffffffffffff) { return Result::Err(RunError::View(BuildError::Exhausted)); }
+            (*d).last_handle += 1;
+            let handle = (*d).last_handle;
+            if (!p::open_window(backend, handle, item.key, &item.title[..], item.spec)) {
+                return Result::Err(RunError::Platform);
+            }
+            // Ready supplies the actual dimensions and palette. A newer
+            // model may supersede this description before that event.
+            Mounted { key: item.key, handle: handle, title: move item.title,
+                phase: Phase::Opening, pending: false, requested_mode: 1,
+                keys: c::deque::<p::Event>(), ui: u::surface(s::light_theme()), bindings: array::<a::Binding<M>>() }
+        },
+    };
+    push(&mut (*d).windows, move window);
+    Result::Ok(())
+}
+
+export fn rebuild<B: p::Backend, M>(backend: &B, d: &mut Desktop<M>, now: u64, title: Option<Array<u8>>,
+    mode: w::WindowMode, main: b::View<M>, others: Array<w::Window<M>>) -> Result<void, RunError> {
+    // Validate keys before opening, closing or refreshing any window.
+    let @keys = c::set::<u64>();
+    for (item in &others[..]) {
+        if ((*item).key == 0 || !c::set_insert(&mut keys, (*item).key)) {
+            return Result::Err(RunError::DuplicateWindow((*item).key));
+        }
+    }
+    let @i = len(&(*d).windows[..]);
+    while (i > 0) {
+        i -= 1;
+        let key = (*d).windows[i].key;
+        if (key != 0 && !c::set_contains(&keys, key)) {
+            let @retired = remove(&mut (*d).windows, i);
+            close(backend, &mut retired)?;
+        }
+    }
+    let root_index = match (find(&(*d).windows[..], 0)) { Option::Some(i) => i, _ => abort(), };
+    let @root = remove(&mut (*d).windows, root_index);
+    match (move title) {
+        Option::Some(value) => rename(backend, &mut root, move value)?,
+        _ => {},
+    }
+    build(backend, &mut root, move main, now, mode)?;
+    push(&mut (*d).windows, move root);
+    for (item in move others) { reconcile(backend, &mut *d, move item, now)?; }
+    Result::Ok(())
+}
+
+export fn submit<B: p::Backend, M>(backend: &B, d: &mut Desktop<M>, now: u64,
+    deadline: Option<u64>) -> Result<void, RunError> {
+    // Local input only schedules its own window. Visit the original
+    // entries backwards so moving a window to the end cannot revisit it.
+    let @i = len(&(*d).windows[..]);
+    while (i > 0) {
+        i -= 1;
+        if (!(*d).windows[i].pending) { continue; }
+        let @window = remove(&mut (*d).windows, i);
+        let target = p::target(backend, window.handle);
+        window.pending = false;
+        window.ui.now = now;
+        u::submit(&target, &mut window.ui)?;
+        // Application subscriptions share one clock on the main window.
+        input::schedule(&target, &window.ui, if (window.key == 0) { deadline } else { Option::None });
+        push(&mut (*d).windows, move window);
+    }
+    Result::Ok(())
+}
+
+fn message<M>(window: &mut Mounted<M>, emission: input::Emission) -> Option<M> {
+    let node = match (u::index(&(*window).ui, emission.id)) {
+        Option::Some(j) => j, _ => { return Option::None; },
+    };
+    match ((*window).ui.tree.nodes[node].action) {
+        Option::Some(index) => a::dispatch(&mut (*window).bindings[..], index, move emission.signal),
+        _ => Option::None,
+    }
+}
+
+export fn dispatch<B: p::Backend, M>(backend: &B, d: &mut Desktop<M>, i: usize,
+    event: &p::Event) -> Array<M> {
+    let @window = remove(&mut (*d).windows, i);
+    let e = (*event).input;
+    if (e.kind == 1 || e.kind == 15) {
+        window.phase = Phase::Active;
+        window.ui.theme = theme((*d).theme, e);
+    }
+    let target = p::target(backend, window.handle);
+    let signals = input::dispatch(&target, &mut window.ui, event);
+    window.pending = true;
+    let @messages = array::<M>();
+    for (signal in move signals) {
+        match (message(&mut window, move signal)) {
+            Option::Some(m) => push(&mut messages, move m),
+            _ => {},
+        }
+    }
+    push(&mut (*d).windows, move window);
+    move messages
+}

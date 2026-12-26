@@ -1,0 +1,68 @@
+import /bytes as bytes;
+import /fmt/raw as out;
+import /unwrap;
+import view;
+import view/qt as qt;
+import view/qt/driver as driver;
+import ../document as doc;
+import ../editor as editor;
+
+fn click(label: &[u8]) -> void {
+    if (!driver::click(label)) { abort(); }
+}
+
+fn capture(file: &[u8]) -> void {
+    if (!driver::capture(file)) { abort(); }
+    out::write_bytes(file);
+    out::write_bytes("\n");
+}
+
+fn replacement() -> &[u8] { "At dusk, one small blue boat was still out on the water." }
+
+fn advance(stage: &mut i64, m: &editor::Model, e: platform::Input) -> void {
+    if (e.kind != 16) { return; }
+    let d = &(*m).document;
+    let current = doc::text(d, (*d).selected);
+    if (*stage == 0 && driver::has_label("Paragraph 1")) {
+        capture("manuscript.png");
+        click("Last");
+    } else if (*stage == 1 && driver::has_label("Paragraph 10000")) {
+        if ((*d).selected != 9999 || editor::range(m).end != 10000) { abort(); }
+        click("+ Paragraph");
+    } else if (*stage == 2 && driver::has_label("Paragraph 10001")) {
+        if (len(current) != 0 || !driver::pointer(4, 520.0, 638.0)
+            || !driver::pointer(5, 520.0, 638.0)) { abort(); }
+    } else if (*stage == 3 && driver::editor("", false)) {
+        if (!driver::commit(replacement())) { abort(); }
+    } else if (*stage == 4 && driver::editor(replacement(), false) && driver::has_label(replacement())) {
+        if (!bytes::equal(current, replacement())) { abort(); }
+        capture("edited.png");
+        click("Undo");
+    } else if (*stage == 5 && driver::has_label("Empty paragraph")) {
+        if (len(current) != 0) { abort(); }
+        click("Redo");
+    } else if (*stage == 6 && driver::has_label(replacement())) {
+        click("Move up");
+    } else if (*stage == 7 && driver::has_label("Paragraph 10000")) {
+        if (doc::key(d, 9999) != 10001 || !bytes::equal(current, replacement())) { abort(); }
+        if (!driver::resize(426, 620)) { abort(); }
+    } else if (*stage == 8 && driver::has_button("+ Add") && driver::has_label(replacement())) {
+        capture("compact.png");
+        click("Delete");
+    } else if (*stage == 9 && doc::count(d) == 10000 && driver::has_label(current)) {
+        click("Undo");
+    } else if (*stage == 10 && driver::has_label(replacement())) {
+        if (!driver::close()) { abort(); }
+    } else { return; }
+    *stage += 1;
+}
+
+fn main() -> void {
+    let backend = qt::backend();
+    let m = editor::app().on_event(|m, e| with (stage = 0) {
+        advance(&mut stage, m, (*e).input);
+        editor::observe(m, e)
+    }).run_model(&backend).unwrap();
+    if (m.width != 426.0 || doc::count(&m.document) != 10001 ||
+        m.document.selected != 9999 || !bytes::equal(doc::text(&m.document, 9999), replacement())) { abort(); }
+}

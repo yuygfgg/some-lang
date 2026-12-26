@@ -1,0 +1,16 @@
+import ../core/style;
+import ../core/widget;
+import view/platform as p;
+fn main() -> void {
+    let patch = inherit_theme(theme().reduced_motion(true), theme().accent(0xff112233));
+    let inherited = inherit_theme(dark_theme(), patch);
+    if (!inherited.reduced_motion || inherited.accent != 0xff112233) { abort(); }
+    let t = inherit_theme(dark_theme(), theme().accent(0xff876540));
+    let p1 = primary(&t, ButtonStatus::Active);
+    if (p1.fill != 0xff876540 || merge(p1, paint().background(0)).fill != 0) { abort(); }
+    let @b = button_state();
+    let e = Interaction { phase: Phase::Down, input: p::input(4), bounds: p::rect(0.0, 0.0, 10.0, 10.0),
+        focused: false, inside: true, region: Option::None, displayed_range: p::no_range(), reduced_motion: false };
+    let reply = interact(&mut *b, &e, &[]);
+    match (reply.capture) { Capture::Click => {}, _ => abort(), }
+}

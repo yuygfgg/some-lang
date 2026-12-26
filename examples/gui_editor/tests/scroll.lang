@@ -1,0 +1,150 @@
+import /algorithm as alg;
+import /fmt/raw as out;
+import /time as time;
+import /unwrap;
+import /wait as wait;
+import view;
+import view/qt as qt;
+import view/qt/driver as driver;
+import ../document as doc;
+import ../editor as editor;
+
+struct Trace {
+    offset: i64;
+    flush_ms: u64;
+    observed_ns: u64;
+    delivered: usize;
+}
+
+// A lost wheel or a failed click must fail this unattended probe instead
+// of leaving the offscreen event loop waiting for another input.
+fn await_progress(ready: &wait::Event) -> void {
+    let timer = wait::after_ms(60000);
+    let selector = wait::selector();
+    let _ = wait::add(&selector, ready);
+    let _ = wait::add(&selector, &timer);
+    match (wait::select(&selector)) {
+        Option::Some(0) => {},
+        _ => { out::write_bytes("Timed out waiting for the next scroll checkpoint\n"); abort(); },
+    }
+}
+
+// The producer never waits for a frame between wheel events. Use absolute
+// deadlines so a delayed wake does not slow every subsequent event.
+fn produce(clock: time::Instant, count: usize, period_ms: u64, step: i32) -> Array<u64> {
+    let @posted = array::<u64>();
+    let origin = time::elapsed_ns(clock);
+    for (i in 0..count) {
+        let due = origin + (i as u64) * period_ms * 1000000;
+        let now = time::elapsed_ns(clock);
+        if (now < due) { wait::sleep_ms(((due - now + 999999) / 1000000) as u32); }
+        push(&mut posted, time::elapsed_ns(clock));
+        if (!driver::wheel(110.0, 180.0, step)) { abort(); }
+    }
+    move posted
+}
+
+fn number(n: usize) -> void { out::write_i64(n as i64); }
+
+fn distribution(label: &[u8], values: &mut [u64]) -> void {
+    out::write_bytes(label);
+    let n = len(&*values);
+    if (n == 0) { out::write_bytes("n/a\n"); return; }
+    alg::sort_by(&mut values[..], |a, b| *a < *b);
+    out::write_i64(values[(n - 1) / 2] as i64);
+    out::write_bytes("/");
+    out::write_i64(values[(95 * n - 1) / 100] as i64);
+    out::write_bytes("\n");
+}
+
+fn report(name: &[u8], trace: &[Trace], posted: &[u64], base: i64, step: i64,
+    previous: usize) -> usize {
+    let @gaps = array::<u64>();
+    let @ages = array::<u64>();
+    let @last_ms: u64 = 0;
+    let @shown: usize = 0;
+    let @sent: usize = 0;
+    let @peak: usize = 0;
+    let @delivered = previous;
+    for (sample in trace) {
+        let y = (*sample).offset - base;
+        if (y <= 0 || y > (len(posted) as i64) * step) { continue; }
+        if (y % step != 0) { abort(); }
+        let through = (y / step) as usize;
+        if (through == shown) { continue; }
+        let t = (*sample).observed_ns;
+        while (sent < len(posted) && posted[sent] <= t) { sent += 1; }
+        if (through < shown || through > sent) { abort(); }
+        if (sent - shown > peak) { peak = sent - shown; }
+        // Coalesced input still covers each original wheel step once.
+        for (i in shown..through) { push(&mut ages, (t - posted[i] + 500000) / 1000000); }
+        if (shown > 0) { push(&mut gaps, (*sample).flush_ms - last_ms); }
+        last_ms = (*sample).flush_ms;
+        delivered = (*sample).delivered;
+        shown = through;
+    }
+    if (shown != len(posted)) { abort(); }
+    out::write_bytes(name);
+    out::write_bytes("  posted="); number(sent);
+    out::write_bytes("  delivered="); number(delivered - previous);
+    out::write_bytes("  frames="); number(len(&gaps[..]) + 1);
+    out::write_bytes("  peak outstanding="); number(peak);
+    out::write_bytes("\n");
+    distribution("  flush interval p50/p95 ms  ", &mut gaps[..]);
+    distribution("  wheel to observation p50/p95 ms  ", &mut ages[..]);
+    delivered
+}
+
+fn main() -> void {
+    let b = qt::backend();
+    let clock = time::now();
+    let steady = wait::event();
+    let burst = wait::event();
+    let done = wait::event();
+    let sender = spawn(|| with (a = clone(&steady), b = clone(&burst), finished = clone(&done)) {
+        await_progress(&a);
+        let slow = produce(clock, 120, 16, 8);
+        await_progress(&b);
+        let fast = produce(clock, 240, 4, 46);
+        await_progress(&finished);
+        (move slow, move fast)
+    });
+    let @frames = array::<Trace>();
+    let m = editor::app().on_event(|m, event| with (a = move steady, b = move burst,
+        log = &mut frames, phase = 0, delivered = 0 as usize) {
+        let e = (*event).input;
+        if (e.kind == 6) { delivered += 1; }
+        if (e.kind == 16) {
+            // Read the committed slider. The model may already contain
+            // the next scroll position while this frame is on screen.
+            let position = driver::slider_value("Scroll position").unwrap();
+            if (position > (*m).offset || position < 0.0 || position > 12000.0) { abort(); }
+            if (position != (position as i64) as f64) { abort(); }
+            let frame = Trace { offset: position as i64, flush_ms: e.time_ms,
+                observed_ns: time::elapsed_ns(clock), delivered: delivered };
+            push(&mut *log, frame);
+            if (phase == 0) {
+                if (position != 0.0 || e.width != 1000.0 || e.height != 700.0) { abort(); }
+                phase = 1;
+                wait::signal(&a);
+            } else if (phase == 1 && position == 960.0) {
+                phase = 2;
+                wait::signal(&b);
+            } else if (phase == 2 && position == 12000.0) {
+                phase = 3;
+                // Row 262 is the first completely visible row.
+                if (!driver::pointer(4, 110.0, 178.0) || !driver::pointer(5, 110.0, 178.0)) { abort(); }
+            } else if (phase == 3 && driver::has_label("Paragraph 262")) {
+                phase = 4;
+                if (!driver::close()) { abort(); }
+            }
+        }
+        editor::observe(m, event)
+    }).run_model(&b).unwrap();
+    wait::signal(&done);
+    let (slow, fast) = join(move sender);
+    if (m.offset != 12000.0 || doc::key(&m.document, m.document.selected) != 262) { abort(); }
+    let seen = report("steady", &frames[..], &slow[..], 0, 8, 0);
+    let _ = report("burst", &frames[..], &fast[..], 960, 46, seen);
+    out::write_bytes("offset=12000  selected=262\n");
+}

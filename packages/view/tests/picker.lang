@@ -1,0 +1,72 @@
+import /string;
+import /unwrap;
+import view;
+import view/headless as h;
+
+struct File { id: i64; name: String; }
+struct Model { files: Array<File>; history: i64; }
+enum PickerMsg { Open(Box<i64>) }
+enum Msg { Picker(PickerMsg), Close }
+
+fn boot() -> Model {
+    Model {
+        files: [
+            File { id: 2, name: "Lake".to_string().unwrap() },
+            File { id: 4, name: "Forest".to_string().unwrap() },
+        ],
+        history: 0,
+    }
+}
+
+gen file_rows(files: &[File]) -> View<PickerMsg> {
+    for (file in files) {
+        let id = (*file).id;
+        yield row([
+            text((*file).name.as_bytes()).width(layout::Length::Fill).into_view(),
+            button("Open").on_press(PickerMsg::Open(boxed(id))).width(80).height(40).into_view(),
+        ]).key(id).width(layout::Length::Fill).into_view();
+    }
+}
+
+fn picker(files: &[File]) -> View<PickerMsg> {
+    if (len(files) == 0) { return text("No files").into_view(); }
+    let rows = column(file_rows(files)).width(layout::Length::Fill).into_view();
+    scrollable(move rows).width(layout::Length::Fill).height(80).into_view()
+}
+
+fn from_picker(msg: PickerMsg) -> Msg { Msg::Picker(move msg) }
+
+fn screen(m: &Model) -> View<Msg> {
+    column([
+        picker(&(*m).files[..]).map(from_picker),
+        button("Read only").width(120).height(40).into_view(),
+        button("Close file").on_press(Msg::Close).width(120).height(40).into_view(),
+    ]).into_view()
+}
+
+fn update(m: &mut Model, msg: Msg) -> void {
+    match (move msg) {
+        Msg::Picker(PickerMsg::Open(id)) => {
+            if ((*m).history == 0) {
+                let first = remove(&mut (*m).files, 0);
+                push(&mut (*m).files, move first);
+            }
+            (*m).history = (*m).history * 10 + unbox(move id);
+        },
+        Msg::Close => { (*m).history *= 10; },
+    }
+}
+
+fn main() -> void {
+    let b = h::backend([
+        h::pointer(4, 280.0, 20.0), h::pointer(5, 280.0, 20.0),
+        // File 2 moved to the second row. Enter must follow its focus.
+        h::key(7, 2, 0), h::key(8, 2, 0),
+        // Tab skips the disabled button and selects Close file.
+        h::key(7, 1, 0), h::key(7, 3, 0), h::key(8, 3, 0),
+        h::pointer(4, 60.0, 100.0), h::pointer(5, 60.0, 100.0),
+        h::pointer(4, 280.0, 20.0), h::pointer(5, 280.0, 20.0),
+    ]);
+    let m = application(boot, update, screen).size(320, 160).run_model(&b).unwrap();
+    if (m.history != 2204 || !equal(m.files[0].name.as_bytes(), "Forest")) { abort(); }
+}

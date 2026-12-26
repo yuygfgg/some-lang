@@ -1,0 +1,154 @@
+import /unwrap;
+import view;
+import view/headless as h;
+import view/platform as p;
+
+enum Child { Request(Box<i64>), Press(Box<i64>) }
+enum Msg { Child(Child), Command(i32) }
+struct Model {
+    selected: i64; accept: bool; order: i32; interval: u32; slide: bool;
+    requests: i64; hits: i64;
+}
+
+fn boot() -> Model {
+    Model { selected: 2, accept: true, order: 0, interval: 0, slide: false, requests: 0, hits: 0 }
+}
+
+fn update(m: &mut Model, msg: Msg) -> void {
+    match (move msg) {
+        Msg::Child(Child::Request(id)) => {
+            let key = unbox(move id);
+            (*m).requests = (*m).requests * 10 + key;
+            if ((*m).accept) { (*m).selected = key; }
+        },
+        Msg::Child(Child::Press(id)) => { (*m).hits = (*m).hits * 10 + unbox(move id); },
+        Msg::Command(key) => match (key) {
+            5 => { (*m).accept = false; },
+            6 => { (*m).accept = true; },
+            7 => { (*m).interval = 100; },
+            8 => { (*m).slide = true; },
+            9 => { (*m).selected = 1; },
+            10 => { (*m).selected = 3; },
+            _ => { (*m).order = key; },
+        },
+    }
+}
+
+fn observe(m: &Model, e: &p::Event) -> Option<Msg> {
+    if ((*m).slide && (*e).input.kind == 8) {
+        // A 180-unit page has to travel 20 units to enter this viewport.
+        if ((*e).input.time_ms == 32 && (*m).hits != 0) { abort(); }
+        if ((*e).input.time_ms == 96 && (*m).hits != 1) { abort(); }
+    }
+    if ((*e).input.kind == 7 && (*e).input.key >= 5) {
+        return Option::Some(Msg::Command((*e).input.key));
+    }
+    Option::None
+}
+
+fn page(key: i64) -> View<Child> {
+    button("Open").width(180).key(key).on_press(Child::Press(boxed(key))).into_view()
+}
+
+fn request(key: i64) -> Child { Child::Request(boxed(key)) }
+fn wrap_child(child: Child) -> Msg { Msg::Child(move child) }
+
+fn screen(m: &Model) -> View<Msg> {
+    let pages = match ((*m).order) {
+        11 => [page(2), page(1), page(3)],
+        12 => [page(3), page(1)],
+        13 => [page(1), page(2)],
+        14 => [page(2)],
+        15 => array::<View<Child>>(),
+        _ => [page(1), page(2), page(3)],
+    };
+    let effect = if ((*m).slide) { Transition::Slide } else { Transition::Instant };
+    let options = carousel_options().interval_ms((*m).interval).transition(effect);
+    let inner = selected_carousel(options, move pages, (*m).selected, request).into_view().map(wrap_child);
+    // Swiping the inner page must never turn its parent.
+    carousel(carousel_options().interval_ms(0), [move inner, text("Outer").into_view()]).into_view()
+}
+
+fn press_key(t: u64, code: i32) -> p::Event {
+    let @e = h::key(7, code, 0);
+    e.input.time_ms = t;
+    move e
+}
+
+fn at(t: u64, kind: i32, x: f64) -> p::Event {
+    let @e = h::pointer(kind, x, 40.0);
+    e.input.time_ms = t;
+    move e
+}
+
+fn check(script: Array<p::Event>, delay: u32, selected: i64, requests: i64, hits: i64) -> void {
+    let b = h::delayed(move script, delay);
+    let m = application(boot, update, screen).size(200, 80).on_event(observe).run_model(&b).unwrap();
+    if (m.selected != selected || m.requests != requests || m.hits != hits) { abort(); }
+    let stats = h::stats(&b);
+    if (stats.submitted != stats.presented) { abort(); }
+    let last = h::last_scene(&b);
+    if (len(&last.nodes[..]) != 1 || last.nodes[0].role != 2) { abort(); }
+}
+
+fn main() -> void {
+    // Ignore the first deadline. Unrelated updates must not restart
+    // either interval. Focus moves only when the model accepts the key.
+    check([
+        press_key(0, 7), press_key(1, 5), press_key(2, 1),
+        press_key(101, 2), h::key(8, 2, 0), press_key(145, 6),
+        press_key(199, 2), h::key(8, 2, 0), press_key(201, 2), h::key(8, 2, 0),
+        press_key(299, 2), h::key(8, 2, 0), press_key(301, 2), h::key(8, 2, 0),
+    ], 0, 1, 331, 22331);
+
+    // An ignored swipe consumes the gesture and resets the deadline.
+    // A move can cross the threshold before release. Do not send twice.
+    check([
+        press_key(0, 7), press_key(1, 5), at(45, 4, 170.0), at(50, 3, 50.0), at(55, 5, 40.0),
+        press_key(60, 6), at(110, 4, 80.0), at(111, 5, 80.0),
+        at(151, 4, 80.0), at(152, 5, 80.0),
+        at(170, 4, 40.0), at(175, 5, 150.0), at(260, 4, 80.0), at(261, 5, 80.0),
+        at(276, 4, 80.0), at(277, 5, 80.0),
+    ], 0, 3, 3323, 2323);
+
+    // Reordering keeps the key. Missing pages use the first available
+    // key without notifying the model. Restore the model key on return.
+    check([
+        press_key(1, 1), press_key(2, 11), press_key(3, 2), h::key(8, 2, 0),
+        press_key(5, 12), press_key(6, 2), h::key(8, 2, 0),
+        press_key(8, 16), press_key(9, 2), h::key(8, 2, 0),
+        press_key(10, 7), press_key(11, 14), press_key(121, 15), press_key(260, 16),
+        at(265, 4, 80.0), at(266, 5, 80.0), press_key(270, 9), press_key(271, 2), h::key(8, 2, 0),
+    ], 0, 1, 0, 23221);
+
+    // The first swipe sees the old order. A second swipe before the
+    // new frame cannot skip another page. A click still sees page 2.
+    check([
+        press_key(11, 11), at(12, 4, 160.0), at(13, 5, 40.0),
+        at(14, 4, 40.0), at(15, 5, 160.0), at(16, 4, 80.0), at(17, 5, 80.0),
+        at(45, 4, 80.0), at(46, 5, 80.0),
+    ], 10, 3, 3, 23);
+
+    // A removed target followed by a new page with the same key is
+    // not the original swipe target. Do not redirect the gesture.
+    check([
+        at(11, 4, 160.0), press_key(12, 13), press_key(13, 16), at(14, 5, 40.0),
+        at(45, 4, 80.0), at(46, 5, 80.0),
+    ], 10, 2, 0, 2);
+
+    // A gesture that starts outside the button has no captured child.
+    // Switching away and back must still cancel the original gesture.
+    check([
+        press_key(10, 9), at(11, 4, 195.0), press_key(12, 10), press_key(13, 9),
+        at(14, 5, 40.0), at(15, 4, 80.0), at(16, 5, 80.0),
+    ], 0, 1, 0, 1);
+
+    // A slide from a right swipe enters on the left. Focus follows
+    // the incoming page once its button reaches the viewport.
+    check([
+        press_key(0, 8), at(1, 4, 40.0), at(2, 5, 160.0),
+        press_key(32, 2), h::key(8, 2, 0), press_key(96, 2), h::key(8, 2, 0),
+        at(130, 4, 10.0), at(131, 5, 10.0),
+        at(300, 4, 80.0), at(301, 5, 80.0),
+    ], 0, 1, 1, 111);
+}

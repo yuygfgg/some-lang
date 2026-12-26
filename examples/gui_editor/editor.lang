@@ -1,0 +1,316 @@
+import /bytes as bytes;
+import /num as num;
+import /string as str;
+import /unwrap;
+import view;
+import view/controls/scrollbar;
+import view/controls/themes as themes;
+import view/controls/virtual_list as lists;
+import view/platform as p;
+import ./document as doc;
+import ./brand as brand;
+
+export struct Model {
+    document: doc::Document;
+    width: f64;
+    height: f64;
+    offset: f64;
+}
+
+export enum Msg {
+    Resize(f64, f64),
+    Select(usize, i64),
+    Scroll(f64),
+    Edit(i64, str::String),
+    Add,
+    Delete,
+    Shift(bool),
+    Undo,
+    Redo,
+}
+
+export fn boot() -> Model {
+    Model { document: doc::sample(10000), width: 1000.0, height: 700.0, offset: 0.0 }
+}
+
+export fn observe(model: &Model, event: &p::Event) -> Option<Msg> {
+    let e = (*event).input;
+    if (e.kind == 1 || e.kind == 2) { return Option::Some(Msg::Resize(e.width, e.height)); }
+    Option::None
+}
+
+struct Sizes {
+    stacked: bool;
+    margin: i64;
+    gap: i64;
+    header: i64;
+    outline: f64;
+    heading: i64;
+    row: i64;
+}
+
+// A compact window stacks the outline over the page. Both the virtual
+// list and its scrollbar use the actual remaining height of the outline.
+fn sizes(m: &Model) -> Sizes {
+    let stacked = (*m).width < 760.0;
+    let compact = stacked || (*m).height < 520.0;
+    let margin = if (compact) { 12 } else { 24 };
+    let gap = if (compact) { 12 } else { 18 };
+    let header = if (compact) { 40 } else { 50 };
+    let heading = if (compact) { 46 } else { 58 };
+    let row = if (compact) { 38 } else { 46 };
+    let available = (*m).height - ((2 * margin + gap + header) as f64);
+    let slots = if ((*m).height >= 650.0) { 3 } else if ((*m).height >= 500.0) { 2 } else { 1 };
+    let outline = if (stacked) { (heading + slots * row) as f64 } else { available };
+    Sizes { stacked: stacked, margin: margin, gap: gap, header: header,
+        outline: outline, heading: heading, row: row }
+}
+
+fn viewport(s: Sizes) -> f64 { s.outline - (s.heading as f64) }
+
+export fn range(m: &Model) -> lists::RowRange {
+    let s = sizes(m);
+    lists::fixed(doc::count(&(*m).document), s.row as f64, (*m).offset, viewport(s), 1)
+}
+
+// Preserve the first visible row and its fractional inset. At the end,
+// keep the last row in view. A visible selection takes precedence.
+fn resize(m: &mut Model, w: f64, h: f64) -> bool {
+    let old = sizes(&*m);
+    let step = old.row as f64;
+    let top = (*m).offset;
+    let bottom = top + viewport(old);
+    let count = doc::count(&(*m).document) as f64;
+    let selected = ((*m).document.selected as f64) * step;
+    (*m).width = w;
+    (*m).height = h;
+    let next = sizes(&*m);
+    let row = next.row as f64;
+    (*m).offset = if (top > 0.0 && bottom >= count * step) {
+        count * row - viewport(next)
+    } else { (top / step) * row };
+    selected >= top && selected + step <= bottom
+}
+
+fn reveal(m: &mut Model) -> void {
+    let s = sizes(&*m);
+    let h = viewport(s);
+    let start = ((*m).document.selected as f64) * (s.row as f64);
+    let end = start + (s.row as f64);
+    if ((*m).offset > start) { (*m).offset = start; }
+    else if ((*m).offset + h < end) { (*m).offset = end - h; }
+}
+
+export fn update(m: &mut Model, msg: Msg) -> void {
+    let @show = true;
+    match (move msg) {
+        Msg::Resize(w, h) => { show = resize(&mut *m, w, h); },
+        Msg::Scroll(y) => { (*m).offset = y; show = false; },
+        Msg::Edit(id, value) => {
+            doc::write(&mut (*m).document, id, str::into_bytes(move value));
+            return;
+        },
+        Msg::Select(index, id) => {
+            let d = &mut (*m).document;
+            if (index >= doc::count(&*d) || doc::key(&*d, index) != id) { return; }
+            (*d).selected = index;
+        },
+        Msg::Add => doc::add(&mut (*m).document),
+        Msg::Delete => doc::delete(&mut (*m).document),
+        Msg::Shift(up) => doc::shift(&mut (*m).document, up),
+        Msg::Undo => doc::undo(&mut (*m).document),
+        Msg::Redo => doc::redo(&mut (*m).document),
+    }
+    if (show) { reveal(&mut *m); }
+    let shown = range(&*m);
+    (*m).offset = shown.offset;
+}
+
+fn number(prefix: &[u8], value: usize) -> Array<u8> {
+    let digits = num::format_radix(value, 10).unwrap();
+    let @out = bytes::copy(prefix);
+    bytes::append(&mut out, &digits[..]);
+    move out
+}
+
+fn tool(name: &[u8], action: Msg, enabled: bool, width: i64) -> View<Msg> {
+    let b: Button<Msg> = button(name).style(themes::quiet).padding(0).width(width).height(32);
+    if (enabled) { (move b).on_press(move action).into_view() } else { (move b).into_view() }
+}
+
+fn header(m: &Model, s: Sizes, t: Theme) -> View<Msg> {
+    let narrow = (*m).width < 580.0;
+    let d = &(*m).document;
+    let @items: Array<View<Msg>> = [
+        canvas(brand::mark).width(40).height(40).rounded(11).fill(t.accent).into_view(),
+    ];
+    if ((*m).width >= 390.0) {
+        push(&mut items, text("Margins").bold().size(if (narrow) { 20 } else { 26 }).into_view());
+    }
+    let description = if ((*m).width >= 720.0) { "Working copy in memory" } else { "" };
+    push(&mut items, text(description).size(13).foreground(t.secondary).width(layout::Length::Fill).into_view());
+    push(&mut items, tool("Undo", Msg::Undo, doc::can_undo(d), 54));
+    push(&mut items, tool("Redo", Msg::Redo, doc::can_redo(d), 54));
+    let label = if (narrow) { "+ Add" } else { "+ Paragraph" };
+    let w = if (narrow) { 74 } else { 128 };
+    push(&mut items, button(label).padding(0).width(w).height(38)
+        .key(doc::key(d, (*d).selected)).on_press(Msg::Add).into_view());
+    row(move items).width(layout::Length::Fill).height(s.header)
+        .spacing(if (narrow) { 6 } else { 12 }).align_y(layout::Align::Center).into_view()
+}
+
+fn listing(t: &Theme, status: ButtonStatus) -> Paint {
+    let fill: u32 = match (status) {
+        ButtonStatus::Hovered => 0xfff3f4ed,
+        ButtonStatus::Pressed => 0xffe2ece5,
+        _ => 0,
+    };
+    paint().background(fill).color((*t).foreground)
+}
+
+fn current(t: &Theme, status: ButtonStatus) -> Paint {
+    paint().background(0xffdcefe8).color((*t).accent)
+}
+
+// Prefer a word break. A long word still needs a valid UTF-8 boundary.
+fn brief(value: &[u8], limit: usize) -> Array<u8> {
+    if (len(value) <= limit) { return bytes::copy(value); }
+    let @end = limit;
+    while (end > 0 && value[end] != 32) { end -= 1; }
+    if (end < limit / 2) {
+        end = limit;
+        while (end > 0 && (value[end] & 0xc0) == 0x80) { end -= 1; }
+    }
+    let @label = bytes::copy(&value[..end]);
+    bytes::append(&mut label, "...");
+    move label
+}
+
+fn excerpt(d: &doc::Document, i: usize, h: i64, limit: usize, t: Theme) -> View<Msg> {
+    let id = doc::key(d, i);
+    let digits = number("", i + 1);
+    let content = doc::text(d, i);
+    let shown = if (len(content) == 0) { "Empty paragraph" } else { content };
+    let snippet = brief(shown, limit);
+    let selected = i == (*d).selected;
+    let rule = if (selected) { current } else { listing };
+    let serial = if (selected) { t.accent } else { t.secondary };
+    let body: View<Msg> = row([
+        text(&digits[..]).size(12).width(48).foreground(serial).into_view(),
+        text(&snippet[..]).size(14).width(layout::Length::Fill).into_view(),
+    ]).width(layout::Length::Fill).height(layout::Length::Fill).padding([0, 14])
+        .align_y(layout::Align::Center).into_view();
+    let @label = number("Paragraph ", i + 1);
+    bytes::append(&mut label, ". ");
+    bytes::append(&mut label, shown);
+    button(move body).label(&label[..]).key(id).style(rule).padding(0).rounded(6)
+        .width(layout::Length::Fill).height(h).on_press(Msg::Select(i, id)).into_view()
+}
+
+fn drag(signal: Signal) -> Msg {
+    match (move signal) { Signal::Scroll(offset) => Msg::Scroll(offset), _ => abort(), }
+}
+
+fn outline(m: &Model, s: Sizes, t: Theme) -> View<Msg> {
+    let d = &(*m).document;
+    let last = doc::count(d) - 1;
+    let @title = number("Outline  (", last + 1);
+    bytes::append(&mut title, ")");
+    let head = row([
+        text(&title[..]).size(15).bold().width(layout::Length::Fill).into_view(),
+        tool("First", Msg::Select(0, doc::key(d, 0)), true, 48),
+        tool("Last", Msg::Select(last, doc::key(d, last)), true, 48),
+    ]).width(layout::Length::Fill).height(s.heading).padding([0, 14])
+        .align_y(layout::Align::Center).into_view();
+    let shown = range(m);
+    let @items = array::<View<Msg>>();
+    let limit: usize = if (s.stacked && (*m).width >= 420.0) { 30 } else { 20 };
+    for (i in shown.first..shown.end) { push(&mut items, excerpt(d, i, s.row, limit, t)); }
+    let body = lists::windowed(shown, move items).into_view();
+    let scroll = scrollable(move body).offset_y(shown.offset).on_scroll(|y| Msg::Scroll(y))
+        .width(layout::Length::Fill).height(layout::Length::Fill).into_view();
+    let bar = scrollbar(shown.total, shown.offset, s.row as f64).on_action(drag).into_view();
+    let rows = row([move scroll, move bar]).width(layout::Length::Fill)
+        .height(layout::Length::Fill).padding([0, 4]).into_view();
+    let panel = column([move head, move rows]).rounded(16).style(themes::card).clip();
+    if (s.stacked) { (move panel).width(layout::Length::Fill).height(s.outline).into_view() }
+    else { (move panel).width(292).height(layout::Length::Fill).into_view() }
+}
+
+fn preview(d: &doc::Document, s: Sizes, t: Theme) -> View<Msg> {
+    let selected = (*d).selected;
+    let end = if (selected + 4 < doc::count(d)) { selected + 4 } else { doc::count(d) };
+    let @items = array::<View<Msg>>();
+    for (i in selected..end) {
+        let value = doc::text(d, i);
+        let phrase = if (len(value) > 0) { value } else { "Empty paragraph" };
+        let color = if (i == selected) { t.accent } else { t.foreground };
+        let size = if (s.stacked) { 16 } else { 18 };
+        let line = text(phrase).size(size).foreground(color).wrap().width(layout::Length::Fill).into_view();
+        push(&mut items, move line);
+    }
+    let page = column(move items).spacing(17).width(layout::Length::Fill).into_view();
+    scrollable(move page).width(layout::Length::Fill).height(layout::Length::Fill)
+        .key(doc::key(d, selected)).into_view()
+}
+
+fn controls(d: &doc::Document, stacked: bool) -> View<Msg> {
+    let i = (*d).selected;
+    let id = doc::key(d, i);
+    let heading = number("Paragraph ", i + 1);
+    let n = doc::count(d);
+    let up = if (stacked) { "Up" } else { "Move up" };
+    let down = if (stacked) { "Down" } else { "Move down" };
+    let options = row([
+        text(&heading[..]).bold().size(16).width(layout::Length::Fill).into_view(),
+        tool(up, Msg::Shift(true), i > 0, if (stacked) { 34 } else { 78 }),
+        tool(down, Msg::Shift(false), i + 1 < n, if (stacked) { 50 } else { 96 }),
+        tool("Delete", Msg::Delete, n > 1, 62).foreground(0xffa93725),
+    ]).width(layout::Length::Fill).height(34).align_y(layout::Align::Center).into_view();
+    let field = text_input("Paragraph text", doc::text(d, i)).height(44)
+        .on_input(|value| Msg::Edit(id, move value)).into_view();
+    let pad = if (stacked) { 14 } else { 24 };
+    // Retire all paragraph actions together. Until the next presentation
+    // the user can still click Delete on the previous paragraph.
+    column([move options, move field]).key(id).width(layout::Length::Fill).padding([16, pad])
+        .spacing(8).height(118).fill(0xffedf5ef).into_view()
+}
+
+fn navigation(d: &doc::Document, t: Theme) -> View<Msg> {
+    let i = (*d).selected;
+    let last = doc::count(d) - 1;
+    let before = if (i > 0) { i - 1 } else { 0 };
+    let after = if (i < last) { i + 1 } else { last };
+    let status = if (i == last) { "End of document" } else { "Live preview" };
+    row([
+        text(status).size(13).foreground(t.secondary).width(layout::Length::Fill).into_view(),
+        tool("Previous", Msg::Select(before, doc::key(d, before)), i > 0, 80),
+        tool("Next", Msg::Select(after, doc::key(d, after)), i < last, 48),
+    ]).height(32).align_y(layout::Align::Center).width(layout::Length::Fill).into_view()
+}
+
+fn page(m: &Model, s: Sizes, t: Theme) -> View<Msg> {
+    let d = &(*m).document;
+    let pad = if (s.stacked) { 16 } else { 30 };
+    let title = text("The tide ledger").size(if (s.stacked) { 22 } else { 30 })
+        .bold().width(layout::Length::Fill).into_view();
+    let @content = [move title, preview(d, s, t)];
+    if ((*m).height >= 570.0) { push(&mut content, navigation(d, t)); }
+    let copy = column(move content).width(layout::Length::Fill)
+        .height(layout::Length::Fill).spacing(18).padding(pad).into_view();
+    column([move copy, controls(d, s.stacked)]).width(layout::Length::Fill)
+        .height(layout::Length::Fill).style(themes::card).rounded(16).clip().into_view()
+}
+
+export fn screen(m: &Model) -> View<Msg> {
+    let t = brand::colors();
+    let s = sizes(m);
+    let panels = [outline(m, s, t), page(m, s, t)];
+    let content = if (s.stacked) { column(move panels) } else { row(move panels) };
+    let body = (move content).spacing(s.gap).width(layout::Length::Fill).height(layout::Length::Fill).into_view();
+    column([header(m, s, t), move body]).spacing(s.gap).padding(s.margin).fill(t.background).theme(t).into_view()
+}
+
+export fn app() -> Application<Model, Msg, void> {
+    application(boot, update, screen).title("Margins").size(1000, 700).on_event(observe)
+}

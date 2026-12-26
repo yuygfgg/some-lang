@@ -1,0 +1,271 @@
+import /bytes as bytes;
+import /env as env;
+import /path as path;
+import /mem as mem;
+import /string as str;
+import /sync;
+import /unwrap;
+import view;
+import view/qt/dialogs as dialogs;
+import view/qt as qt;
+import ./files as files;
+
+export enum Next { Stay, New, Open, Drop, Quit }
+export enum Prompt { Unsaved, Conflict, WriteFailed }
+enum Panel { Open, Save(Next) }
+enum Mode { Idle, Confirm(Next, Prompt), Dialog(u64, Panel), Busy, Done }
+
+export struct Model {
+    buffer: document::Buffer;
+    file: files::File;
+    private mode: Mode;
+    private dropped: Array<u8>;
+    status: Array<u8>;
+    query: Array<u8>;
+    searching: bool;
+    wrap: bool;
+    focus: i64;
+    width: f64;
+}
+
+export enum Msg {
+    Resize(f64), Changed, Request(Next), Cancel, Discard, Save(bool),
+    Path(Array<u8>), Dropped(Array<u8>), PanelError, Loaded(Result<(files::File, document::Buffer), files::Error>),
+    Saved(Next, Result<files::File, files::Error>), Undo, Redo, Wrap, Search(bool),
+    Query(str::String), Find,
+}
+
+export fn boot() -> Model {
+    Model { buffer: document::buffer(1, document::empty()), file: files::untitled(),
+        mode: Mode::Idle, dropped: array(), status: array(), query: array(), searching: false,
+        wrap: true, focus: 1, width: 920.0 }
+}
+
+export fn modified(m: &Model) -> bool { (*m).buffer.data.try_with(document::modified).unwrap() }
+export fn ready(m: &Model) -> bool { match ((*m).mode) { Mode::Idle => true, _ => false, } }
+export fn prompt(m: &Model) -> Option<Prompt> {
+    match ((*m).mode) { Mode::Confirm(_, reason) => Option::Some(reason), _ => Option::None, }
+}
+export fn done(m: &Model) -> bool { match ((*m).mode) { Mode::Done => true, _ => false, } }
+
+export fn name(m: &Model) -> Array<u8> {
+    match (path::file_name(&(*m).file.path[..])) {
+        Option::Some(n) => bytes::copy(n),
+        _ => bytes::copy("Untitled.txt"),
+    }
+}
+
+export fn caption(m: &Model) -> Array<u8> {
+    let @title = name(m);
+    if (modified(m)) { bytes::append(&mut title, " *"); }
+    bytes::append(&mut title, " - Margins");
+    move title
+}
+
+export fn close(m: &Model, key: u64) -> Option<Msg> {
+    Option::Some(Msg::Request(Next::Quit))
+}
+
+fn report(m: &mut Model, reason: &[u8]) -> void {
+    (*m).status = bytes::copy(reason);
+    (*m).mode = Mode::Idle;
+    (*m).focus += 1;
+}
+
+fn failure(m: &mut Model, next: Next, error: files::Error) -> void {
+    clear(&mut (*m).status);
+    match (error) {
+        files::Error::Read => report(move m, "Cannot read this file."),
+        files::Error::Encoding => report(move m, "Open a UTF-8 text file."),
+        files::Error::Write => { (*m).mode = Mode::Confirm(next, Prompt::WriteFailed); },
+        files::Error::Conflict => { (*m).mode = Mode::Confirm(next, Prompt::Conflict); },
+    }
+}
+
+fn choose_file(m: &mut Model, panel: Panel) -> void {
+    let id = match (panel) {
+        Panel::Open => dialogs::open_file(0, "Open a text file"),
+        Panel::Save(_) => { let proposed = name(&*m); dialogs::save_file(0, "Save a copy", &proposed[..]) },
+    };
+    if (id == 0) { report(move m, "Cannot open the file chooser."); }
+    else { (*m).mode = Mode::Dialog(id, panel); }
+}
+
+fn proceed(m: &mut Model, next: Next) -> Command<Msg> {
+    match (next) {
+        Next::Quit => { (*m).mode = Mode::Done; },
+        Next::Open => choose_file(move m, Panel::Open),
+        Next::Drop => {
+            let path = mem::replace(&mut (*m).dropped, array());
+            return open(move m, move path);
+        },
+        Next::New => {
+            let id = (*m).buffer.id + 1;
+            (*m).buffer = document::buffer(id, document::empty());
+            (*m).file = files::untitled();
+            (*m).searching = false;
+            report(move m, "");
+        },
+        Next::Stay => report(move m, "Saved"),
+    }
+    none()
+}
+
+// File jobs own all their inputs. The editor stays selectable but read-only
+// during a job, so a save acknowledgement identifies one document version.
+fn open(m: &mut Model, path: Array<u8>) -> Command<Msg> {
+    (*m).mode = Mode::Busy;
+    (*m).status = bytes::copy("Opening...");
+    let id = (*m).buffer.id + 1;
+    Command::Perform(|cancel| with (file = move path, id = id) Msg::Loaded(files::open(move file, id)))
+}
+
+fn save(m: &mut Model, next: Next, selected: Option<Array<u8>>) -> Command<Msg> {
+    // Save As uses the destination accepted in the native panel. Ordinary
+    // saves must still match the last version read from or written to disk.
+    let (path, before) = match (move selected) {
+        Option::Some(chosen) => (move chosen, Option::None),
+        Option::None => (clone(&(*m).file.path), Option::Some(clone(&(*m).file.original))),
+    };
+    let data = (*m).buffer.data.try_with(document::serialize).unwrap();
+    (*m).mode = Mode::Busy;
+    (*m).status = bytes::copy("Saving...");
+    Command::Perform(|cancel| with (path = move path, text = move data, original = move before, next = next) {
+        Msg::Saved(next, files::save(move path, move text, move original))
+    })
+}
+
+fn search(d: &mut document::Document, query: &[u8]) -> bool {
+    let cursor = document::selection(&*d).cursor;
+    let hit = match (document::find(&*d, query, cursor)) {
+        Option::Some(found) => found,
+        _ => match (document::find(&*d, query, 0)) {
+            Option::Some(found) => found,
+            _ => { return false; },
+        },
+    };
+    document::select(move d, hit.anchor, hit.cursor)
+}
+
+fn find(m: &mut Model) -> void {
+    let @owner = try_claim(&(*m).buffer.data).unwrap();
+    let found = search(claim_mut(&mut owner), &(*m).query[..]);
+    publish(move owner);
+    if (found) { (*m).status = bytes::copy("Match selected"); }
+    else { (*m).status = bytes::copy("No match"); }
+}
+
+fn request(m: &mut Model, next: Next) -> Command<Msg> {
+    if (!modified(&*m)) { return proceed(move m, next); }
+    (*m).mode = Mode::Confirm(next, Prompt::Unsaved);
+    none()
+}
+
+fn action(m: &mut Model, message: Msg) -> Command<Msg> {
+    match (move message) {
+        Msg::Dropped(path) => {
+            (*m).dropped = move path;
+            return request(move m, Next::Drop);
+        },
+        Msg::Request(next) => { return request(move m, next); },
+        Msg::Changed => clear(&mut (*m).status),
+        Msg::Undo => { let _ = (*m).buffer.data.try_with_mut(document::undo).unwrap(); report(move m, ""); },
+        Msg::Redo => { let _ = (*m).buffer.data.try_with_mut(document::redo).unwrap(); report(move m, ""); },
+        Msg::Wrap => { (*m).wrap = !(*m).wrap; (*m).focus += 1; },
+        Msg::Search(visible) => {
+            (*m).searching = visible;
+            (*m).focus += 1;
+            clear(&mut (*m).status);
+        },
+        Msg::Query(value) => { (*m).query = str::into_bytes(move value); clear(&mut (*m).status); },
+        Msg::Find => find(move m),
+        _ => {},
+    }
+    none()
+}
+
+export fn update(m: &mut Model, message: Msg) -> Command<Msg> {
+    match (move message) {
+        Msg::Resize(width) => { (*m).width = width; },
+        Msg::Loaded(result) => match (move result) {
+            Result::Ok((file, buffer)) => {
+                (*m).file = move file;
+                (*m).buffer = move buffer;
+                (*m).searching = false;
+                report(move m, "");
+            },
+            Result::Err(error) => failure(move m, Next::Stay, error),
+        },
+        Msg::Saved(next, result) => match (move result) {
+            Result::Ok(file) => {
+                (*m).file = move file;
+                (*m).buffer.data.try_with_mut(document::mark_saved).unwrap();
+                return proceed(move m, next);
+            },
+            Result::Err(error) => failure(move m, next, error),
+        },
+        Msg::Save(choose) => {
+            let next = match ((*m).mode) {
+                Mode::Idle => Next::Stay,
+                Mode::Confirm(next, _) => next,
+                _ => { return none(); },
+            };
+            if (choose || len(&(*m).file.path[..]) == 0) {
+                choose_file(move m, Panel::Save(next));
+            } else {
+                return save(move m, next, Option::None);
+            }
+        },
+        Msg::Path(path) => match ((*m).mode) {
+            Mode::Idle => { return open(move m, move path); },
+            Mode::Dialog(_, panel) => match (panel) {
+                Panel::Open => { return open(move m, move path); },
+                Panel::Save(next) => { return save(move m, next, Option::Some(move path)); },
+            },
+            _ => {},
+        },
+        Msg::Cancel => report(move m, ""),
+        Msg::PanelError => report(move m, "Cannot open the file chooser."),
+        Msg::Discard => match ((*m).mode) {
+            Mode::Confirm(next, Prompt::Unsaved) => { return proceed(move m, next); },
+            _ => {},
+        },
+        other => { if (ready(&*m)) { return action(move m, move other); } },
+    }
+    none()
+}
+
+export fn observe(m: &Model, e: &platform::Event) -> Option<Msg> {
+    let input = (*e).input;
+    if (input.kind == 1) {
+        let _ = qt::accept_file_drops(0, true);
+        let @args = env::args();
+        if (len(&args[..]) != 0) { return Option::Some(Msg::Path(remove(&mut args, 0))); }
+    }
+    if (input.kind == 1 || input.kind == 2) { return Option::Some(Msg::Resize(input.width)); }
+    match ((*m).mode) {
+        Mode::Dialog(id, _) => { return match (dialogs::response(id, e)) {
+            Option::Some(response) => match (response) {
+                dialogs::Response::Selected(path) => Option::Some(Msg::Path(bytes::copy(path))),
+                dialogs::Response::Cancelled => Option::Some(Msg::Cancel),
+                dialogs::Response::Failed(_) => Option::Some(Msg::PanelError),
+            },
+            _ => Option::None,
+        }; },
+        _ => {},
+    }
+    if (ready(m) && input.kind == 25 && input.start == 0) {
+        return Option::Some(Msg::Dropped(clone(&(*e).bytes)));
+    }
+    if (!ready(m) || input.kind != 7 || (input.mods & 16) != 0) { return Option::None; }
+    if (input.key == 4 && input.target == 0 && (*m).searching) { return Option::Some(Msg::Search(false)); }
+    if ((input.mods & 14) != 2) { return Option::None; }
+    match (input.key) {
+        70 => Option::Some(Msg::Search(true)),
+        78 => Option::Some(Msg::Request(Next::New)),
+        79 => Option::Some(Msg::Request(Next::Open)),
+        83 => Option::Some(Msg::Save((input.mods & 1) != 0)),
+        87 => Option::Some(Msg::Request(Next::Quit)),
+        _ => Option::None,
+    }
+}

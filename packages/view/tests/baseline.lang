@@ -1,0 +1,49 @@
+import view;
+import view/headless as h;
+import view/platform as p;
+import ../core/tree as t;
+import ../core/geometry as g;
+import ../core/frame as f;
+import ../core/scene as s;
+import /string as str;
+
+fn edited(value: str::String) -> i64 { 2 }
+
+fn main() -> void {
+    let line = row([
+        text("abcdefghijkl").size(10).width(30).wrap().padding([2, 0]).into_view(),
+        text("Y").size(24).padding([3, 0]).into_view(),
+        button("B").width(44).height(42).padding([2, 6]).on_press(1).into_view(),
+        text_input("F", "").width(80).height(36).padding([3, 6]).on_input(edited).into_view(),
+        column([]).width(10).height(16).into_view(),
+    ]).align_y(layout::Align::Baseline).padding([5, 4]).spacing(3).into_view();
+    let body = column([move line, column([]).height(8).into_view()]).into_view();
+    let @tree = t::empty();
+    let _ = t::reconcile(&mut tree, move body, light_theme());
+    let viewport = p::rect(0.0, 0.0, 240.0, 90.0);
+    let backend = h::backend([]);
+    let @runs = match (g::measure_text(&backend, &mut tree, viewport)) {
+        Result::Ok(text) => move text, _ => abort(),
+    };
+    let frame = g::arrange(&mut tree, &mut runs, 1, viewport, 0);
+    let scene = s::record_scene(&mut tree, &frame, &runs, s::status(), viewport, 0xffeeeeee);
+    // Four runs and one remeasurement at the assigned width.
+    if (h::stats(&backend).measured != 5 || runs.runs[2].metrics.h != 37.5) { abort(); }
+    if (frame.places[6].bounds.y != 5.0 || frame.places[7].bounds.y != 66.5) { abort(); }
+    if (len(&scene.nodes[..]) != 4) { abort(); }
+    let @n: usize = 0;
+    for (cmd in &scene.commands[..]) {
+        if ((*cmd).op == 3) {
+            let metrics = runs.runs[n + 2].metrics;
+            let shift = if (((*cmd).flags & 8) == 0) { 0.0 } else { ((*cmd).rect.h - metrics.h) * 0.5 };
+            if ((*cmd).rect.y + shift + metrics.baseline != 32.0) { abort(); }
+            if (scene.nodes[n].rect.y != frame.places[n + 2].bounds.y) { abort(); }
+            n += 1;
+        }
+    }
+    if (n != 4) { abort(); }
+    let button_rect = scene.nodes[2].rect;
+    let x = button_rect.x + 20.0;
+    if (f::hit(&frame, x, button_rect.y - 0.25) != 0
+        || f::hit(&frame, x, button_rect.y + 0.25) != scene.nodes[2].id) { abort(); }
+}

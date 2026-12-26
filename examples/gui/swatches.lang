@@ -1,0 +1,10 @@
+import view;
+import view/qt as qt;
+import ./library as library;
+import /unwrap;
+
+fn main() -> void {
+    let backend = qt::backend();
+    application(library::boot, library::update, library::screen)
+        .on_event(library::observe).title("Swatches").size(920, 630).run(&backend).unwrap();
+}

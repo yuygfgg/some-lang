@@ -240,27 +240,6 @@ static void *component(const components *parts, size_t i, const sl_type **type) 
     return at(parts->base, field->offset);
 }
 
-// A homogeneous buffer of plain products can be copied or discarded in one
-// operation. Only recurse through by-value edges, never through an owner.
-static bool trivial_layout(const sl_type *type) {
-    switch (type->kind) {
-    case SL_SCALAR:
-        return true;
-    case SL_INLINE:
-        return !type->count || trivial_layout(type->fields[0].type);
-    case SL_RECORD:
-    case SL_ENUM:
-        if (type->hook)
-            return false;
-        for (size_t i = 0; i < type->count; i++)
-            if (!trivial_layout(type->fields[i].type))
-                return false;
-        return true;
-    default:
-        return false;
-    }
-}
-
 static void copy_owned_fields(void *dst, void *src, const sl_type *type) {
     switch (type->kind) {
     case SL_SCALAR:
@@ -284,12 +263,12 @@ static void copy_owned_fields(void *dst, void *src, const sl_type *type) {
             rt_abort("cannot copy an owned aggregate");
         components parts;
         describe(&parts, src, type);
-        if (parts.element && trivial_layout(parts.element))
+        if (parts.element && parts.element->trivial)
             break;
         for (size_t i = 0; i < parts.count; i++) {
             const sl_type *child;
             void *field = component(&parts, i, &child);
-            if (field && child->kind != SL_SCALAR) {
+            if (field && !child->trivial) {
                 size_t offset = (unsigned char *)field - (unsigned char *)src;
                 copy_owned_fields(at(dst, offset), field, child);
             }
@@ -363,12 +342,12 @@ static void collect_dependencies(void *addr, const sl_type *type, void *context)
 }
 
 static void collect_parts(const components *parts, dependencies *d) {
-    if (parts->element && trivial_layout(parts->element))
+    if (parts->element && parts->element->trivial)
         return;
     for (size_t i = 0; i < parts->count; i++) {
         const sl_type *child;
         void *field = component(parts, i, &child);
-        if (field && child->kind != SL_SCALAR)
+        if (field && !child->trivial)
             collect_children(field, child, d);
     }
 }
@@ -458,13 +437,13 @@ enum { OBSERVABLE = 1, BORROWED = 2, ORDERED = OBSERVABLE | BORROWED };
 static unsigned cleanup_flags(void *addr, const sl_type *type);
 
 static unsigned component_flags(const components *parts) {
-    if (parts->element && trivial_layout(parts->element))
+    if (parts->element && parts->element->trivial)
         return 0;
     unsigned flags = 0;
     for (size_t i = 0; i < parts->count && flags != ORDERED; i++) {
         const sl_type *child;
         void *field = component(parts, i, &child);
-        if (field && child->kind != SL_SCALAR)
+        if (field && !child->trivial)
             flags |= cleanup_flags(field, child);
     }
     return flags;
@@ -536,13 +515,13 @@ __attribute__((always_inline)) void rt_drop(void *addr, const sl_type *type) {
 static void drop_component(const components *parts, size_t i) {
     const sl_type *child;
     void *field = component(parts, i, &child);
-    if (field && child->kind != SL_SCALAR)
+    if (field && !child->trivial)
         rt_drop(field, child);
 }
 
 static void drop_components(const components *parts, bool reverse) {
     size_t n = parts->count;
-    if (!n || (parts->element && trivial_layout(parts->element)))
+    if (!n || (parts->element && parts->element->trivial))
         return;
     if (n == 1 || component_flags(parts) != ORDERED) {
         for (size_t i = 0; i < n; i++)

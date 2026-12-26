@@ -1,13 +1,18 @@
-# GUI core proposal
+# GUI core
 
-**Draft for discussion · 2026-12-25**
+The [desktop library](../packages/view/README.md) combines a short-lived
+description with a retained interaction tree. Its [execution model](gui-design.md)
+keeps the platform loop on the main thread. The UI task builds, updates and
+lays out controls. A carousel changes the controls under the pointer.
+A video can change every pixel while the controls stay in place. Both use
+the same `View<M>` tree.
 
-Keep the [view model and task boundaries](gui-design.md). Use a toolbar
-over changing content to test styling, input and compositing. A carousel
-changes the controls under the pointer. A movie can change every pixel
-while the controls stay in place. Both fit in the same `View<M>` tree.
-The GUI packages do not exist yet. The API sketches use proposed names.
-The [owned widget example](#owned-widget-dispatch) runs without a GUI library.
+Run [Swatches](../examples/gui/README.md) for the first screen,
+[Fieldnotes](../examples/gui_carousel/README.md) for a carousel,
+[Margins](../examples/gui_editor/README.md) for document editing or the
+[local player](../examples/gui_player/README.md) for video. The snippets
+below omit application-specific types and helpers. The
+[owned widget example](#owned-widget-dispatch) is a standalone language test.
 
 [Styles](#styles-and-themes) · [Carousel](#interactive-carousel) ·
 [Scheduling](#scheduling-updates) · [Custom elements](#extension-boundary) ·
@@ -19,32 +24,41 @@ The [owned widget example](#owned-widget-dispatch) runs without a GUI library.
 Scroll a palette under a fixed, rounded toolbar. The toolbar blurs the
 moving palette. Its label and action stay sharp. A user can activate the
 action by pointer or keyboard. A popover anchored to that action can
-extend beyond the scroller. A separate package supplies the palette and
-the action's appearance.
+extend beyond the scroller. The [controls](../packages/view/controls/) supply the palette and
+the action's appearance. The excerpt uses `import view;`,
+`import view/effects as fx;` and `import view/controls/themes as themes;`. The
+[button style](#styles-and-themes) appears below.
 
 ```text
 fn toolbar() -> View<Msg> {
     row([
-        text("Swatches").size(20).width(Fill).into_view(),
+        text("Swatches").size(20).width(layout::Length::Fill).into_view(),
         button("Shuffle").on_press(Msg::Shuffle)
-            .width(104).height(36).style(primary).into_view(),
-    ]).spacing(12).padding([0, 14]).align_y(Center).into_view()
+            .width(104).height(36).style(toolbar_primary).into_view(),
+    ]).spacing(12).padding([0, 14]).align_y(layout::Align::Center)
+        .width(layout::Length::Fill).height(layout::Length::Fill).into_view()
 }
 
-fn view(m: &Model) -> View<Msg> {
+fn screen(m: &Model) -> View<Msg> {
     let palette = column(swatch_rows(&(*m).colors[..])).into_view();
     stack([
-        scrollable(move palette).height(Fill).into_view(),
-        container(toolbar()).height(64).width(Fill)
-            .style(glass).backdrop_blur(7)
+        scrollable(move palette).height(layout::Length::Fill).into_view(),
+        container(toolbar()).height(64).width(layout::Length::Fill)
+            .style(themes::glass).block_input().backdrop_filter(fx::gaussian(7.0))
             .inset_top(24).inset_horizontal(20).into_view(),
     ]).into_view()
 }
 ```
 
+The [toolbar test](../packages/view/tests/toolbar.lang) runs this screen
+in a 480 × 320 window. It checks the 296-unit label and the button at
+`(342, 38)`. One click on the button sends one message.
+The [window test](../examples/gui/tests/showcase.lang) selects a tile, opens
+the menu, switches themes, scrolls and resizes the window.
+
 Use the [Iced 0.14 widget constructors](https://github.com/iced-rs/iced/blob/0.14.0/widget/src/helpers.rs)
 as the starting vocabulary. The some-lang API adds stable sibling keys,
-local themes and in-window effects. Here `glass` supplies an 18-unit corner
+local themes and in-window effects. Here `themes::glass` supplies an 18-unit corner
 radius and a translucent fill. The stack insets position the toolbar
 relative to the window content.
 
@@ -61,7 +75,9 @@ relative to the window content.
 | `.style(f)` | Select a style function that accepts the builder's widget status. |
 | `button(content).on_press(msg)` | Use a text label or a `View<M>` as content. Share keyboard activation, press cancellation, focus and accessibility behavior. Omit the binding to disable the button. |
 | `text_input(placeholder, value).on_input(f)` | Display the model value. Produce a message from each edit. Keep the caret, selection and input method preedit in widget state. |
-| `text(...)`, `canvas(...)`, custom widget | Supply measured text, custom drawing or new layout and interaction behavior. |
+| `text_editor(label, buffer).on_edit(msg)` | Edit one continuous document. Keep the selection and undo history in the buffer and scroll position in the mounted viewport. |
+| `text(...)`, `canvas(...)`, `custom(...)` | Supply measured text, custom drawing or a stateful control. |
+| `custom_layout(children, rule)`, `.children(children, rule)` | Define how a container sizes and places its children. |
 
 A widget modifier consumes a builder and returns the same builder type.
 For example, `button("Save").style(primary).on_press(msg)` and
@@ -84,7 +100,7 @@ widget's status. The toolbar chooses the button dimensions. The label
 inherits the button foreground.
 
 ```text
-fn primary(t: &Theme, status: ButtonStatus) -> Paint {
+fn toolbar_primary(t: &Theme, status: ButtonStatus) -> Paint {
     let fill = match (status) {
         ButtonStatus::Active => (*t).accent,
         ButtonStatus::Hovered => (*t).hover_accent,
@@ -98,10 +114,10 @@ fn primary(t: &Theme, status: ButtonStatus) -> Paint {
 
 | Value | Purpose |
 | --- | --- |
-| `Theme` | Supply semantic colors, typography, spacing, shapes, shadows, density and motion preferences. |
-| `Style` | Store explicit layout, text and appearance declarations for one widget. |
+| `Theme` | Supply semantic colors, type size, font family, gaps, padding density, button radius, shadow color and motion preferences. |
+| `Settings` | Store explicit layout, text and appearance declarations for one widget. |
 | `Paint` | Describe the appearance for a status. Keep size, text metrics and hit geometry stable. |
-| `ResolvedStyle` | Supply concrete values for layout, geometry preparation and painting. |
+| Mounted node | Supply resolved values for layout, geometry preparation and painting. |
 
 ### Resolve theme roles
 
@@ -113,20 +129,21 @@ with the effective theme. Literal colors keep their values across changes.
 ```text
 row([
     editor().theme(dark_theme()),
-    inspector().theme(theme().accent(rgb(0x7557ff))),
+    inspector().theme(theme().accent(0xff7557ff)),
 ]).into_view()
 ```
 
-Start with the [window theme](gui-design.md#first-backend). Apply each
+Start with the [window theme](gui-design.md#qt-desktop-backend). Apply each
 local override to the node and its descendants. The inspector keeps the
 other roles from its parent. A popup keeps its logical owner's theme in
 the window overlay.
 
-Inherit the font family, size, weight and foreground by default. Text and
-icons can follow a button's foreground together. Each box has its own
-background, padding, spacing, border, radius and shadow. Apply group
-opacity once during compositing. A control library can define a slider
-style with separate track and thumb paints.
+Text uses the platform font or its [fixed-pitch family](../packages/view/styles.md#set_monospace).
+Font size, weight, family and foreground propagate to children.
+A local theme can change the inherited foreground.
+Background, padding, spacing, border and radius belong to one box.
+Apply group opacity once during compositing. See the
+[style API](../packages/view/styles.md) for masks and override order.
 
 ### Merge declarations and select states
 
@@ -147,13 +164,15 @@ another named function and change only the relevant paint field.
   `paint().width(120)` during type checking. A size change could move a
   hovered control out from under a stationary pointer.
 
-On a theme change, compare resolved values in the affected subtree.
-Preserve focus, selection and scroll position on compatible nodes.
+On a theme change, rebuild the description and resolve inherited values
+before measuring text. Compatible nodes keep focus, selection and scroll
+position. The [popup test](../packages/view/tests/popover.lang) changes the
+local theme and font size during keyboard navigation.
 When the user requests reduced motion, skip decorative transitions.
 
 ## Interactive carousel
 
-A control library can build a carousel from ordinary views. Each page
+The [carousel builder](../packages/view/builders.md#carousel) accepts ordinary views. Each page
 can contain a different set of controls. Pass the interval and transition
 to the constructor. Convert the configured carousel to `View<Msg>` like
 any other widget.
@@ -162,22 +181,28 @@ any other widget.
 fn banner() -> View<Msg> {
     let options = carousel_options().interval_ms(5000).transition(Transition::Slide);
     carousel(options, [
-        button(image("product.png").into_view())
-            .on_press(Msg::OpenProduct(7)).key(7).into_view(),
+        button(image("product.png").width(240).height(140).into_view())
+            .label("Open product").on_press(Msg::OpenProduct(7)).key(7).into_view(),
         row([
-            button(image("trailer.png").into_view())
-                .on_press(Msg::PlayTrailer).into_view(),
+            button(image("trailer.png").width(160).height(90).into_view())
+                .label("Play trailer").on_press(Msg::PlayTrailer).into_view(),
             button("Save").on_press(Msg::Save).into_view(),
         ]).key(9).into_view(),
     ]).into_view()
 }
 ```
 
-The [mounted carousel](gui-design.md#local-updates) owns its selected
-page key, timer and transition progress. A parent rebuild can reorder
+The [mounted carousel](gui-design.md#local-updates) owns the selected page
+handle, timer and transition progress. A parent rebuild can reorder
 the pages without changing the selection. The carousel handles the timer
 and swipe locally. Each page supplies its own actions. A nested player,
 chart or carousel uses the same child interface.
+
+Use [`selected_carousel`](../packages/view/builders.md#selected_carousel)
+to let the model select the page. A swipe or a timer proposes a page key.
+The model can accept or ignore the request. The next build determines
+which page to show. A temporarily missing key selects the first page
+until the original key returns or the model supplies a different key.
 
 Only the active page accepts input and participates in focus traversal
 and accessibility. During a slide, the carousel can draw both pages.
@@ -187,11 +212,11 @@ Restore focus to a valid target if the outgoing page held focus.
 
 ## Scheduling updates
 
-During a widget's event pass, the runtime supplies a short-lived
-[widget shell](https://github.com/iced-rs/iced/blob/0.14.0/core/src/shell.rs).
-The shell records messages, event capture and invalidation requests.
-Application code uses [tasks and subscriptions](gui-design.md#messages-and-background-work).
-Merge redundant wakeups and preserve message order.
+The [widget protocol](../packages/view/widget.md) accepts an
+`Interaction` and returns a `Reply`. A reply can request focus, capture,
+redraw or a deadline. Its optional signal goes through the current message
+binding. Application code uses [commands and subscriptions](gui-design.md#messages-and-background-work).
+The UI task combines deadline requests across active nodes.
 
 - A widget can request a redraw at a deadline. The carousel requests its
   next advance after five seconds. Removal retires the deadline.
@@ -202,17 +227,18 @@ Merge redundant wakeups and preserve message order.
 
 | Change | Work to repeat |
 | --- | --- |
-| Application message changes the child list | Rebuild the view and reconcile children. Resolve styles for changed nodes. |
-| Font metrics, padding or gap | Measure and arrange affected boxes. Propagate changed size requirements to parents. |
+| Application message changes the child list | Rebuild the view. Match children and resolve styles. |
+| Font metrics, padding or gap | Measure text and arrange the tree. |
 | Scroll offset, clip or transform | Prepare drawing, hit regions and semantic bounds with the new geometry. |
-| Foreground, fill, focus ring or shadow | Repaint affected content, including descendants that inherit the foreground. |
+| Hover, press or keyboard focus | Record the scene with the existing geometry. |
 | Movie advances within fixed bounds | Repaint the video and any content that samples it. Keep the controls mounted. |
 
-Run subsequent passes as needed. A carousel can sleep between transitions.
-A new page can change its requested size. A fixed viewport can keep
-the change local. Reuse unaffected branches when assembling the window
-scene. A component with local state requires no additional platform window,
-offscreen target or compositing group.
+The [surface](../packages/view/core/surface.lang) tracks the most expensive
+pending pass. Measurement implies placement and recording. Placement
+implies recording. A repaint reuses displayed geometry. The UI task
+submits at most one frame per window before acknowledgement. The renderer redraws
+the full window on invalidation. Idle controls need no periodic timer.
+A hidden page keeps local state and does not drive the clock.
 
 ## Long lists
 
@@ -221,47 +247,79 @@ generator that borrows model rows would prevent the next update from
 editing those rows. Scrolling to row 80000 must also avoid enumerating
 the first 80000 rows.
 
-Use a viewport and a stable row key. For fixed heights, derive the
-visible index range from the offset and row height. For variable heights,
-retain measurements by key and width. When a measurement changes above
-the viewport, preserve the first visible key and its offset. Build the
-requested rows during a short model borrow. Release the borrow before
-dispatching the next message. The range request API remains open.
+Use [`view/controls/virtual_list`](../packages/view/controls/virtual_list.md).
+For a fixed row height, `fixed` computes the visible range directly.
+For variable heights, `rows` stores estimates and a prefix sum tree.
+`visible` finds the range in logarithmic time. `measure` and `sync` return
+an adjusted offset to preserve the first visible key and its inset.
+Measurements apply at the width that produced them.
+
+Build the requested rows during a short model borrow. Pass the range and
+rows to `windowed`. Use `.on_scroll` to request a new range. The
+[station archive](../examples/gui_lists/README.md) builds only visible
+rows and a small margin for 100,000 readings. The
+[paragraph editor](../examples/gui_editor/editor.lang) uses the same
+range calculation for a 10,000-paragraph outline. The document owns
+the text, selection and edit history. Removing an outline row from the
+viewport leaves the paragraph in the document.
+
+## Continuous documents
+
+[Margins](../examples/gui_editor/README.md#run) uses one editor for the
+whole document. A hard break separates paragraphs. A soft break depends
+on the font and available width. The [document index](../packages/view/core/document_tree.lang)
+stores paragraph counts, byte counts and heights. A width change replaces
+old heights with estimates until the editor measures the visible text.
+
+The [editor](../packages/view/core/editor_motion.lang) keeps the preferred
+horizontal position when moving over shorter lines. The [viewport](../packages/view/core/editor_page.lang)
+retains the side of a soft break that owns the caret. The same byte
+offset can mean the end of one visual line or the start of the next.
+The editor draws each visible paragraph from the layout used for hit
+testing. Scrolls and selections can reuse the previous committed text.
+A burst of edits can produce one replacement for the next frame.
 
 ## Extension boundary
 
-An application component composes views. Use Iced's
-[Widget](https://github.com/iced-rs/iced/blob/0.14.0/core/src/widget.rs)
-as the reference for custom controls. Each operation receives only the
-state and services it needs.
+Compose existing views when the component needs no local interaction
+state. A [canvas](../packages/view/builders.md#canvas) records passive
+drawing. A [custom control](../packages/view/widget.md) owns a
+`Box<dyn Widget>` for retained state. Both an ordinary container and a
+stateful control can use a [layout rule](../packages/view/custom_layout.md).
+The rule assigns local child rectangles. The core handles text measurement,
+clipping, focus traversal and placement in the window.
 
-| Operation | Information available | Result |
+| Operation | Caller supplies | Result |
 | --- | --- | --- |
-| State and diff | New description, retained widget state and child keys | Reused or initialized state and matched children |
-| Layout | Parent constraints, resolved style, child measurements, text metrics | Requested size and child placements |
-| Prepare | Final bounds, transforms, active clips and scroll offsets | Paint geometry, hit regions, overlay anchors and accessibility bounds |
-| Draw | Prepared geometry and resolved style | Ordered, backend-independent scene commands |
-| Update | Input, focus, capture status and widget shell | State changes, invalidation requests and optional messages |
-| Overlay | Logical owner and anchor bounds | Popup content above the window scene |
+| Build | A stable type tag, initial state, data, label and size | A typed builder with an optional signal handler |
+| Mount or refresh | New input data and a phase | Local state with an optional intrinsic size, deadline or repaint request |
+| Layout | Available content area and measured children | Content size and child rectangles |
+| Prepare | Bounds, clip and current data | Keyed hit regions, optional button names and popup anchors |
+| Interact | Input, displayed bounds, local region key, focus and containment | Capture, focus, size, redraw, deadline and an optional signal |
+| Draw | Resolved paint, theme, bounds, clip and local data | Ordered platform commands |
 
-Keep temporary geometry separate from persistent state. Only the mounted
-node owns long-lived interaction state. A custom element can request
-pointer capture, focus, layout or repaint without borrowing the application
-model across updates. A removed capture target receives cancellation.
-A retired handle cannot dispatch to a new node at the same index.
+The [button](../packages/view/core/widget.lang) and
+[draggable palette](../packages/view/controls/palette.lang) use this
+protocol. The palette registers one [region](../packages/view/widget.md#hit-regions)
+per visible tile. Each region has a stable key and an accessible button
+name. Input uses the key from the displayed frame. A pending reorder
+cannot redirect the press to another color. Releasing a dragged tile on
+another tile sends one reorder signal with both IDs. Cancellation clears
+the preview. Shift and an arrow key can request the same operation.
 
-Build the first button and a custom draggable palette with the same
-operations available to a library author. Adding either must require no
-changes to the layout traversal, platform event loop or renderer. Keep a
-small closed set of drawing operations. An additional rendering operation
-can require backend work.
+- Use `Capture::Click` when an ancestor carousel can cancel the press
+  to start a swipe. Use `Capture::Drag` for a tile or timeline that owns
+  the drag. See the [nested gesture test](../packages/view/tests/gestures.lang).
+- Set `Reply.size` to change the intrinsic content size without an
+  application message. The parent still constrains the result.
+- Use `.anchor_region(key)` to keep an overlay attached to a part of the
+  control. The [region test](../packages/view/tests/regions.lang) checks
+  resizing, reordering and activation using the committed geometry.
+- Use [`.range(read)`](../packages/view/builders.md#custom_range) for
+  a slider. It supplies the displayed value, bounds and increment.
 
-For example, the palette can register one hit region per visible swatch
-and draw all swatches on one canvas. Each region carries a local key.
-Pointer down captures a pointer for the selected swatch. Pointer motion
-changes the drag preview. Release sends one reorder message using stable
-item IDs. Cancellation clears the preview. The keyboard can invoke the
-same reorder operation without simulating pointer events.
+These extensions use existing scene commands. Adding a drawing operation
+requires support in the renderer.
 
 ### Owned widget dispatch
 
@@ -361,6 +419,11 @@ have reached a limit. Keep residual overflow explicit.
 - Resolve line breaks at the allocated width before computing final height.
   Batch missing text requests. Reuse one text layout for drawing, pointer
   mapping, caret placement and input method geometry.
+- In a [baseline row](../packages/view/tests/baseline.lang), align the first
+  line of each measured label, button caption and field. The calculation
+  includes padding and vertical centering. A child without text starts at the top.
+- A [uniform grid](../packages/view/controls/grid.lang) uses the public
+  layout callback. Unused cells in the last row have no hit regions.
 - Keep fractional logical coordinates through placement. Round shared edges
   consistently when rasterizing.
 
@@ -372,14 +435,15 @@ can ignore input. A popup keeps its logical owner for event routing and
 focus restoration, but paints in a window overlay above the scroll clip.
 
 Submit scene commands, hit geometry and semantic bounds under one frame
-number. The window reports that number with pointer events. Keep the hit
-snapshot for the displayed frame until its queued events have drained.
+number. The window returns the frame number with pointer events. Keep the
+previous hit snapshot until the acknowledgement arrives. Reject pointer
+events for a stale frame.
 Resolve a hit to a live node before dispatch. A dropped frame cannot
 become the input snapshot. Resizing can invalidate geometry while the
 next frame is in flight.
 
 Use the frame number to find the geometry the user saw. Use the mounted
-handle and its generation to identify the target. On pointer down, record
+handle to identify the target. On pointer down, record
 the target. On release, require the same live, eligible target for a click.
 Never select the action from the current page index alone.
 
@@ -395,38 +459,51 @@ Never select the action from the current page index alone.
 Separate window services from scene execution, even if Qt supplies both.
 The platform owns windows, input methods, font services and presentation.
 A renderer consumes the ordered scene and the resources referenced by that
-scene. The CPU renderer can use a [QImage](https://doc.qt.io/qt-6/qimage.html)
+scene. The [CPU renderer](../packages/view/qt/renderer.cpp) uses a [QImage](https://doc.qt.io/qt-6/qimage.html)
 as its readable target. A future GPU renderer can use intermediate textures.
 The element API exposes neither a painter nor graphics API handles.
 
-The scene needs drawing commands, transforms, clips and compositing groups.
+The scene contains positioned draws, [paths and affine transforms](../packages/view/platform/vector.md),
+clips and compositing groups.
 An ordinary container does not require an intermediate image. A group
 requires isolation when its children must be processed as one image.
-Batch adjacent compatible draws without crossing a sampling operation or
-changing their visible order. Keep an ordered operation stream even when
-the [FFI](syntax.md#c-structs-and-typed-borrows) stores payloads in separate
-typed arrays.
+An ordered [command stream](../packages/view/platform/README.md) refers
+to a separate UTF-8 byte pool. The renderer preserves the draw order
+across clip and sampling operations.
 
-For example, a custom element records a rounded clip, fills paths inside
-it and restores the clip. The same recording API can open an isolated
+For example, [Fieldnotes](../examples/gui_carousel/prints.lang) maps
+each ridge from the illustration's coordinates into the page. It fills
+one closed path and restores the previous transform. Canvas transforms
+affect drawing only. Custom controls supply their interaction and
+accessibility bounds in window coordinates.
+
+An element can record a rounded clip, draw inside it and restore the
+clip. The same recording API can open an isolated
 group, filter its contents and composite the group. Keep group boundaries
 balanced by construction. Backdrop sampling reads previous draws in the
 nearest isolated target. A clip alone never starts a new target. A backend
 must implement the promised in-window operations or report the missing
-capability before use. Only a platform window material can fall back to
-a tint at the application's request.
+capability before use. Desktop window materials are outside the current protocol.
 
 | Operation | Input | Output |
 | --- | --- | --- |
-| Content blur | The element and its descendants rendered together | A blurred subtree |
-| Backdrop blur | Earlier pixels in the current compositing context | A filtered background under a sharp foreground |
-| Window material | The desktop behind the window | A platform effect where available, with a declared fallback |
+| Content filter | The element and its descendants rendered together | A filtered subtree |
+| Backdrop filter | Earlier pixels in the current compositing context | A filtered background under a sharp foreground |
+| Opacity mask | The composed group and a grid of opacity values | A subtree that fades across the box |
+
+[`view/effects`](../packages/view/effects.md) samples application functions
+when the builder constructs an effect. A scene stores numeric profiles
+and masks. The renderer samples the profile at the target scale, normalizes
+the taps and filters premultiplied colors in two passes. Gaussian, box,
+triangle and custom kernels use the same renderer. A mask on a kernel
+mixes the filtered and original colors. It leaves foreground text sharp
+when the kernel filters the backdrop.
 
 Use this order for the toolbar. The [backdrop filter model](https://www.w3.org/TR/filter-effects-2/#BackdropFilterProperty)
 provides a useful reference for the distinction between sampling and clipping.
 
 1. Draw the scroller into the current target.
-2. Read a snapshot around the toolbar. For the prototype Gaussian kernel,
+2. Read a snapshot around the toolbar. For the Gaussian kernel,
    expand the read region by `ceil(3 * sigma * scale)` device pixels per side.
    Intersect the region with the readable target.
 3. Filter the snapshot. Replace pixels only within the rounded shape and
@@ -437,7 +514,7 @@ provides a useful reference for the distinction between sampling and clipping.
 
 A scroll changes the toolbar's input pixels even when its bounds and style
 stay constant. A change just outside the toolbar can also affect the result.
-Start with full redraws on invalidation. A later cache must track the
+Use full redraws on invalidation. A later cache must track the
 expanded read region and the versions of earlier content that contribute
 to it. Do not sample the previous presented frame or read pixels from a
 later sibling.
@@ -450,62 +527,134 @@ The core provides the same scheduling, custom drawing and input operations
 that the carousel and palette use.
 
 ```text
-fn player_view(m: &PlayerModel) -> View<PlayerMsg> {
-    stack([
-        video_surface((*m).stream).into_view(),
-        subtitles(m),
-        playback_controls(m),
-    ]).width(Fill).height(Fill).into_view()
+fn screen(p: &m::Player) -> View<m::Msg> {
+    match ((*p).mode) {
+        m::Mode::Choose => choose(p),
+        _ => stack([
+            video_surface(media::stream(&(*p).session)).width(layout::Length::Fill)
+                .height(layout::Length::Fill).into_view(),
+            header(p), warning(p), subtitle(p), transport(p),
+        ]).align_x(layout::Align::Center).clip().fill(0xff070912).into_view(),
+    }
 }
 ```
 
-The session opens the source. Building the view reads a stream ID.
+The [file chooser](../packages/view/qt/dialogs/README.md#open_file) returns a
+video or subtitle path. The player keeps the current session while the
+chooser is open. Building the view reads a stream ID.
 The adapter keeps decoded frames behind the platform boundary. Keep at
 most one pending frame per stream. A newer frame ready for display can
 replace it. Request paint for the affected content. Use the same frame
 for all draws of that stream in one scene. Retain it until the renderer
 finishes using it.
 
-The Qt CPU renderer can draw a [video frame](https://doc.qt.io/qt-6/qvideoframe.html#paint)
+The Qt CPU renderer draws a [video frame](https://doc.qt.io/qt-6/qvideoframe.html#paint)
 into the current target. The toolbar can then sample those pixels for
 backdrop blur. A new frame needs no application message carrying pixels.
 Only a change in intrinsic size that affects measurement requires layout.
-Start with full window redraws while updating the player locally.
+The [player screen](../examples/gui_player/screen.lang) also redraws
+when the model changes the subtitles or transport controls.
 
 ## Evidence and remaining work
 
-A temporary macOS arm64 probe used some-lang view values, a simple horizontal
-layout, a hit rectangle, one ordered batch of C structs and a Qt 6.11.2
-software renderer. The Rust interpreter and an optimized native build
-rendered offsets 0 and 36 at scales 1 and 2. The probe compared expanded
-and cropped filter inputs, checked two untouched pixels, checked foreground
-pixels and verified the backdrop changed after scrolling. The final probe
-omitted an optional path stroke. The [signal stack reproduction](../tests/fixtures/qt_signal_stack/README.md)
-tracks a separate exit failure.
+Use [the combined suite](gui-design.md#verification) for the full application
+paths. These smaller tests isolate the contracts between layers.
 
-The offsets were synthetic. Three other temporary probes ran in the
-interpreter and an optimized native build.
+- [Geometry](../packages/view/tests/geometry.lang) checks the 440-unit
+  toolbar and its text width. [Flex layout](../packages/view/tests/layout.lang)
+  covers redistribution, bounds, overflow, fragments and rounded hit tests.
+- [Delayed presentations](../packages/view/headless/README.md#delayed)
+  separate a model change from the next frame. The [scroll test](../packages/view/tests/scrolling.lang)
+  checks thumb capture, wheel reversals and a disabled slider. The
+  [editor script](../examples/gui_editor/tests/in_flight.lang) checks
+  that a previous frame cannot delete a newly selected paragraph.
+- [Two carousels](../packages/view/tests/carousel.lang) share one clock.
+  The script checks input while the active page changes, reordering,
+  reduced motion and a swipe. [Frame tests](../packages/view/tests/frame.lang)
+  remove pages and check timer retirement. The
+  [selection test](../packages/view/tests/selected_carousel.lang) checks
+  accepted and ignored requests, nested swipes and input during a pending
+  reorder.
+- [Qt raster tests](../packages/view/qt/renderer_tests/README.md) compare
+  foreground pixels, expanded backdrop samples, clips, nested effects,
+  text metrics and resource replacement at multiple scales.
+- [Playback tests](../packages/view/qt/media/README.md#test-in-a-window) use
+  a desktop media plugin and synthetic clips. The
+  [player test](../examples/gui_player/tests/run.py) verifies controls,
+  subtitles, seeking and the narrow layout. The standard test runs stay
+  muted. A separate [Linux calibration](../packages/view/qt/tests/README.md#media-timing)
+  measured the audio stream at a virtual output and sampled video on X11.
+- The [window tests](../packages/view/qt/tests/README.md) exercise Qt event
+  delivery, input method data and accessibility queries. The
+  [signal stack fixture](../tests/fixtures/qt_signal_stack/README.md)
+  isolates the original macOS foreign-call issue.
 
-- **Style resolution.** An earlier modifier-based probe with two themes and two styles passed all 16 combinations
-  of hover, press, disabled and visible focus, plus two fallback checks.
-  The checker rejected a width setter on the paint value.
-- **Local input.** A headless model switched from a page with one action
-  to a page with two. It rejected stale clicks after a page change or
-  remount. A pending or discarded page could not receive input. A pause
-  button survived 60 simulated changes to the video content.
-- **Playback.** On macOS arm64, Qt 6.11.2 with Cocoa and the Darwin media
-  plugin delivered 60 frames of a two-second 1080p clip in each run.
-  Rounded clipping and foreground pixel checks passed in a memory image.
-  The native run measured a median of 9.6 ms and a 95th percentile of
-  13.3 ms for the frame paint call alone. With Qt's offscreen platform
-  plugin, both runs stayed in loading for the 6.5 second test interval.
-  The cause remains open. The audio track was silent and output was muted.
+The headless backend uses approximate metrics. Use the Qt backend to
+check shaping, cursor boundaries and high-DPI rendering. The
+[X11 desktop checks](../packages/view/qt/tests/README.md#desktop-clients)
+cover a live input method, the candidate panel and screen reader output.
+They use the speech text that Orca generates. They do not measure sound
+from a speaker. CPU raster time excludes input queues, model work, scene
+creation, the compositor and display scanout.
 
-These probes ran separately. Test the combined screen in a real window
-on macOS, Wayland and X11. Change the toolbar theme with the popup open.
-Check keyboard activation, drag cancellation and focus restoration.
-Check that a video frame changes the blur without moving the controls.
-Test source replacement, audible playback, synchronization and shutdown.
-Measure full frame time, input latency and temporary surface memory at
-both scales before choosing a GPU path. Full flex layout, reflow, IME,
-screen readers and nested effects still need integration tests.
+### Editing and scrolling measurements
+
+The [continuous editor probe](../examples/gui_editor/README.md#measure-continuous-editing)
+inserts text at the end of one 10,000-paragraph document. The earlier
+probes below edit one paragraph in a separate field and scroll the outline.
+These workloads measure different paths.
+
+The [outline probes](../examples/gui_editor/README.md#measure-edit-latency)
+use a 1,000 × 700 window and a document with 10,000 paragraphs. On an
+Apple M2 Pro with Qt 6.11.2, the tests alternated two native `-O2` builds
+for five runs per scale. Qt used the offscreen plugin. Each table entry
+is the median of five per-run percentiles.
+
+The [scroll probe](../examples/gui_editor/README.md#measure-continuous-scrolling)
+uses two workers. It measures from posting each wheel step to reading
+the first committed slider position that includes that step. This
+interval includes the accessibility query. It excludes device input,
+the desktop compositor and display scanout.
+
+| Input | Scale | Earlier p50 / p95 (ms) | Current p50 / p95 (ms) |
+| --- | ---: | ---: | ---: |
+| 120 steps of 8 units, 16 ms apart | 1× | 27 / 30 | 11 / 13 |
+| 120 steps of 8 units, 16 ms apart | 2× | 27 / 29 | 14 / 17 |
+| 240 steps of 46 units, 4 ms apart | 1× | 2,182 / 2,605 | 14 / 16 |
+| 240 steps of 46 units, 4 ms apart | 2× | 2,103 / 2,525 | 15 / 19 |
+
+The earlier build processed each wheel update separately and visited
+inline fields during cleanup. The current build can combine adjacent
+[wheel events](../packages/view/qt/README.md#event-loop) and skip
+[trivial fields](implementation-decisions.md#native-values-and-calls).
+In the 2× burst, the median peak backlog fell from 224 steps to 6.
+The median number of presentations that advanced the outline rose
+from 6 to 113. Every run reached offset 12,000 and selected paragraph
+262 with the next click. These counts describe submitted frames.
+The display can show fewer frames.
+
+The edit probe uses one worker. After eight warm-up edits, it replaces
+the last paragraph 40 times. The current p50 / p95 from the input method
+commit to the backing store flush was 14 / 16 ms at 1× and 13 / 16 ms
+at 2×.
+
+### CPU drawing measurements
+
+The [raster benchmark](../packages/view/qt/renderer_tests/README.md#measure-full-frame-cpu-drawing)
+scrolls 36 tiles and draws 74 text runs in a 960 × 540 frame. The 888 × 68
+toolbar stays in place. The glass mode adds a backdrop blur with sigma 7.
+Each mode used 16 warm-up frames and 240 measured frames on an Apple M2 Pro
+with Qt 6.11.2 and the offscreen plugin. The program used `-O2`.
+The CMake Release build used `-O3` for the C++ renderer.
+
+| Mode | 1× p50 / p95 (ms) | 2× p50 / p95 (ms) | 2× peak temporary buffers (bytes) |
+| --- | ---: | ---: | ---: |
+| Opaque toolbar | 0.67 / 0.72 | 1.58 / 2.06 | 0 |
+| Isolated translucent toolbar | 1.04 / 1.16 | 3.38 / 4.19 | 8,294,400 |
+| Glass toolbar | 2.38 / 2.84 | 13.12 / 14.70 | 12,406,252 |
+
+The target image requires another 8,294,400 bytes at 2×. The temporary
+buffer count includes filter weights and row storage. It excludes caches
+and allocator overhead. The 2× glass p95 reached 26.28 ms under load in a
+separate run. Allow time for the rest of the frame before selecting an
+effect for a target display.

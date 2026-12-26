@@ -1,0 +1,468 @@
+export import ./errors;
+import /bytes as bytes;
+import /collections as c;
+import /mem as mem;
+import view/effects as fx;
+import view/platform as p;
+import ./builder as b;
+import ./layout as l;
+import ./style as s;
+import ./actions as a;
+import ./widget as w;
+import ./editor_page as page;
+
+// A parent handle survives sibling reordering. Zero is the window.
+export struct Identity { parent: u64; keyed: bool; key: i64; }
+impl c::hash(k: &Identity) {
+    let code: u64 = bit_cast((*k).key);
+    code ^ ((*k).parent << 17) ^ ((*k).parent >> 47)
+}
+impl c::key_eq(x: &Identity, y: &Identity) {
+    (*x).parent == (*y).parent && (*x).keyed == (*y).keyed && (*x).key == (*y).key
+}
+
+export struct Editor {
+    // First submitted frame with the current single-line value.
+    value_frame: u64;
+    anchor: usize;
+    cursor: usize;
+    preedit: Array<u8>;
+    composition_cursor: usize;
+    offset: f64;
+}
+
+export struct State {
+    widget: Option<usize>;
+    size: Option<l::Size>;
+    scroll_x: f64;
+    scroll_y: f64;
+    editor: Editor;
+    page: Option<usize>;
+    deadline: Option<u64>;
+    selected: u64;
+    previous: u64;
+    started: u64;
+    period: u64;
+    reverse: bool;
+    requested_reverse: bool;
+}
+
+export struct Node {
+    id: u64;
+    identity: Identity;
+    kind: b::Kind;
+    spec: l::BoxSpec;
+    theme: s::Theme;
+    paints: Array<s::Paint>;
+    size: f64;
+    flags: u32;
+    opacity: f64;
+    backdrops: Array<fx::Effect>;
+    filters: Array<fx::Effect>;
+    role: i32;
+    checked: bool;
+    resource: u64;
+    action: Option<usize>;
+    painter: Option<usize>;
+    range: Option<usize>;
+    regions: Option<usize>;
+    anchor_region: Option<i64>;
+    label: Array<u8>;
+    value: Array<u8>;
+    data: Array<i64>;
+    state: State;
+    fresh: bool;
+    focus_ticket: Option<i64>;
+    request_focus: bool;
+    offset_x: Option<f64>;
+    offset: Option<f64>;
+}
+
+export fn scroll_signal(n: &Node) -> w::Signal {
+    match ((*n).spec.flow) {
+        l::Flow::Scroll => w::Signal::Scroll((*n).state.scroll_y),
+        _ => w::Signal::ScrollXY((*n).state.scroll_x, (*n).state.scroll_y),
+    }
+}
+
+export struct Tree {
+    nodes: Array<Node>;
+    widgets: Array<Box<dyn w::Widget>>;
+    pages: Array<page::Page>;
+    painters: Array<fn(&w::Drawing, &mut p::Scene) -> void>;
+    layouts: Array<fn(&l::Space, &mut [l::Child]) -> l::Size>;
+    ranges: Array<fn(&w::Drawing, &[i64]) -> p::ValueRange>;
+    regions: Array<fn(p::Rect, p::Rect, &[i64]) -> Array<w::Region>>;
+    next_id: u64;
+}
+
+export fn empty() -> Tree {
+    Tree { nodes: array(), widgets: array(), pages: array(), layouts: array(), painters: array(),
+        ranges: array(), regions: array(), next_id: 1 }
+}
+
+export fn find(nodes: &[Node], handle: u64) -> Option<usize> {
+    if (handle != 0) {
+        for (i in 0..len(nodes)) {
+            if (nodes[i].id == handle) { return Option::Some(i); }
+        }
+    }
+    Option::None
+}
+
+fn tag(kind: b::Kind) -> i32 {
+    match (kind) {
+        b::Kind::Label => 1, b::Kind::Row => 2, b::Kind::Column => 3,
+        b::Kind::Fragment => 4, b::Kind::Stack => 5, b::Kind::Container => 6,
+        b::Kind::Scroll => 7, b::Kind::Button => 8, b::Kind::Field => 9,
+        b::Kind::Image => 10, b::Kind::Video => 11, b::Kind::Custom => 12,
+        b::Kind::Carousel => 13, b::Kind::Overlay => 14, b::Kind::Canvas => 15,
+        b::Kind::Editor => 16, b::Kind::Dialog => 17,
+    }
+}
+
+fn compatible(old: &Node, d: &b::Description) -> bool {
+    if (tag((*old).kind) != tag((*d).kind)) { return false; }
+    match ((*d).kind) {
+        b::Kind::Button => (*old).role == (*d).role,
+        b::Kind::Custom => (*old).resource == (*d).resource,
+        b::Kind::Editor => (*old).resource == (*d).resource,
+        _ => true,
+    }
+}
+
+struct Match {
+    id: u64;
+    identity: Identity;
+    parent: i64;
+    end: usize;
+    prior: Option<usize>;
+}
+
+// Plan the entire match before taking a single old widget. A failed build
+// cannot partially transfer focus, timers or interaction state.
+fn plan(old: &Tree, items: &[b::Description]) -> Result<(Array<Match>, u64), BuildError> {
+    let @prior = c::map::<Identity, usize>();
+    for (i in 0..len(&(*old).nodes[..])) {
+        let _ = c::map_insert(&mut prior, (*old).nodes[i].identity, i);
+    }
+    let @seen = c::map::<Identity, usize>();
+    let @matches = array::<Match>();
+    let @positions = array::<i64>();
+    let @parent: i64 = -1;
+    let @next = (*old).next_id;
+    for (i in 0..len(items)) {
+        while (parent >= 0 && matches[parent as usize].end == i) {
+            parent = matches[parent as usize].parent;
+        }
+        let @owner: u64 = 0;
+        let @position: i64 = 0;
+        let @limit = len(items);
+        if (parent >= 0) {
+            let index = parent as usize;
+            owner = matches[index].id;
+            position = positions[index];
+            positions[index] += 1;
+            limit = matches[index].end;
+        } else if (i != 0 || items[i].span != limit) {
+            return Result::Err(BuildError::InvalidTree);
+        }
+        if (items[i].span == 0 || items[i].span > limit - i) {
+            return Result::Err(BuildError::InvalidTree);
+        }
+        let identity = match (items[i].settings.key) {
+            Option::Some(k) => Identity { parent: owner, keyed: true, key: k },
+            Option::None => {
+                if (parent >= 0 && items[parent as usize].bound) {
+                    match (items[parent as usize].kind) {
+                        b::Kind::Carousel => { return Result::Err(BuildError::InvalidTree); },
+                        _ => {},
+                    }
+                }
+                Identity { parent: owner, keyed: false, key: position }
+            },
+        };
+        if (identity.keyed) {
+            match (c::map_insert(&mut seen, identity, i)) {
+                Option::Some(_) => { return Result::Err(BuildError::DuplicateKey(identity.key)); },
+                Option::None => {},
+            }
+        }
+        let @id: u64 = 0;
+        let @previous: Option<usize> = Option::None;
+        match (c::map_get(&prior, identity)) {
+            Option::Some(index) => {
+                if (compatible(&(*old).nodes[*index], &items[i])) {
+                    id = (*old).nodes[*index].id;
+                    previous = Option::Some(*index);
+                }
+            },
+            Option::None => {},
+        }
+        if (id == 0) {
+            if (next == 0xffffffffffffffff) { return Result::Err(BuildError::Exhausted); }
+            id = next;
+            next += 1;
+        }
+        push(&mut matches, Match { id: id, identity: identity, parent: parent, end: i + items[i].span, prior: previous });
+        push(&mut positions, 0);
+        parent = i as i64;
+    }
+    Result::Ok((move matches, next))
+}
+
+fn button_paints(t: &s::Theme, @rule: fn(&s::Theme, s::ButtonStatus) -> s::Paint, overrides: s::Paint) -> Array<s::Paint> {
+    let @out = array::<s::Paint>();
+    let statuses = [s::ButtonStatus::Active, s::ButtonStatus::Hovered, s::ButtonStatus::Pressed, s::ButtonStatus::Disabled];
+    for (status in move statuses) {
+        let base = s::primary(t, status);
+        let selected = rule(t, status);
+        push(&mut out, s::merge(s::merge(base, selected), overrides));
+    }
+    move out
+}
+
+fn field_paints(t: &s::Theme, overrides: s::Paint) -> Array<s::Paint> {
+    let base = s::focus_ring(s::border(s::radius(s::background(s::paint(), (*t).surface), 8), (*t).outline, 1.0), (*t).focus);
+    [s::merge(base, overrides)]
+}
+
+fn paints(kind: b::Kind, rule: b::Rule, t: &s::Theme, overrides: s::Paint) -> Array<s::Paint> {
+    match (move rule) {
+        b::Rule::Button(f) => button_paints(t, move f, overrides),
+        b::Rule::Surface(@f) => [s::merge(f(t), overrides)],
+        b::Rule::Default => match (kind) {
+            b::Kind::Button => button_paints(t, s::primary, overrides),
+            b::Kind::Field => field_paints(t, overrides),
+            b::Kind::Editor => field_paints(t, overrides),
+            _ => [overrides],
+        },
+    }
+}
+
+fn initial(widget: Option<usize>, cursor: usize) -> State {
+    State { widget: widget, size: Option::None, scroll_x: 0.0, scroll_y: 0.0, page: Option::None,
+        editor: Editor { value_frame: 0, cursor: cursor, anchor: cursor, preedit: array(), composition_cursor: 0, offset: 0.0 },
+        deadline: Option::None, selected: 0, previous: 0, started: 0, period: 0,
+        reverse: false, requested_reverse: false }
+}
+
+export fn boundary(value: &[u8], @index: usize) -> usize {
+    if (index >= len(value)) { return len(value); }
+    while (index > 0 && (value[index] & 0xc0) == 0x80) { index -= 1; }
+    index
+}
+
+fn clamp_editor(editor: &mut Editor, bytes: &[u8]) -> void {
+    (*editor).cursor = boundary(bytes, (*editor).cursor);
+    (*editor).anchor = boundary(bytes, (*editor).anchor);
+}
+
+// Build callbacks borrow the current node during a pass. Only the mounted
+// widget itself transfers its state to the next build.
+fn register<T>(slots: &mut Array<T>, callback: Option<T>) -> Option<usize> {
+    match (move callback) {
+        Option::Some(f) => {
+            let slot = len(&(*slots)[..]);
+            push(slots, move f);
+            Option::Some(slot)
+        },
+        _ => Option::None,
+    }
+}
+
+fn mount(old: Tree, items: Array<b::Description>, matches: &[Match], theme: s::Theme, next: u64) -> Tree {
+    let @dest = array::<Option<usize>>();
+    for (i in 0..len(&old.nodes[..])) { push(&mut dest, Option::None); }
+    let @widget_dest = array::<Option<usize>>();
+    for (i in 0..len(&old.widgets[..])) { push(&mut widget_dest, Option::None); }
+    let @page_dest = array::<Option<usize>>();
+    for (i in 0..len(&old.pages[..])) { push(&mut page_dest, Option::None); }
+    let @pages = array::<page::Page>();
+    let @widgets = array::<Box<dyn w::Widget>>();
+    let @painters = array::<fn(&w::Drawing, &mut p::Scene) -> void>();
+    let @layouts = array::<fn(&l::Space, &mut [l::Child]) -> l::Size>();
+    let @ranges = array::<fn(&w::Drawing, &[i64]) -> p::ValueRange>();
+    let @regions = array::<fn(p::Rect, p::Rect, &[i64]) -> Array<w::Region>>();
+    let @nodes = array::<Node>();
+    let @binding: usize = 0;
+    for (d in move items) {
+        let i = len(&nodes[..]);
+        let m = matches[i];
+        let parent_theme = if (m.parent < 0) { theme } else { nodes[m.parent as usize].theme };
+        let @t = s::inherit_theme(parent_theme, d.settings.theme);
+        if (theme.reduced_motion) { t.reduced_motion = true; }
+        let parent_size = if (m.parent < 0) { t.font_size } else { nodes[m.parent as usize].size };
+        let size = if (d.settings.size > 0.0) { d.settings.size }
+            else if ((d.settings.theme.roles & 2048) != 0) { t.font_size } else { parent_size };
+        let @spec = d.settings.box;
+        // Scale only the control's built-in padding. Explicit zero values
+        // override geometry defaults in the same way as other declarations.
+        if (!d.settings.explicit_padding && t.density != 1.0) {
+            spec.padding.top *= t.density;
+            spec.padding.bottom *= t.density;
+            spec.padding.left *= t.density;
+            spec.padding.right *= t.density;
+        }
+        if (!d.settings.explicit_spacing) { spec.spacing = t.spacing as f64; }
+        spec.parent = m.parent;
+        spec.end = m.end;
+        let @action: Option<usize> = Option::None;
+        if (d.bound) { action = Option::Some(binding); binding += 1; }
+        let @fresh = true;
+        let @slot: Option<usize> = Option::None;
+        match (m.prior) {
+            Option::Some(j) => {
+                fresh = false;
+                dest[j] = Option::Some(i);
+            },
+            Option::None => match (move d.widget) {
+                Option::Some(widget) => {
+                    slot = Option::Some(len(&widgets[..]));
+                    push(&mut widgets, move widget);
+                },
+                _ => {},
+            },
+        }
+        let painter = register(&mut painters, move d.painter);
+        spec.layout_slot = register(&mut layouts, move d.layout_rule);
+        let range = register(&mut ranges, move d.range);
+        let areas = register(&mut regions, move d.regions);
+        let @state = initial(slot, len(&d.value[..]));
+        if (fresh) {
+            match (move d.buffer) {
+                Option::Some(buffer) => {
+                    state.page = Option::Some(len(&pages[..]));
+                    let @editor = page::page(move buffer);
+                    editor.node = i;
+                    push(&mut pages, move editor);
+                },
+                _ => {},
+            }
+        }
+        let requested = match (d.settings.focus) {
+            Option::Some(ticket) => match (m.prior) {
+                Option::Some(j) => match (old.nodes[j].focus_ticket) {
+                    Option::Some(previous) => previous != ticket,
+                    _ => true,
+                },
+                _ => true,
+            },
+            _ => false,
+        };
+        let @styles = paints(d.kind, move d.rule, &t, d.settings.paint);
+        // A local foreground role starts a new inheritance chain. Explicit
+        // ink and the selected control style still take precedence.
+        if ((d.settings.theme.roles & 4) != 0) {
+            for (p in &mut styles[..]) {
+                if (((*p).fields & 2) == 0) { *p = s::color(*p, t.foreground); }
+            }
+        }
+        let weight: u32 = if (m.parent < 0) { 0 } else { nodes[m.parent as usize].flags & 1 };
+        let family: u32 = if (t.monospace) { 128 } else { 0 };
+        if ((styles[0].fields & 4) != 0) { spec.radius = styles[0].radius; }
+        push(&mut nodes, Node {
+            id: m.id, identity: m.identity, kind: d.kind, spec: spec, theme: t,
+            size: size, flags: d.settings.flags | weight | family, opacity: d.settings.opacity,
+            backdrops: move d.settings.backdrops, filters: move d.settings.filters, role: d.role, checked: d.checked,
+            resource: d.resource, action: action, painter: painter, range: range, label: move d.label,
+            regions: areas, anchor_region: d.anchor_region,
+            value: move d.value, data: move d.data, paints: move styles,
+            state: move state, fresh: fresh, offset_x: d.settings.offset_x, offset: d.settings.offset,
+            focus_ticket: d.settings.focus, request_focus: requested,
+        });
+    }
+    // Transfer each old state exactly once. Widget storage stays separate
+    // from input data so a callback can borrow both without aliasing.
+    let @j: usize = 0;
+    for (prior in move old.nodes) {
+        match (dest[j]) {
+            Option::Some(i) => {
+                let @state = move prior.state;
+                match (state.widget) {
+                    Option::Some(index) => { widget_dest[index] = Option::Some(i); },
+                    _ => {},
+                }
+                match (state.page) {
+                    Option::Some(index) => { page_dest[index] = Option::Some(i); },
+                    _ => {},
+                }
+                match (prior.kind) {
+                    b::Kind::Field => {
+                        if (!bytes::equal(&prior.value[..], &nodes[i].value[..])) { state.editor.value_frame = 0; }
+                        clamp_editor(&mut state.editor, &nodes[i].value[..]);
+                    },
+                    _ => {},
+                }
+                match (state.size) {
+                    Option::Some(size) => {
+                        nodes[i].spec.intrinsic_w = size.w;
+                        nodes[i].spec.intrinsic_h = size.h;
+                    },
+                    _ => {},
+                }
+                nodes[i].state = move state;
+            },
+            Option::None => {},
+        }
+        j += 1;
+    }
+    j = 0;
+    for (widget in move old.widgets) {
+        match (widget_dest[j]) {
+            Option::Some(i) => {
+                nodes[i].state.widget = Option::Some(len(&widgets[..]));
+                push(&mut widgets, move widget);
+            },
+            Option::None => {},
+        }
+        j += 1;
+    }
+    j = 0;
+    for (previous in move old.pages) {
+        match (page_dest[j]) {
+            Option::Some(i) => {
+                nodes[i].state.page = Option::Some(len(&pages[..]));
+                let @editor = move previous;
+                editor.node = i;
+                push(&mut pages, move editor);
+            },
+            _ => {},
+        }
+        j += 1;
+    }
+    Tree { nodes: move nodes, widgets: move widgets, pages: move pages, layouts: move layouts,
+        painters: move painters, ranges: move ranges, regions: move regions, next_id: next }
+}
+
+export struct Plan<M> {
+    private items: Array<b::Description>;
+    private bindings: Array<a::Binding<M>>;
+    private matches: Array<Match>;
+    private next: u64;
+}
+
+export fn prepare<M>(tree: &Tree, view: b::View<M>) -> Result<Plan<M>, BuildError> {
+    let @items = [move view.root];
+    for (d in move view.descendants) { push(&mut items, move d); }
+    let (matches, next) = plan(tree, &items[..])?;
+    Result::Ok(Plan { items: move items, bindings: move view.bindings, matches: move matches, next: next })
+}
+
+export fn interactive<M>(plan: &Plan<M>, id: u64) -> bool {
+    for (i in 0..len(&(*plan).matches[..])) {
+        if ((*plan).matches[i].id == id) { return (*plan).items[i].settings.box.hit; }
+    }
+    false
+}
+
+export fn commit<M>(tree: &mut Tree, plan: Plan<M>, theme: s::Theme) -> Array<a::Binding<M>> {
+    let old = mem::replace(&mut *tree, empty());
+    *tree = mount(move old, move plan.items, &plan.matches[..], theme, plan.next);
+    move plan.bindings
+}
+
+export fn reconcile<M>(tree: &mut Tree, view: b::View<M>, theme: s::Theme) -> Result<Array<a::Binding<M>>, BuildError> {
+    let plan = prepare(&*tree, move view)?;
+    Result::Ok(commit(move tree, move plan, theme))
+}

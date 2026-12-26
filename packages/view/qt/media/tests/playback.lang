@@ -1,0 +1,198 @@
+import /env as env;
+import /fmt/raw as out;
+import /wait as w;
+import view/effects as fx;
+import view/qt/media as m;
+import view/platform as p;
+import view/qt as qt;
+
+fn next_event(b: &qt::Qt) -> p::Event {
+    while (true) {
+        match (p::poll(b)) {
+            Option::Some(e) => { return move e; },
+            Option::None => {
+                let ready = w::event();
+                p::arm(b, &ready);
+                w::wait(&ready);
+            },
+        }
+    }
+    abort()
+}
+
+fn frame(id: u64, n: u64) -> p::Scene {
+    let @scene = p::scene(n);
+    push(&mut scene.commands, p::draw(1, p::rect(0.0, 0.0, 640.0, 360.0), 0xff17213a));
+    let @video = p::draw(10, p::rect(0.0, 0.0, 640.0, 360.0), 0);
+    video.resource = id;
+    push(&mut scene.commands, video);
+    let @glass = p::draw(6, p::rect(20.0, 24.0, 600.0, 64.0), 0);
+    glass.radius = 18.0;
+    let kernel = fx::gaussian(7.0);
+    glass.offset = fx::record(&mut scene, &kernel);
+    push(&mut scene.commands, glass);
+    glass.op = 1;
+    glass.color = 0x66334967;
+    push(&mut scene.commands, glass);
+    let @title = p::draw(3, p::rect(40.0, 24.0, 380.0, 64.0), 0xffffffff);
+    title.size = 20.0;
+    title.length = 8;
+    title.flags = 9;
+    for (c in "Playback") { push(&mut scene.bytes, *c); }
+    push(&mut scene.commands, title);
+    video.rect = p::rect(430.0, 230.0, 190.0, 108.0);
+    video.radius = 12.0;
+    push(&mut scene.commands, video);
+    move scene
+}
+
+fn fail(reason: &[u8]) -> bool {
+    out::write_bytes(reason);
+    out::write_bytes("\n");
+    false
+}
+
+fn test(b: &qt::Qt) -> bool {
+    let args = env::args();
+    if (len(&args[..]) != 2) { return fail("Pass two local video paths."); }
+    let @session = m::new();
+    if (m::stream(&session) != 0 || m::play(&session)) {
+        return fail("An unopened session accepted play.");
+    }
+    if (m::open(&mut session, "") || m::volume(&mut session, 1.5)) {
+        return fail("An invalid path or gain was accepted.");
+    }
+    if (!m::mute(&mut session, true) || !m::volume(&mut session, 0.0)) {
+        return fail("Initial mute or gain failed.");
+    }
+    if (next_event(b).input.kind != 1) { return fail("The Qt window did not start."); }
+    p::request(b, 12000);
+    if (!m::open(&mut session, "no-such-fixture.mp4")) {
+        return fail("The invalid source request was rejected synchronously.");
+    }
+    // Wait for the missing file, first frame, pause, resume and second source in order.
+    let @phase = 0;
+    let @painted = false;
+    let @frame_ready = false;
+    let @advanced = false;
+    while (true) {
+        let event = next_event(b);
+        if (event.input.kind == 12) {
+            out::write_bytes("Timed out in phase ");
+            out::write_i64(phase);
+            return fail(".");
+        }
+        if (event.input.kind == 13 || event.input.kind == 14) {
+            return fail("The window closed before playback completed.");
+        }
+        if (event.input.kind == 16) {
+            let expected: u64 = if (phase < 4) { 1 } else { 2 };
+            if (painted || event.input.frame != expected) {
+                return fail("A video repaint changed the scene number.");
+            }
+            painted = true;
+            if (!m::play(&session)) { return fail("Cannot start playback."); }
+        }
+        match (m::notice(&session, &event)) {
+            Option::Some(notice) => {
+                match (notice.status) {
+                    m::Status::Failed => {
+                        if (phase != 0 || len(notice.detail) == 0) {
+                            out::write_bytes(notice.detail);
+                            return fail(" The media backend reported an unexpected failure.");
+                        }
+                        let old = m::stream(&session);
+                        if (!m::open(&mut session, &args[0][..])) {
+                            return fail("The first source request failed.");
+                        }
+                        if (old == m::stream(&session)) {
+                            return fail("The first source reused an ID.");
+                        }
+                        match (m::notice(&session, &event)) {
+                            Option::Some(_) => { return fail("A retired source delivered an event."); },
+                            Option::None => {},
+                        }
+                        let first = frame(m::stream(&session), 1);
+                        if (!p::submit(b, &first)) {
+                            return fail("Cannot show the first source.");
+                        }
+                        phase = 1;
+                    },
+                    m::Status::FirstFrame => {
+                        if (phase == 5) {
+                            // Exit with a live stream. Drop must retire it before shutdown.
+                            return true;
+                        }
+                        frame_ready = true;
+                    },
+                    m::Status::Position => {
+                        if (notice.position_ms > 0 && notice.duration_ms > 0) { advanced = true; }
+                    },
+                    m::Status::Paused => {
+                        if (phase == 2) {
+                            if (m::seek(&session, -1) || !m::seek(&session, 100)) {
+                                return fail("The seek request failed.");
+                            }
+                            if (!m::play(&session)) { return fail("The resume request failed."); }
+                            phase = 3;
+                        }
+                    },
+                    m::Status::Playing => {
+                        if (phase == 3) {
+                            let old = m::stream(&session);
+                            if (!m::open(&mut session, &args[1][..])) {
+                                return fail("Cannot open the second source.");
+                            }
+                            if (old == m::stream(&session)) {
+                                return fail("The second source reused an ID.");
+                            }
+                            painted = false;
+                            frame_ready = false;
+                            advanced = false;
+                            let second = frame(m::stream(&session), 2);
+                            if (!p::submit(b, &second)) {
+                                return fail("Cannot show the second source.");
+                            }
+                            phase = 4;
+                        }
+                    },
+                    m::Status::Ended => {
+                        if (phase != 4 || !frame_ready || !painted || !advanced) {
+                            return fail("Playback ended before the scene, frame and position arrived.");
+                        }
+                        if (!m::close(&mut session) || !m::close(&mut session)) {
+                            return fail("Closing a session twice failed.");
+                        }
+                        if (m::stream(&session) != 0 || m::pause(&session)) {
+                            return fail("The closed session still accepted commands.");
+                        }
+                        if (!m::open(&mut session, &args[0][..]) || !m::play(&session)) {
+                            return fail("Cannot start the shutdown probe.");
+                        }
+                        phase = 5;
+                    },
+                    _ => {},
+                }
+            },
+            Option::None => {},
+        }
+        if (phase == 1 && frame_ready && painted && advanced) {
+            if (!m::pause(&session)) { return fail("Cannot pause the first source."); }
+            phase = 2;
+        }
+    }
+    false
+}
+
+fn ui(b: &qt::Qt) -> bool {
+    let ok = test(b);
+    p::finish(b);
+    ok
+}
+
+fn main() -> void {
+    let b = qt::backend();
+    let child = spawn(|| with (q = &b) ui(q));
+    p::serve(&b, "Media integration test", 640, 360);
+    if (!join(move child)) { abort(); }
+}

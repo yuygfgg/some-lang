@@ -1,0 +1,26 @@
+import view;
+
+enum Msg { Save }
+
+fn pressed_label() -> View<Msg> {
+    text("Save").on_press(Msg::Save).into_view()
+}
+
+fn styled_label() -> View<Msg> {
+    text("Save").style(primary).into_view()
+}
+
+fn unfinished_button() -> View<Msg> {
+    row([text("Title").into_view(), button("Save").on_press(Msg::Save)]).into_view()
+}
+
+fn wrong_paint() -> Paint {
+    paint().width(90)
+}
+
+struct Partial {}
+impl interact(state: &mut Partial, input: &Interaction, data: &[i64]) -> Reply { idle() }
+
+fn main() -> void {
+    let item: View<i64> = custom(1, "Partial", boxed(Partial {}), []).into_view();
+}

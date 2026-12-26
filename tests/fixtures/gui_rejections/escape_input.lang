@@ -1,0 +1,10 @@
+import view;
+
+fn editor() -> View<i64> {
+    let local = 42;
+    text_input("Name", "").on_input(|value| with (id = &local) *id).into_view()
+}
+
+fn main() -> void {
+    let item = editor();
+}

@@ -884,8 +884,28 @@ pub(crate) fn unify_subtype(
     types: &TypeInterner,
     bindings: &mut BTreeMap<GenericParamId, TypeId>,
 ) -> bool {
-    let sub = resolve_bound_type(sub, types, bindings);
-    let sup = resolve_bound_type(sup, types, bindings);
+    subtype(sub, sup, types, Some(bindings))
+}
+
+/// Test whether two types can overlap when choosing storage for an erased callback.
+/// A generic wrapper can capture an earlier instantiation of itself. Its two
+/// signatures can use the same parameter ID for different concrete types.
+pub(crate) fn may_be_subtype(sub: TypeId, sup: TypeId, types: &TypeInterner) -> bool {
+    subtype(sub, sup, types, None)
+}
+
+fn subtype(
+    sub: TypeId,
+    sup: TypeId,
+    types: &TypeInterner,
+    mut bindings: Option<&mut BTreeMap<GenericParamId, TypeId>>,
+) -> bool {
+    let resolve = |ty| {
+        bindings
+            .as_deref()
+            .map_or(ty, |map| resolve_bound_type(ty, types, map))
+    };
+    let (sub, sup) = (resolve(sub), resolve(sup));
     let Some(sub_kind) = types.get(sub) else {
         return false;
     };
@@ -898,13 +918,18 @@ pub(crate) fn unify_subtype(
                 return true;
             }
         }
-        bindings.insert(*sub_parameter, sup);
+        if let Some(bindings) = bindings {
+            bindings.insert(*sub_parameter, sup);
+        }
         return true;
     }
     if let TypeKind::Parameter(sup_parameter) = sup_kind {
-        bindings.insert(*sup_parameter, sub);
+        if let Some(bindings) = bindings {
+            bindings.insert(*sup_parameter, sub);
+        }
         return true;
     }
+    let mut nested = |left, right| subtype(left, right, types, bindings.as_deref_mut());
     match (sub_kind, sup_kind) {
         (TypeKind::Never, _) => true,
         (_, TypeKind::Never) => false,
@@ -922,7 +947,6 @@ pub(crate) fn unify_subtype(
                 return false;
             };
             // Nested callbacks reverse the direction again at each parameter.
-            // Keep the same generic bindings for their parameters and result.
             actual.parameters.len() == expected.parameters.len()
                 && actual
                     .parameters
@@ -930,16 +954,16 @@ pub(crate) fn unify_subtype(
                     .zip(&expected.parameters)
                     .all(|(a, e)| {
                         a.permits_vacancy_on_error == e.permits_vacancy_on_error
-                            && unify_subtype(e.passing_type, a.passing_type, types, bindings)
+                            && nested(e.passing_type, a.passing_type)
                     })
-                && unify_subtype(actual.result, expected.result, types, bindings)
+                && nested(actual.result, expected.result)
         }
         (TypeKind::Tuple(left), TypeKind::Tuple(right)) => {
             left.len() == right.len()
                 && left
                     .iter()
                     .zip(right.iter())
-                    .all(|(left, right)| unify_subtype(*left, *right, types, bindings))
+                    .all(|(left, right)| nested(*left, *right))
         }
         (
             TypeKind::InlineArray {
@@ -950,9 +974,9 @@ pub(crate) fn unify_subtype(
                 element: right,
                 length: right_length,
             },
-        ) => left_length == right_length && unify_subtype(*left, *right, types, bindings),
+        ) => left_length == right_length && nested(*left, *right),
         (TypeKind::Slice { element: left }, TypeKind::Slice { element: right }) => {
-            unify_subtype(*left, *right, types, bindings)
+            nested(*left, *right)
         }
         (
             TypeKind::Reference {
@@ -963,7 +987,7 @@ pub(crate) fn unify_subtype(
                 mode: right_mode,
                 target: right,
             },
-        ) => left_mode == right_mode && unify_subtype(*left, *right, types, bindings),
+        ) => left_mode == right_mode && nested(*left, *right),
         (
             TypeKind::Nominal {
                 definition: left_definition,
@@ -979,7 +1003,7 @@ pub(crate) fn unify_subtype(
                 && left
                     .iter()
                     .zip(right.iter())
-                    .all(|(left, right)| unify_subtype(*left, *right, types, bindings))
+                    .all(|(left, right)| nested(*left, *right))
         }
         (
             TypeKind::Closure {
@@ -1008,7 +1032,7 @@ pub(crate) fn unify_subtype(
                 && left
                     .iter()
                     .zip(right.iter())
-                    .all(|(left, right)| unify_subtype(*left, *right, types, bindings))
+                    .all(|(left, right)| nested(*left, *right))
         }
         _ => false,
     }

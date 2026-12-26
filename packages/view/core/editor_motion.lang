@@ -1,0 +1,387 @@
+import /bytes as bytes;
+import /utf8 as utf8;
+import view/platform as p;
+import ./document as doc;
+import ./editor_page as page;
+
+struct Hit { position: usize; upstream: bool; }
+
+fn point(position: usize) -> Hit { Hit { position: position, upstream: false } }
+
+fn distance(value: f64, start: f64, size: f64, position: f64, total: f64) -> f64 {
+    if (value < start && position > 0.0) { return -page::min(64.0, page::max(8.0, start - value)); }
+    if (value >= start + size && position + size < total) {
+        return page::min(64.0, page::max(8.0, value - start - size));
+    }
+    0.0
+}
+
+// A held selection continues moving while the pointer is outside the text
+// viewport. A scrollbar drag already maps the pointer to an absolute offset.
+export fn overrun(v: &page::Page, x: f64, y: f64) -> (f64, f64) {
+    match ((*v).drag) { Option::Some(_) => { return (0.0, 0.0); }, _ => {}, }
+    let r = (*v).area;
+    (distance(x, r.x, r.w, (*v).x, (*v).widest + 1.0),
+     distance(y, r.y, r.h, (*v).y, (*v).total))
+}
+
+fn hit_at(start: usize, length: usize, m: p::Metrics) -> Hit {
+    Hit { position: start + m.hit, upstream: m.hit == m.hit_line_end && m.hit < length }
+}
+
+fn set(d: &mut doc::Document, v: &mut page::Page, hit: Hit, extend: bool) -> void {
+    let anchor = if (extend) { doc::selection(&*d).anchor } else { hit.position };
+    if (doc::select(move d, anchor, hit.position)) { (*v).upstream = hit.upstream; }
+}
+
+struct Target {
+    area: p::Rect;
+    bar: p::Rect;
+    format: page::Format;
+    start: usize;
+    x: f64;
+    y: f64;
+    composed: bool;
+    replacement: doc::Change;
+}
+
+// Only the temporary span differs between a preedit run and the original
+// document. A commit may replace it again before the pointer event arrives.
+// Keep both untouched sides exact and snap an interior hit to a boundary.
+fn mapped(pos: usize, edit: doc::Change) -> usize {
+    if (pos <= edit.start) { return pos; }
+    let after = edit.start + edit.removed;
+    if (pos >= after) { return pos - edit.removed + edit.inserted; }
+    if (pos - edit.start < after - pos) { edit.start } else { edit.start + edit.inserted }
+}
+
+fn coordinates(v: &page::Page, frame: u64) -> &page::HitMap {
+    if (frame == (*v).previous.number) { &(*v).previous } else { &(*v).latest }
+}
+
+fn target(d: &doc::Document, v: &page::Page, e: p::Input) -> Option<Target> {
+    let map = coordinates(v, e.frame);
+    let identity = doc::Change { start: 0, removed: 0, inserted: 0 };
+    // A timer extends a captured selection into a freshly scrolled area.
+    // A pointer press always names the frame under the pointer.
+    if (e.frame == 0) {
+        let y = e.y - (*v).area.y + (*v).y;
+        let row = doc::at_y(d, y);
+        return Option::Some(Target { area: (*v).area, bar: page::thumb(v), format: (*v).format,
+            start: doc::start(d, row), x: e.x - (*v).area.x + (*v).x, y: y - doc::top(d, row),
+            composed: false, replacement: identity });
+    }
+    let lines = &(*map).lines[..];
+    if ((*map).number != e.frame || len(lines) == 0) { return Option::None; }
+    let @i = len(lines) - 1;
+    while (i > 0 && lines[i].top > e.y) { i -= 1; }
+    let span = (*map).composition;
+    let @final_length = span.removed;
+    let @start = lines[i].start;
+    if ((*map).revision != doc::revision(d)) {
+        let edit = doc::last_change(d);
+        if (span.inserted == 0 || (*map).revision + 1 != doc::revision(d)
+            || edit.start != span.start || edit.removed != span.removed) { return Option::None; }
+        final_length = edit.inserted;
+        if (start > span.start) { start = mapped(start, edit); }
+    }
+    let patch = if (lines[i].composed) {
+        doc::Change { start: span.start, removed: span.inserted, inserted: final_length }
+    } else { identity };
+    Option::Some(Target { area: (*map).area, bar: (*map).thumb, format: (*map).format,
+        start: start, x: e.x - (*map).origin, y: e.y - lines[i].top,
+        composed: lines[i].composed, replacement: patch })
+}
+
+fn sample<B: p::Display>(backend: &B, hit: Target, text: &[u8]) -> Result<(p::Metrics, usize), void> {
+    let @q = page::request(hit.format, len(text), 0, false);
+    q.x = hit.x;
+    q.y = hit.y;
+    Result::Ok((page::query(backend, q, text)?, len(text)))
+}
+
+fn pointer<B: p::Display>(backend: &B, d: &mut doc::Document, v: &mut page::Page,
+    e: p::Input) -> Result<void, void> {
+    let hit = match (target(&*d, &*v, e)) {
+        Option::Some(hit) => hit,
+        _ => { return Result::Ok(()); },
+    };
+    let r = hit.area;
+    let bar = hit.bar;
+    if (e.kind == 4) {
+        (*v).drag = Option::None;
+        if (bar.h > 0.0 && e.x >= r.x + r.w) {
+            let grab = if (e.y >= bar.y && e.y < bar.y + bar.h) { e.y - bar.y } else { bar.h * 0.5 };
+            (*v).drag = Option::Some(grab);
+        }
+    }
+    match ((*v).drag) {
+        Option::Some(grab) => {
+            if (r.h > bar.h) {
+                let limit = (*v).total - r.h;
+                (*v).y = page::clamp((e.y - r.y - grab) * limit / (r.h - bar.h), limit);
+            }
+            return Result::Ok(());
+        },
+        _ => {},
+    }
+    let start = hit.start;
+    let (m, length) = if (hit.composed) {
+        let map = coordinates(&*v, e.frame);
+        sample(backend, hit, &(*map).preview[..])?
+    } else {
+        sample(backend, hit, doc::paragraph(&*d, doc::locate(&*d, start)))?
+    };
+    (*v).preferred = -1.0;
+    (*v).reveal = true;
+    if (e.kind == 4 && e.key >= 2) {
+        let (a, b) = if (e.key == 2) { (m.hit_start, m.hit_end) } else { (m.hit_line_start, m.hit_line_end) };
+        (*v).upstream = b == m.hit_line_end && b < length;
+        let _ = doc::select(move d, mapped(start + a, hit.replacement), mapped(start + b, hit.replacement));
+    } else {
+        let @point = hit_at(start, length, m);
+        point.position = mapped(point.position, hit.replacement);
+        set(move d, move v, point, e.kind == 3 || (e.mods & 1) != 0);
+    }
+    Result::Ok(())
+}
+
+fn measure_crossing<B: p::Display>(backend: &B, d: &mut doc::Document, style: page::Format,
+    first: usize, end: usize) -> Result<void, void> {
+    let @indices = array::<usize>();
+    let @requests = array::<p::TextRequest>();
+    let @data = array::<u8>();
+    let @out = array::<p::Metrics>();
+    for (i in first..end) {
+        if (doc::measured(&*d, i)) { continue; }
+        let text = doc::paragraph(&*d, i);
+        let @r = page::request(style, len(text), 0, false);
+        r.offset = len(&data[..]);
+        bytes::append(&mut data, text);
+        push(&mut indices, i);
+        push(&mut requests, r);
+        push(&mut out, p::metrics());
+    }
+    if (len(&indices[..]) == 0) { return Result::Ok(()); }
+    if (!p::measure(backend, &requests[..], &data[..], &mut out[..])) { return Result::Err(()); }
+    for (j in 0..len(&indices[..])) { doc::set_height(&mut *d, indices[j], out[j].h); }
+    Result::Ok(())
+}
+
+// Unseen paragraphs have estimated heights. Measure the gap to the
+// tentative target, then locate it again relative to the original caret.
+// Each pass extends the measured interval or lands inside that interval.
+fn page_target<B: p::Display>(backend: &B, d: &mut doc::Document, style: page::Format,
+    row: usize, relative: f64) -> Result<(usize, f64), void> {
+    let @first = row;
+    let @end = row + 1;
+    while (true) {
+        let y = doc::top(&*d, row) + relative;
+        let target = doc::at_y(&*d, y);
+        if (target < first) {
+            measure_crossing(backend, &mut *d, style, target, first)?;
+            first = target;
+        } else if (target >= end) {
+            measure_crossing(backend, &mut *d, style, end, target + 1)?;
+            end = target + 1;
+        } else { return Result::Ok((target, y)); }
+    }
+    abort()
+}
+
+fn vertical<B: p::Display>(backend: &B, d: &mut doc::Document, v: &mut page::Page, row: usize,
+    m: p::Metrics, key: i32) -> Result<Hit, void> {
+    if ((*v).preferred < 0.0) { (*v).preferred = m.caret_x; }
+    let up = key == 7 || key == 19;
+    let @target = row;
+    let @y = if (key == 19 || key == 20) {
+        let step = page::max(m.caret_h, (*v).area.h - m.caret_h);
+        m.caret_y + m.caret_h * 0.5 + if (up) { -step } else { step }
+    } else if (up) { m.caret_y - 0.5 } else { m.caret_y + m.caret_h + 0.5 };
+    if (y < 0.0 || y >= m.h) {
+        let anchor = doc::at_y(&*d, (*v).y);
+        let inset = (*v).y - doc::top(&*d, anchor);
+        doc::set_height(&mut *d, row, m.h);
+        let (i, absolute) = page_target(backend, &mut *d, (*v).format, row, y)?;
+        // Preserve the first visible paragraph when measuring above it.
+        (*v).y = doc::top(&*d, anchor) + inset;
+        (*v).total = doc::top(&*d, doc::count(&*d));
+        if (absolute < 0.0) { return Result::Ok(point(0)); }
+        if (absolute >= (*v).total) { return Result::Ok(point(doc::length(&*d))); }
+        target = i;
+        y = absolute - doc::top(&*d, target);
+    }
+    let text = doc::paragraph(&*d, target);
+    let @q = page::request((*v).format, len(text), 0, false);
+    q.x = (*v).preferred;
+    q.y = y;
+    let hit = page::query(backend, q, text)?;
+    Result::Ok(hit_at(doc::start(&*d, target), len(text), hit))
+}
+
+fn horizontal(start: usize, end: usize, position: usize, key: i32,
+    m: p::Metrics, count: usize) -> Hit {
+    if (key == 9) { return point(start + m.line_start); }
+    if (key == 10) { return Hit { position: start + m.line_end, upstream: start + m.line_end < end }; }
+    let offset = match (key) {
+        5 => m.left, 6 => m.right, 11 => m.prev, 12 => m.next,
+        23 => m.word_prev, 25 => m.word_prev, _ => m.word_next,
+    };
+    let next = start + offset;
+    if (next != position) { return point(next); }
+    // At the visual edge of a right-to-left paragraph, Right can leave
+    // through the logical start. Empty lines have no direction of their own.
+    let backward = if ((key == 5 || key == 6) && start != end) { position == start }
+        else { key == 5 || key == 11 || key == 23 || key == 25 };
+    if (backward && position == start && start > 0) { return point(start-1); }
+    if (!backward && position == end && end < count) { return point(end+1); }
+    point(position)
+}
+
+fn navigate<B: p::Display>(backend: &B, d: &mut doc::Document, v: &mut page::Page,
+    key: i32, extend: bool) -> Result<bool, void> {
+    let selected = doc::selection(&*d);
+    let (a, b) = page::ordered(selected);
+    let deleting = key == 11 || key == 12 || key == 25 || key == 26;
+    let across = key == 7 || key == 8 || key == 19 || key == 20;
+    if (!across) { (*v).preferred = -1.0; }
+    if (deleting && a != b) { return Result::Ok(doc::replace(move d, a, b, "")); }
+    let pos = selected.cursor;
+    let i = doc::locate(&*d, pos);
+    let start = doc::start(&*d, i);
+    let text = doc::paragraph(&*d, i);
+    let q = page::request((*v).format, len(text), pos - start, (*v).upstream);
+    let m = page::query(backend, q, text)?;
+    if (!extend && a != b && (key == 5 || key == 6)) {
+        let @reverse = false;
+        if (a >= start && b <= start + len(text)) {
+            let other = page::request((*v).format, len(text), selected.anchor - start, false);
+            let edge = page::query(backend, other, text)?;
+            reverse = m.caret_y == edge.caret_y && ((pos == a) == (m.caret_x > edge.caret_x));
+        }
+        let endpoint = if ((key == 5) != reverse) { a } else { b };
+        set(move d, move v, point(endpoint), false);
+        return Result::Ok(false);
+    }
+    let hit = if (across) { vertical(backend, &mut *d, &mut *v, i, m, key)? }
+        else { horizontal(start, start + len(text), pos, key, m, doc::length(&*d)) };
+    if (deleting) {
+        (*v).upstream = false;
+        let (first, last) = page::ordered(doc::Selection { anchor: pos, cursor: hit.position });
+        if (first == last) { return Result::Ok(false); }
+        return Result::Ok(doc::replace(move d, first, last, ""));
+    }
+    set(move d, move v, hit, extend);
+    Result::Ok(false)
+}
+
+fn composition(editors: &mut [page::Page], slot: usize, event: &p::Event) -> void {
+    let text = &(*event).bytes[..];
+    match (utf8::validate(text)) {
+        Result::Err(_) => { return; },
+        _ => {},
+    }
+    let requested = (*event).input.start;
+    let @at = if (requested < 0 || requested as usize >= len(text)) { len(text) } else { requested as usize };
+    while (at > 0 && at < len(text) && (text[at] & 192) == 128) { at -= 1; }
+    editors[slot].preedit = bytes::copy(text);
+    editors[slot].composition_cursor = at;
+    editors[slot].reveal = true;
+}
+
+fn update<B: p::Display>(backend: &B, d: &mut doc::Document, v: &mut page::Page,
+    flags: u32, event: &p::Event) -> Result<bool, void> {
+    let e = (*event).input;
+    let writable = (flags & 32) == 0;
+    if (e.kind == 17) {
+        if (e.key == 5 && e.start >= 0) { (*v).scroll_to = Option::Some(e.start as usize); }
+        return Result::Ok(false);
+    }
+    let style = (*v).format;
+    doc::configure(&mut *d, style.width, style.size, style.flags, style.size * 1.25);
+    if (e.kind == 3 || e.kind == 4) {
+        clear(&mut (*v).preedit);
+        pointer(backend, move d, move v, e)?;
+        return Result::Ok(false);
+    }
+    let (first, last) = page::ordered(doc::selection(&*d));
+    if (e.kind == 7) {
+        let key = e.key;
+        let navigation = (key >= 5 && key <= 10) || (key >= 19 && key <= 24);
+        let deleting = key == 11 || key == 12 || key == 25 || key == 26;
+        let changing = deleting || key == 1 || key == 2 || key == 17 || key == 18;
+        if (!navigation && (!changing || !writable) && key != 13) { return Result::Ok(false); }
+        clear(&mut (*v).preedit);
+        (*v).reveal = true;
+        let extend = (e.mods & 1) != 0;
+        if (deleting || (navigation && key != 21 && key != 22)) {
+            return navigate(backend, move d, move v, key, extend);
+        }
+        (*v).preferred = -1.0;
+        (*v).upstream = false;
+        match (key) {
+            1 => { return Result::Ok(doc::replace(move d, first, last, "\t")); },
+            2 => { return Result::Ok(doc::replace(move d, first, last, "\n")); },
+            13 => { let n = doc::length(&*d); let _ = doc::select(move d, 0, n); },
+            17 => { return Result::Ok(doc::undo(move d)); },
+            18 => { return Result::Ok(doc::redo(move d)); },
+            21 => set(move d, move v, point(0), extend),
+            22 => { let n = doc::length(&*d); set(move d, move v, point(n), extend); },
+            _ => {},
+        }
+        return Result::Ok(false);
+    }
+    if (e.kind != 9 && e.kind != 20) { return Result::Ok(false); }
+    let @a = first;
+    let @b = last;
+    if (e.start >= 0) {
+        // Explicit replacements and accessibility selections describe
+        // displayed text. An IME selection can address the new value of
+        // the immediately preceding commit from that same frame.
+        if ((e.kind == 9 || e.key == 0) && e.frame != 0) {
+            let map = coordinates(&*v, e.frame);
+            if ((*map).number != e.frame || (*map).revision != doc::revision(&*d)) { return Result::Ok(false); }
+        }
+        let n = doc::length(&*d);
+        a = e.start as usize;
+        if (a > n || e.length > n-a) { return Result::Ok(false); }
+        b = a + e.length;
+    }
+    // A cut names the selection copied by the platform. A second cut from
+    // the same displayed frame must never delete its former neighbor.
+    if (e.kind == 9 && e.key == 15 && (first == last || a != first || b != last)) {
+        return Result::Ok(false);
+    }
+    clear(&mut (*v).preedit);
+    (*v).reveal = true;
+    (*v).preferred = -1.0;
+    (*v).upstream = false;
+    if (e.kind == 20) {
+        let _ = doc::select(move d, a, b);
+        return Result::Ok(false);
+    }
+    if (!writable) { return Result::Ok(false); }
+    let text = &(*event).bytes[..];
+    if (e.key == 16 && len(text) == 0) { return Result::Ok(false); }
+    if (e.start < 0 && e.key != 16) { return Result::Ok(doc::type_text(move d, text, e.time_ms)); }
+    Result::Ok(doc::replace(move d, a, b, text))
+}
+
+export fn edit<B: p::Display>(backend: &B, editors: &mut [page::Page], slot: usize, flags: u32, event: &p::Event) -> bool {
+    if ((*event).input.kind == 10) {
+        if ((flags & 32) == 0) { composition(move editors, slot, event); }
+        return false;
+    }
+    let v = &mut editors[slot];
+    let @owner = match (try_claim(&(*v).buffer.data)) {
+        Option::Some(owner) => move owner,
+        _ => { return false; },
+    };
+    let d = claim_mut(&mut owner);
+    let result = update(backend, &mut *d, &mut *v, flags, event);
+    if (doc::revision(&*d) != (*v).pending_revision) {
+        page::changed(move v, doc::revision(&*d), doc::last_change(&*d));
+    }
+    publish(move owner);
+    match (result) { Result::Ok(changed) => changed, _ => false, }
+}

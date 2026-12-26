@@ -1,0 +1,269 @@
+import /bytes as bytes;
+import view/effects as fx;
+import view/platform as p;
+import ./builder as b;
+import ./frame as frame;
+import ./geometry as g;
+import ./layout as l;
+import ./tree as t;
+import ./style as s;
+import ./widget as w;
+import ./regions as areas;
+import ./editor_page as page;
+
+export struct Status {
+    hover: u64;
+    focus: u64;
+    pressed: u64;
+    keyboard: bool;
+}
+
+export fn status() -> Status { Status { hover: 0, focus: 0, pressed: 0, keyboard: false } }
+
+export fn enabled(n: &t::Node) -> bool {
+    match ((*n).kind) {
+        b::Kind::Field => (*n).spec.hit,
+        b::Kind::Button => (*n).spec.hit,
+        _ => true,
+    }
+}
+
+fn colors(nodes: &[t::Node], status: Status) -> Array<s::Paint> {
+    let @out = array::<s::Paint>();
+    for (i in 0..len(nodes)) {
+        let n = &nodes[i];
+        let id = (*n).id;
+        let state: usize = if (len(&(*n).paints[..]) == 1) { 0 }
+            else if (!enabled(n)) { 3 }
+            else if (status.pressed == id) { 2 }
+            else if (status.hover == id) { 1 }
+            else { 0 };
+        let @paint = (*n).paints[state];
+        if ((paint.fields & 2) == 0) {
+            let parent = (*n).spec.parent;
+            paint.foreground = if (parent < 0) { (*n).theme.foreground } else { out[parent as usize].foreground };
+        }
+        if ((paint.fields & 16) == 0) { paint.ring = (*n).theme.focus; }
+        push(&mut out, paint);
+    }
+    move out
+}
+
+fn shape(out: &mut p::Scene, op: i32, r: p::Rect, radius: f64, size: f64, color: u32) -> void {
+    let @d = p::draw(op, r, color);
+    d.radius = radius;
+    d.size = size;
+    push(&mut (*out).commands, d);
+}
+
+fn effect(out: &mut p::Scene, op: i32, r: p::Rect, radius: f64, index: usize) -> void {
+    let @cmd = p::draw(op, r, 0);
+    cmd.radius = radius;
+    cmd.offset = index;
+    push(&mut (*out).commands, cmd);
+}
+
+// A frame usually uses the same shadow profile for every button.
+fn shadow_filter(out: &mut p::Scene, shadows: &mut Array<(f64, usize)>, sigma: f64) -> usize {
+    for (entry in &(*shadows)[..]) {
+        let (size, index) = *entry;
+        if (size == sigma) { return index; }
+    }
+    let kernel = fx::gaussian(sigma);
+    let index = fx::record(out, &kernel);
+    push(shadows, (sigma, index));
+    index
+}
+
+fn begin(out: &mut p::Scene, n: &t::Node, r: p::Rect, paint: s::Paint, shadows: &mut Array<(f64, usize)>) -> void {
+    if ((*n).opacity < 1.0) { shape(&mut *out, 8, r, 0.0, (*n).opacity, 0); }
+    // Open outer groups first so filters run in declaration order on return.
+    let @i = len(&(*n).filters[..]);
+    while (i > 0) {
+        i -= 1;
+        let index = fx::record(&mut *out, &(*n).filters[i]);
+        effect(&mut *out, 12, r, 0.0, index);
+    }
+    if (paint.shadow >> 24 != 0) {
+        let shadow = p::rect(r.x + paint.shadow_x, r.y + paint.shadow_y, r.w, r.h);
+        if (paint.shadow_sigma > 0.0) {
+            let index = shadow_filter(&mut *out, shadows, paint.shadow_sigma);
+            effect(&mut *out, 12, shadow, 0.0, index);
+        }
+        shape(&mut *out, 1, shadow, paint.radius, 0.0, paint.shadow);
+        if (paint.shadow_sigma > 0.0) { shape(&mut *out, 13, shadow, 0.0, 0.0, 0); }
+    }
+    for (backdrop in &(*n).backdrops[..]) {
+        let index = fx::record(&mut *out, backdrop);
+        effect(&mut *out, 6, r, paint.radius, index);
+    }
+    if (paint.fill != 0) { shape(&mut *out, 1, r, paint.radius, 0.0, paint.fill); }
+    if (paint.weight > 0.0) { shape(&mut *out, 2, r, paint.radius, paint.weight, paint.border); }
+    if ((*n).spec.clip) { shape(move out, 4, r, (*n).spec.radius, 0.0, 0); }
+}
+
+fn end(out: &mut p::Scene, n: &t::Node, r: p::Rect, paint: s::Paint, status: Status) -> void {
+    if ((*n).spec.clip) { shape(&mut *out, 5, r, 0.0, 0.0, 0); }
+    if (status.focus == (*n).id && (status.keyboard || (*n).role == 3)) {
+        let ring = p::rect(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0);
+        shape(&mut *out, 2, ring, paint.radius + 2.0, 2.0, paint.ring);
+    }
+    for (i in 0..len(&(*n).filters[..])) { shape(&mut *out, 13, r, 0.0, 0.0, 0); }
+    if ((*n).opacity < 1.0) { shape(move out, 9, r, 0.0, 0.0, 0); }
+}
+
+fn describe(out: &mut p::Scene, pages: &[page::Page], n: &t::Node, d: &w::Drawing, caret: p::Rect,
+    ranges: &mut [fn(&w::Drawing, &[i64]) -> p::ValueRange]) -> void {
+    let r = l::intersect((*d).bounds, (*d).clip);
+    if ((*n).role == 0 || r.w <= 0.0 || r.h <= 0.0) { return; }
+    let offset = len(&(*out).bytes[..]);
+    bytes::append(&mut (*out).bytes, &(*n).label[..]);
+    let value_offset = len(&(*out).bytes[..]);
+    let range = match ((*n).range) {
+        Option::Some(slot) => ranges[slot](d, &(*n).data[..]),
+        _ => p::no_range(),
+    };
+    let @flags: u32 = if (!enabled(n) || frame::fixed_range(range)) { 2 }
+        else if ((*d).focused) { 1 } else { 0 };
+    if ((*n).checked) { flags |= 4; }
+    if (g::is_field((*n).kind) && enabled(n)) { flags = flags | 8; }
+    if ((*n).role == 4 && (*n).spec.hit) { flags = flags | 16 | 32; }
+    let @semantic = p::Semantic { id: (*n).id, role: (*n).role, flags: flags, rect: r, caret: caret,
+        offset: offset, length: len(&(*n).label[..]), value_offset: value_offset,
+        value_length: len(&(*n).value[..]), anchor: (*n).state.editor.anchor, cursor: (*n).state.editor.cursor,
+        range: range, replace_start: 0, replace_length: 0 };
+    match ((*n).state.page) {
+        Option::Some(slot) => {
+            let v = &pages[slot];
+            semantic.flags |= (*v).flags;
+            semantic.anchor = (*v).selection.anchor;
+            semantic.cursor = (*v).selection.cursor;
+            semantic.replace_start = (*v).change.start;
+            semantic.replace_length = (*v).change.removed;
+            semantic.value_length = len(&(*v).payload[..]);
+            bytes::append(&mut (*out).bytes, &(*v).payload[..]);
+        },
+        _ => bytes::append(&mut (*out).bytes, &(*n).value[..]),
+    }
+    push(&mut (*out).nodes, semantic);
+}
+
+fn text(out: &mut p::Scene, n: &t::Node, run: g::Run, d: w::Drawing) -> p::Rect {
+    let @r = g::inset(d.bounds, (*n).spec.padding);
+    let field = g::is_field((*n).kind);
+    let @color = d.paint.foreground;
+    if (run.placeholder) { color = d.theme.secondary; }
+    if (field) {
+        shape(&mut *out, 4, r, 0.0, 0.0, 0);
+        r.x -= run.start;
+        r.w += run.start;
+        r.y += (r.h - run.metrics.h) * 0.5;
+        r.h = run.metrics.h;
+    }
+    if (run.request.length != 0) {
+        if (field && d.focused && !run.placeholder) {
+            // A logical selection can cover several disjoint visual runs.
+            let (first, last) = g::selection(&(*n).state.editor);
+            let preedit = len(&(*n).state.editor.preedit[..]);
+            if (first != last || preedit > 0) {
+                let @mark = p::draw(14, p::rect(0.0, 0.0, 0.0, 0.0), color);
+                mark.offset = first;
+                mark.length = if (preedit > 0) { preedit } else { last - first };
+                if (preedit > 0) { mark.flags = 1; }
+                else { mark.color = (d.theme.accent & 0xffffff) | 0x40000000; }
+                push(&mut (*out).commands, mark);
+            }
+        }
+        let @cmd = p::draw(3, r, color);
+        cmd.size = run.request.size;
+        cmd.flags = run.request.flags;
+        cmd.offset = run.request.offset;
+        cmd.length = run.request.length;
+        cmd.resource = (*n).id;
+        push(&mut (*out).commands, cmd);
+    }
+    let caret = p::rect(r.x + run.metrics.caret_x, r.y + run.metrics.caret_y, 1.0, r.h);
+    if (field) {
+        if (d.focused) { shape(&mut *out, 1, caret, 0.0, 0.0, d.theme.foreground); }
+        shape(move out, 5, r, 0.0, 0.0, 0);
+    }
+    caret
+}
+
+fn media(out: &mut p::Scene, n: &t::Node, r: p::Rect, op: i32) -> void {
+    let @cmd = p::draw(op, r, 0);
+    cmd.resource = if (op == 10) { (*n).resource } else { (*n).id };
+    cmd.flags = (*n).flags;
+    if (op == 11) {
+        cmd.offset = len(&(*out).bytes[..]);
+        cmd.length = len(&(*n).value[..]);
+        bytes::append(&mut (*out).bytes, &(*n).value[..]);
+    }
+    push(&mut (*out).commands, cmd);
+}
+
+fn record(out: &mut p::Scene, pages: &[page::Page], widgets: &mut [Box<dyn w::Widget>],
+    painters: &mut [fn(&w::Drawing, &mut p::Scene) -> void], node: &t::Node, d: w::Drawing, run: g::Run) -> p::Rect {
+    let caret = match ((*node).state.page) {
+        Option::Some(slot) => page::draw(&mut *out, (*node).id, &pages[slot], d),
+        _ => text(&mut *out, node, run, d),
+    };
+    match ((*node).painter) {
+        Option::Some(slot) => painters[slot](&d, &mut *out),
+        _ => {},
+    }
+    match ((*node).kind) {
+        b::Kind::Image => media(&mut *out, node, d.bounds, 11),
+        b::Kind::Video => media(&mut *out, node, d.bounds, 10),
+        _ => match ((*node).state.widget) {
+            Option::Some(j) => w::draw_widget(&mut *widgets[j], &d, &(*node).data[..], &mut *out),
+            _ => {},
+        },
+    }
+    caret
+}
+
+// The overlay pass can jump back to an earlier index. Close every group
+// outside the next node's ancestor chain before emitting that node.
+export fn record_scene(tree: &mut t::Tree, f: &frame::Snapshot, labels: &g::Text,
+    status: Status, viewport: p::Rect, background: u32) -> p::Scene {
+    let nodes = &(*tree).nodes[..];
+    let @out = p::scene((*f).number);
+    bytes::append(&mut out.bytes, &(*labels).bytes[..]);
+    shape(&mut out, 1, viewport, 0.0, 0.0, background);
+    let values = colors(nodes, status);
+    let @open = array::<usize>();
+    let @shadows = array::<(f64, usize)>();
+    let count = len(&(*f).order[..]);
+    for (k in 0..(count+1)) {
+        let i = if (k < count) { (*f).order[k] } else { len(nodes) };
+        while (len(&open[..]) > 0) {
+            let top = len(&open[..]) - 1;
+            let j = open[top];
+            if (i > j && i < nodes[j].spec.end && (*f).specs[i].parent >= 0) { break; }
+            end(&mut out, &nodes[j], (*f).places[j].bounds, values[j], status);
+            let _ = remove(&mut open, top);
+        }
+        if (k == count) { break; }
+        match (nodes[i].kind) {
+            b::Kind::Dialog => shape(&mut out, 1, viewport, 0.0, 0.0, 0x6609111f),
+            _ => {},
+        }
+        let id = nodes[i].id;
+        let place = (*f).places[i];
+        let context = w::Drawing { bounds: place.bounds, clip: place.clip, theme: nodes[i].theme,
+            paint: values[i], focused: status.focus == id, hovered: status.hover == id,
+            pressed: status.pressed == id };
+        begin(&mut out, &nodes[i], place.bounds, context.paint, &mut shadows);
+        let caret = record(&mut out, &(*tree).pages[..], &mut (*tree).widgets[..], &mut (*tree).painters[..], &nodes[i], context, (*labels).runs[i]);
+        if ((*f).active[i]) {
+            describe(&mut out, &(*tree).pages[..], &nodes[i], &context, caret, &mut (*tree).ranges[..]);
+            match (nodes[i].regions) {
+                Option::Some(_) => areas::describe(&(*f).groups[..], id, l::intersect(place.bounds, place.clip), &mut out),
+                _ => {},
+            }
+        }
+        push(&mut open, i);
+    }
+    move out
+}

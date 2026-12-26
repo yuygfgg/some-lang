@@ -1,0 +1,23 @@
+import view;
+import view/headless as h;
+import view/platform as p;
+import /unwrap;
+fn boot() -> u32 { 0xff001122 }
+fn update(m: &mut u32, message: u32) -> void { *m = message; }
+fn screen(m: &u32) -> View<u32> {
+    column([
+        canvas(|d, scene| with (color = *m) {
+            push(&mut (*scene).commands, p::draw(1, (*d).bounds, color));
+        }).height(56).width(layout::Length::Fill).into_view(),
+        button("Change").on_press(0xff445566 as u32).width(88).height(34).into_view(),
+    ]).into_view()
+}
+fn main() -> void {
+    let b = h::backend([h::pointer(4, 48.0, 70.0), h::pointer(5, 48.0, 70.0)]);
+    application(boot, update, screen).size(160, 100).run(&b).unwrap();
+    let output = h::last_scene(&b);
+    for (cmd in &output.commands[..]) {
+        if ((*cmd).color == 0xff445566 && (*cmd).rect.h == 56.0) { return; }
+    }
+    abort()
+}

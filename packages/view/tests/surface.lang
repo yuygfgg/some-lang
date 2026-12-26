@@ -1,0 +1,13 @@
+import view;
+import view/platform as p;
+import view/headless as h;
+import ../core/surface as ui;
+fn main() -> void {
+    let b = h::backend([]);
+    let @s = ui::surface(light_theme());
+    s.viewport = p::rect(0.0, 0.0, 400.0, 200.0);
+    let _ = ui::rebuild(&mut s, button("Go").on_press(7).into_view());
+    // Reject submission before the platform starts.
+    match (ui::submit(&b, &mut s)) { Result::Err(RunError::Platform) => {}, _ => abort(), }
+    ui::present(&mut s, 0);
+}

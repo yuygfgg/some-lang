@@ -673,7 +673,8 @@ Create or truncate a file, write all bytes and close it.
 **Returns** — `Ok(())` after the close succeeds.
 
 **Errors** — The first open, write or close error. Earlier contents can already be lost and
-a partial file can remain.
+a partial file can remain. Use [`fs::write_atomic`](../fs/README.md#write_atomic)
+to keep the old file in place until the complete replacement is ready.
 
 [Quick lookup](#quick-lookup)
 

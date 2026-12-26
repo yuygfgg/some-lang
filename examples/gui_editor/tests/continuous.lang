@@ -1,0 +1,76 @@
+// Render one continuous document. Each measured input inserts one byte at
+// the end, after a jump past 9,999 paragraphs. The queued input method
+// commit and its first matching presentation supply the two timestamps.
+import /algorithm as alg;
+import /bytes as bytes;
+import /fmt/raw as out;
+import /sync;
+import /unwrap;
+import view;
+import view/qt as qt;
+import view/qt/driver as driver;
+
+struct Model { buffer: document::Buffer; edits: usize; }
+enum Msg { Changed }
+
+fn content() -> Array<u8> {
+    let @data = array::<u8>();
+    for (i in 0..9999) {
+        bytes::append(&mut data, "From the breakwater, we watched the windows on the far shore catch the sun one by one.\n");
+    }
+    bytes::append(&mut data, "The final ferry");
+    move data
+}
+
+fn boot() -> Model {
+    let data = content();
+    let d = document::from(&data[..]).unwrap();
+    Model { buffer: document::buffer(1, move d), edits: 0 }
+}
+
+fn screen(m: &Model) -> View<Msg> {
+    text_editor("Document", &(*m).buffer).on_edit(Msg::Changed).request_focus(1)
+        .size(17).padding(28).into_view()
+}
+
+fn update(m: &mut Model, msg: Msg) -> void {
+    (*m).edits += 1;
+}
+
+struct Trial { expected: Array<u8>; jumped: bool; sent: usize; start: u64; delays: Array<u64>; }
+
+fn advance(t: &mut Trial, m: &Model, e: platform::Input) -> void {
+    if (e.kind == 9) { (*t).start = e.time_ms; }
+    if (e.kind != 16 || (*m).edits != (*t).sent || !driver::editor(&(*t).expected[..], false)) { return; }
+    if (!(*t).jumped) {
+        if (!driver::key(22, 0)) { abort(); }
+        (*t).jumped = true;
+        return;
+    }
+    let cursor = (*m).buffer.data.try_with(document::selection).unwrap().cursor;
+    if (cursor != len(&(*t).expected[..])) { return; }
+    if ((*m).edits > 8) { let delay = e.time_ms - (*t).start; push(&mut (*t).delays, delay); }
+    if ((*m).edits == 48) {
+        alg::sort_by(&mut (*t).delays[..], |a, b| *a < *b);
+        out::write_bytes("40 edits in 10000 paragraphs, p50 / p95 (ms) ");
+        out::write_i64((*t).delays[19] as i64);
+        out::write_bytes(" / ");
+        out::write_i64((*t).delays[37] as i64);
+        out::write_bytes("\n");
+        if (!driver::close()) { abort(); }
+        return;
+    }
+    (*t).sent += 1;
+    push(&mut (*t).expected, 120);
+    if (!driver::commit("x")) { abort(); }
+}
+
+fn main() -> void {
+    let backend = qt::backend();
+    let trial = Trial { expected: content(), jumped: false, start: 0, sent: 0, delays: array() };
+    let m = application(boot, update, screen).size(1000, 700).on_event(|m, e| with (t = move trial) {
+        advance(&mut t, m, (*e).input);
+        Option::None
+    }).run_model(&backend).unwrap();
+    if (m.edits != 48 || m.buffer.data.try_with(document::count).unwrap() != 10000) { abort(); }
+}

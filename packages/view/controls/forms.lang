@@ -1,0 +1,232 @@
+// The application owns each choice and numeric value. Reuse the standard
+// button for activation and focus. The slider retains only a pointer grab.
+import view;
+import view/platform as p;
+import /math as math;
+
+fn shape(s: &mut p::Scene, rect: p::Rect, radius: f64, color: u32, stroke: f64) -> void {
+    let @cmd = p::draw(if (stroke > 0.0) { 2 } else { 1 }, rect, color);
+    cmd.radius = radius;
+    cmd.size = stroke;
+    push(&mut (*s).commands, cmd);
+}
+
+fn line(s: &mut p::Scene, x: f64, y: f64, dx: f64, dy: f64, color: u32) -> void {
+    let @cmd = p::draw(7, p::rect(x, y, dx, dy), color);
+    cmd.size = 2.0;
+    push(&mut (*s).commands, cmd);
+}
+
+fn indicator(d: &Drawing, s: &mut p::Scene, role: CheckRole, checked: bool) -> void {
+    let r = (*d).bounds;
+    let t = (*d).theme;
+    let ink = (*d).paint.foreground;
+    let fill = if (checked) { ink } else { t.secondary };
+    let x = r.x + 1.0;
+    let y = r.y + 1.0;
+    match (role) {
+        CheckRole::Checkbox => {
+            shape(&mut *s, p::rect(x, y, 18.0, 18.0), 4.0, fill, if (checked) { 0.0 } else { 1.5 });
+            if (checked) {
+                line(&mut *s, x + 4.0, y + 9.0, 3.5, 3.5, t.surface);
+                line(move s, x + 7.5, y + 12.5, 6.5, -7.0, t.surface);
+            }
+        },
+        CheckRole::Radio => {
+            shape(&mut *s, p::rect(x, y, 18.0, 18.0), 9.0, fill, 1.5);
+            if (checked) { shape(move s, p::rect(x + 4.0, y + 4.0, 10.0, 10.0), 5.0, ink, 0.0); }
+        },
+        CheckRole::Switch => {
+            shape(&mut *s, r, 10.0, fill, 0.0);
+            let inset = if (checked) { 18.0 } else { 2.0 };
+            shape(move s, p::rect(r.x + inset, r.y + 2.0, 16.0, 16.0), 8.0, t.surface, 0.0);
+        },
+    }
+}
+
+fn choice_style(t: &Theme, status: ButtonStatus) -> Paint {
+    let (ink, opacity) = match (status) {
+        ButtonStatus::Active => ((*t).foreground, 0),
+        ButtonStatus::Hovered => ((*t).hover_accent, 18),
+        ButtonStatus::Pressed => ((*t).down_accent, 32),
+        ButtonStatus::Disabled => ((*t).muted, 0),
+    };
+    let fill = ((*t).accent & 0xffffff) | ((opacity as u32) << 24);
+    paint().color(ink).background(fill).radius(7).shadow(0, 0.0, 0.0, 0.0)
+}
+
+fn choice<M>(label: &[u8], checked: bool, role: CheckRole) -> Button<M> {
+    let width = match (role) { CheckRole::Switch => 36, _ => 20, };
+    let icon: View<M> = canvas(|d, s| with (role = role, checked = checked) indicator(d, s, role, checked))
+        .width(width).height(20).into_view();
+    let caption: View<M> = text(label).decorative().into_view();
+    let content = row([move icon, move caption]).align_y(layout::Align::Center)
+        .width(layout::Length::Fill).spacing(9).into_view();
+    button(move content).label(label).checkable(role, checked).padding([6, 8]).style(choice_style)
+}
+
+export fn checkbox<M>(label: &[u8], checked: bool) -> Button<M> {
+    choice(label, checked, CheckRole::Checkbox)
+}
+
+export fn radio<M>(label: &[u8], selected: bool) -> Button<M> {
+    choice(label, selected, CheckRole::Radio)
+}
+
+export fn switch<M>(label: &[u8], on: bool) -> Button<M> {
+    choice(label, on, CheckRole::Switch)
+}
+
+struct Grab { offset: f64; last_x: f64; }
+struct Slider { grab: Option<Grab>; }
+struct Progress {}
+
+// Keep integer steps exact in the platform's floating-point range record.
+fn limits(minimum: i64, maximum: i64, current: i64, step: i64) -> Array<i64> {
+    let bound = 9_007_199_254_740_991;
+    if (minimum < -bound || maximum > bound || minimum > maximum ||
+        maximum - minimum > bound || step <= 0 || step > bound) { abort(); }
+    [minimum, maximum, math::clamp(current, minimum, maximum), step]
+}
+
+fn range(data: &[i64]) -> p::ValueRange {
+    p::ValueRange { minimum: data[0] as f64, maximum: data[1] as f64,
+        current: data[2] as f64, step: data[3] as f64 }
+}
+
+fn read(drawing: &Drawing, data: &[i64]) -> p::ValueRange { range(data) }
+
+export fn slider<M>(label: &[u8], minimum: i64, maximum: i64, current: i64, step: i64) -> Custom<M> {
+    let data = limits(minimum, maximum, current, step);
+    custom(0x736c69646572, label, boxed(Slider { grab: Option::None }), move data)
+        .width(layout::Length::Fill).height(28).rounded(8).range(read)
+}
+
+export fn progress<M>(label: &[u8], minimum: i64, maximum: i64, current: i64) -> View<M> {
+    if (minimum == maximum) { abort(); }
+    let data = limits(minimum, maximum, current, 1);
+    custom(0x70726f6772657373, label, boxed(Progress {}), move data)
+        .width(layout::Length::Fill).height(6).range(read).role(9).into_view()
+}
+
+fn fraction(r: p::ValueRange) -> f64 {
+    if (r.maximum <= r.minimum) { 0.0 } else { (r.current - r.minimum) / (r.maximum - r.minimum) }
+}
+
+fn rail(s: &mut p::Scene, rect: p::Rect, ratio: f64, t: Theme) -> void {
+    if (rect.w <= 0.0 || rect.h <= 0.0) { return; }
+    let radius = rect.h * 0.5;
+    shape(&mut *s, rect, radius, t.outline, 0.0);
+    if (ratio > 0.0) {
+        shape(move s, p::rect(rect.x, rect.y, rect.w * ratio, rect.h), radius, t.accent, 0.0);
+    }
+}
+
+impl interact(w: &mut Progress, event: &Interaction, data: &[i64]) -> Reply { idle() }
+
+impl draw_widget(w: &mut Progress, d: &Drawing, data: &[i64], s: &mut p::Scene) {
+    rail(move s, (*d).bounds, fraction(range(data)), (*d).theme);
+}
+
+// Both endpoints are valid stops, including a short final interval.
+fn propose(reply: &mut Reply, r: p::ValueRange, value: f64) -> void {
+    if (!math::is_finite(value)) { return; }
+    let x = math::clamp(value, r.minimum, r.maximum);
+    let low = r.minimum + math::floor((x - r.minimum) / r.step) * r.step;
+    let high = math::min(r.maximum, low + r.step);
+    let next = if (x - low < high - x) { low } else { high };
+    if (next != r.current) { (*reply).signal = Option::Some(Signal::Value(next as i64)); }
+}
+
+fn navigate(reply: &mut Reply, r: p::ValueRange, input: p::Input) -> void {
+    let @code = input.key;
+    if (input.kind == 17) {
+        if (code == 2) { propose(move reply, r, input.x); return; }
+        code = match (code) { 3 => 6, 4 => 5, _ => { return; }, };
+    }
+    let delta = match (code) {
+        5 => -1.0, 6 => 1.0, 7 => 1.0, 8 => -1.0,
+        9 => { propose(move reply, r, r.minimum); return; },
+        10 => { propose(move reply, r, r.maximum); return; },
+        19 => 10.0, 20 => -10.0,
+        _ => { return; },
+    };
+    let index = (r.current - r.minimum) / r.step;
+    let base = if (delta > 0.0) { math::floor(index) } else { math::ceil(index) };
+    propose(move reply, r, r.minimum + (base + delta) * r.step);
+}
+
+fn thumb_radius(b: p::Rect) -> f64 {
+    math::min(9.0, math::min(b.h * 0.5, b.w * 0.25))
+}
+
+fn slide(reply: &mut Reply, r: p::ValueRange, x: f64, width: f64) -> void {
+    propose(move reply, r, r.minimum + (r.maximum - r.minimum) * (x / width));
+}
+
+fn drag(w: &mut Slider, reply: &mut Reply, r: p::ValueRange, x: f64, width: f64) -> void {
+    match ((*w).grab) {
+        Option::Some(grab) => {
+            if (width <= 0.0 || x == grab.last_x) { return; }
+            slide(move reply, r, x - grab.offset, width);
+            (*w).grab = Option::Some(Grab { offset: grab.offset, last_x: x });
+        },
+        _ => {},
+    }
+}
+
+impl interact(w: &mut Slider, e: &Interaction, data: &[i64]) -> Reply {
+    let @reply = idle();
+    let r = range(data);
+    if (r.minimum == r.maximum) {
+        (*w).grab = Option::None;
+        return move reply;
+    }
+    let b = (*e).bounds;
+    let radius = thumb_radius(b);
+    let x = (*e).input.x - b.x - radius;
+    let width = b.w - 2.0 * radius;
+    match ((*e).phase) {
+        Phase::Down => {
+            if (width <= 0.0) { return move reply; }
+            let shown = (*e).displayed_range;
+            let origin = if (shown.step > 0.0) { fraction(shown) } else { fraction(r) };
+            let dx = x - origin * width;
+            let inside = math::abs(dx) <= radius;
+            (*w).grab = Option::Some(Grab { offset: if (inside) { dx } else { 0.0 }, last_x: x });
+            reply.focus = true;
+            reply.capture = Capture::Drag;
+            reply.redraw = true;
+            if (!inside) { slide(&mut reply, r, x, width); }
+        },
+        Phase::Key => navigate(&mut reply, r, (*e).input),
+        Phase::Cancel => { (*w).grab = Option::None; reply.redraw = true; },
+        Phase::Move => drag(&mut *w, &mut reply, r, x, width),
+        Phase::Up => {
+            drag(&mut *w, &mut reply, r, x, width);
+            (*w).grab = Option::None;
+            reply.redraw = true;
+        },
+        _ => {},
+    }
+    move reply
+}
+
+impl draw_widget(w: &mut Slider, d: &Drawing, data: &[i64], s: &mut p::Scene) {
+    let b = (*d).bounds;
+    let h = thumb_radius(b);
+    if (h <= 0.0) { return; }
+    let r = range(data);
+    let ratio = fraction(r);
+    let width = b.w - 2.0 * h;
+    let y = b.y + b.h * 0.5;
+    let x = b.x + h + ratio * width;
+    let t = (*d).theme;
+    let held = match ((*w).grab) { Option::Some(_) => true, _ => false, };
+    let thickness = math::min(if (held) { 6.0 } else { 4.0 }, h);
+    rail(&mut *s, p::rect(b.x + h, y - thickness * 0.5, width, thickness), ratio, t);
+    let ink = if (r.minimum == r.maximum) { t.muted } else if (held) { t.down_accent }
+        else if ((*d).hovered) { t.hover_accent } else { t.accent };
+    shape(&mut *s, p::rect(x - h, y - h, 2.0 * h, 2.0 * h), h, ink, 0.0);
+    shape(move s, p::rect(x - h * 0.5, y - h * 0.5, h, h), h * 0.5, t.on_accent, 0.0);
+}

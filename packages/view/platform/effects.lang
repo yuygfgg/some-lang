@@ -1,0 +1,96 @@
+import /math as math;
+import ./platform as p;
+
+// Sample the functions while the caller owns their captures. Only numbers
+// enter the mounted tree and the frame that crosses the window thread.
+export struct Effect {
+    private radius: f64;
+    private kernel: Array<f64>;
+    private columns: usize;
+    private rows: usize;
+    private alpha: Array<f64>;
+}
+
+impl clone(e: &Effect) -> Effect {
+    Effect { radius: (*e).radius, kernel: clone(&(*e).kernel),
+        columns: (*e).columns, rows: (*e).rows, alpha: clone(&(*e).alpha) }
+}
+
+fn empty() -> Effect {
+    Effect { radius: 0.0, kernel: array(), columns: 0, rows: 0, alpha: array() }
+}
+
+fn coordinate(i: usize, n: usize) -> f64 {
+    if (n == 1) { 0.5 } else { (i as f64) / ((n - 1) as f64) }
+}
+
+// The device scale determines the final tap count. Scale the profile by
+// its peak here. The renderer normalizes the actual taps to unit sum.
+export fn profile(radius: f64, count: usize, @weight: fn(f64) -> f64) -> Effect {
+    if (!(radius > 0.0) || !math::is_finite(radius) || count < 2 || count > 513) { abort(); }
+    let @result = empty();
+    result.radius = radius;
+    let @peak = 0.0;
+    for (i in 0..count) {
+        let value = weight(coordinate(i, count));
+        if (!(value >= 0.0)) { abort(); }
+        if (value > peak) { peak = value; }
+        push(&mut result.kernel, value);
+    }
+    if (peak == 0.0 || !math::is_finite(peak)) { abort(); }
+    if (peak != 1.0) {
+        for (x in &mut result.kernel[..]) { *x = *x / peak; }
+    }
+    move result
+}
+
+export fn separable(radius: f64, weight: fn(f64) -> f64) -> Effect {
+    profile(radius, 129, move weight)
+}
+
+export fn gaussian(sigma: f64) -> Effect {
+    separable(3.0 * sigma, |d| math::exp(-4.5 * d * d))
+}
+
+export fn box_blur(radius: f64) -> Effect { profile(radius, 2, |d| 1.0) }
+export fn triangle(radius: f64) -> Effect { profile(radius, 2, |d| 1.0 - d) }
+
+export fn mask_grid(@effect: Effect, columns: usize, rows: usize, @alpha: fn(f64, f64) -> f64) -> Effect {
+    if (columns == 0 || columns > 257 || rows == 0 || rows > 257) { abort(); }
+    effect.columns = columns;
+    effect.rows = rows;
+    clear(&mut effect.alpha);
+    for (j in 0..rows) {
+        let y = coordinate(j, rows);
+        for (i in 0..columns) {
+            let value = alpha(coordinate(i, columns), y);
+            if (!(value >= 0.0 && value <= 1.0)) { abort(); }
+            push(&mut effect.alpha, value);
+        }
+    }
+    move effect
+}
+
+export fn mask(effect: Effect, alpha: fn(f64, f64) -> f64) -> Effect {
+    mask_grid(move effect, 33, 33, move alpha)
+}
+
+export fn opacity_grid(columns: usize, rows: usize, alpha: fn(f64, f64) -> f64) -> Effect {
+    mask_grid(empty(), columns, rows, move alpha)
+}
+
+export fn opacity(alpha: fn(f64, f64) -> f64) -> Effect {
+    mask(empty(), move alpha)
+}
+
+export fn has_kernel(effect: &Effect) -> bool { len(&(*effect).kernel[..]) != 0 }
+
+export fn record(scene: &mut p::Scene, effect: &Effect) -> usize {
+    let index = len(&(*scene).effects[..]);
+    let info = p::Effect { radius: (*effect).radius, offset: len(&(*scene).samples[..]),
+        length: len(&(*effect).kernel[..]), columns: (*effect).columns, rows: (*effect).rows };
+    for (value in &(*effect).kernel[..]) { push(&mut (*scene).samples, *value); }
+    for (value in &(*effect).alpha[..]) { push(&mut (*scene).samples, *value); }
+    push(&mut (*scene).effects, info);
+    index
+}

@@ -1,0 +1,9 @@
+import view;
+import view/qt as qt;
+import ./score as score;
+import /unwrap;
+
+fn main() -> void {
+    let backend = qt::backend();
+    score::app().run(&backend).unwrap();
+}

@@ -3,6 +3,22 @@
 [Build the compiler](../README.md#run-your-first-program) first.
 Run the commands below from the repository root.
 
+## Desktop applications
+
+Each application has its own project manifest. Install the
+[Qt backend dependencies](../packages/view/qt/README.md#dependencies)
+before building a window. The [view library](../packages/view/README.md)
+also provides a [scripted example](../packages/view/README.md#example--count-activations)
+that runs without Qt.
+
+| Project | What to try |
+| --- | --- |
+| [Swatches, Counter, Scoreboard and Reading Room](gui/README.md) | Reorder colors, share a score between windows or adjust reading preferences with form controls. |
+| [Fieldnotes and Frost](gui_carousel/README.md) | Swipe between landscape prints or compare custom filters and masks. |
+| [Station archive](gui_lists/README.md) | Jump to a row in a table of 100,000 readings. |
+| [Margins](gui_editor/README.md) | Open, edit, find and save UTF-8 text. Test a continuous document with 10,000 paragraphs. |
+| [Local video player](gui_player/README.md) | Choose a local video and optional subtitles in the system file chooser. This project also needs Qt Multimedia. |
+
 ## Choose an example
 
 Each entry name comes from [some.toml](some.toml).

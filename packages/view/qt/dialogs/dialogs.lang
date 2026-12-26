@@ -1,0 +1,33 @@
+import view/platform as p;
+import view/qt as qt;
+
+extern "C" fn some_dialog_request(
+    window: u64, kind: i32, title: &[u8], name: &[u8]
+) -> u64 no_park no_affinity;
+
+export enum Response { Selected(&[u8]), Cancelled, Failed(&[u8]) }
+
+export fn open_file(window: u64, title: &[u8]) -> u64 {
+    unsafe { some_dialog_request(window, 1, title, "") }
+}
+
+export fn save_file(window: u64, title: &[u8], name: &[u8]) -> u64 {
+    unsafe { some_dialog_request(window, 2, title, name) }
+}
+
+export fn choose_directory(window: u64, title: &[u8]) -> u64 {
+    unsafe { some_dialog_request(window, 3, title, "") }
+}
+
+// A request ID identifies one native panel in one window lifetime.
+// Copy the path before retaining it beyond this event.
+export fn response(request: u64, event: &p::Event) -> Option<Response> {
+    let e = (*event).input;
+    if (request == 0 || e.kind != 22 || request != e.target) { return Option::None; }
+    match (e.key) {
+        1 => Option::Some(Response::Selected(&(*event).bytes[..])),
+        2 => Option::Some(Response::Cancelled),
+        3 => Option::Some(Response::Failed(&(*event).bytes[..])),
+        _ => Option::None,
+    }
+}

@@ -95,6 +95,60 @@ fn independent_scalar_operations_fit_a_linear_fact_visit_budget() {
 }
 
 #[test]
+fn independent_record_copies_fit_a_linear_fact_visit_budget() {
+    for size in [64, 128] {
+        let statements = (0..size)
+            .map(|n| format!("let copy{n} = cell; sum += copy{n}.value;\n"))
+            .collect::<String>();
+        let program = compile(
+            "data.lang",
+            &format!(
+                "struct Cell {{ value: i64; active: bool; }}
+                 fn main() -> void {{
+                     let cell = Cell {{ value: 1, active: true }};
+                     let @sum = 0;
+                     {statements}
+                     drop sum;
+                 }}"
+            ),
+        );
+        let limits = AnalysisLimits {
+            max_fact_visits: 160 * size,
+            ..AnalysisLimits::default()
+        };
+        analyze_main(&program, &limits).expect("a field read needs only the selected record");
+    }
+}
+
+#[test]
+fn independent_scope_exits_fit_a_linear_fact_visit_budget() {
+    for size in [32, 64] {
+        let fields = (0..size)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let scopes = "{ let p = (sum, true); let x = p.0; sum = x + 1; }\n".repeat(size);
+        let program = compile(
+            "scopes.lang",
+            &format!(
+                "fn main() -> void {{
+                    let seed = ({fields});
+                    let held = &seed;
+                    let @sum = 0;
+                    {scopes}
+                    if (sum != {size} || (*held).0 != 0) {{ abort(); }}
+                }}"
+            ),
+        );
+        let limits = AnalysisLimits {
+            max_fact_visits: 640 * size,
+            ..AnalysisLimits::default()
+        };
+        analyze_main(&program, &limits).expect("each scope owns only its locals");
+    }
+}
+
+#[test]
 fn independent_scalars_keep_their_budget_alongside_a_borrow_and_enum() {
     let statements = (0..128)
         .map(|i| format!("value += {i};\n"))

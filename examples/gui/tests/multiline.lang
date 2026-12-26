@@ -1,0 +1,122 @@
+import /bytes as bytes;
+import /fmt/raw as out;
+import /sync;
+import /unwrap;
+import view;
+import view/qt as qt;
+import view/qt/driver as driver;
+
+enum Msg { Edited }
+struct Model { buffer: document::Buffer; edits: i64; }
+
+fn initial() -> Array<u8> {
+    // End positions 6, 8 and 15 test horizontal affinity over a short line.
+    let @text = bytes::copy("iiiiii\ni\niiiiii\n");
+    // The next two paragraphs contain Hebrew and one joined emoji.
+    bytes::append(&mut text, &[0xd7, 0x90, 0xd7, 0x91, 0xd7, 0x92, 10]);
+    bytes::append(&mut text, &[0xf0, 0x9f, 0x91, 0xa9, 0xe2, 0x80, 0x8d, 0xf0, 0x9f, 0x92, 0xbb, 10]);
+    bytes::append(&mut text, "red blue green yellow orange indigo violet black white silver gold");
+    for (i in 0..20) { bytes::append(&mut text, "\nNext paragraph"); }
+    bytes::append(&mut text, "\nLast");
+    move text
+}
+
+fn boot() -> Model {
+    let data = initial();
+    Model { buffer: document::buffer(1, document::from(&data[..]).unwrap()), edits: 0 }
+}
+
+fn screen(m: &Model) -> View<Msg> {
+    text_editor("Notes", &(*m).buffer).request_focus(1).on_edit(Msg::Edited).into_view()
+}
+
+fn update(m: &mut Model, msg: Msg) -> void { (*m).edits += 1; }
+
+fn check(step: i64, ok: bool) -> void {
+    if (!ok) {
+        out::write_bytes("Multiline check failed at step ");
+        out::write_i64(step);
+        out::write_bytes("\n");
+        abort();
+    }
+}
+
+fn at(s: document::Selection, pos: usize) -> bool { s.cursor == pos && s.anchor == pos }
+
+fn advance(step: &mut i64, m: &Model, e: platform::Input) -> void {
+    if (e.kind != 16) { return; }
+    let s = (*m).buffer.data.try_with(document::selection).unwrap();
+    let text = (*m).buffer.data.try_with(document::serialize).unwrap();
+    // Input can advance the model before its matching snapshot arrives.
+    if (!driver::document_state(&text[..], s.anchor, s.cursor)) { return; }
+    let n = len(&text[..]);
+    let edits = (*m).edits;
+    let phase = *step;
+    match (phase) {
+        0 => check(phase, at(s, 0) && driver::key(10, 0)),
+        1 => check(phase, at(s, 6) && driver::key(8, 0)),
+        2 => check(phase, at(s, 8) && driver::key(8, 0)),
+        3 => check(phase, at(s, 15) && driver::key(7, 0)),
+        4 => check(phase, at(s, 8) && driver::key(7, 0)),
+        5 => check(phase, at(s, 6) && driver::key(8, 1)),
+        6 => check(phase, s.anchor == 6 && s.cursor == 8 &&
+            driver::capture("selected.png") && driver::repeat_cut()),
+        7 => check(phase, edits == 1 && at(s, 6) &&
+            bytes::equal(&text[..14], "iiiiii\niiiiii\n") && driver::key(17, 0)),
+        8 => check(phase, edits == 2 && s.anchor == 6 && s.cursor == 8 && driver::key(18, 0)),
+        9 => check(phase, edits == 3 && at(s, 6) && driver::key(17, 0)),
+        10 => check(phase, edits == 4 && s.anchor == 6 && s.cursor == 8 && driver::preedit("nihao", 3)),
+        11 => {
+            if (!driver::changed(10, 6, 160, 56)) { return; }
+            let data: [u8; 7] = [0xe4, 0xbd, 0xa0, 0xe5, 0xa5, 0xbd, 10];
+            check(phase, edits == 4 && s.anchor == 6 && s.cursor == 8 &&
+                driver::capture("composition.png") && driver::commit(&data[..]));
+        },
+        12 => check(phase, edits == 5 && at(s, 13) && driver::key(17, 0)),
+        13 => check(phase, edits == 6 && driver::select_text(16, 16)),
+        // In the RTL paragraph Left advances by one logical character.
+        14 => check(phase, at(s, 16) && driver::key(5, 0)),
+        15 => check(phase, at(s, 18) && driver::key(6, 0)),
+        16 => check(phase, at(s, 16) && driver::select_text(34, 34)),
+        17 => check(phase, at(s, 34) && driver::key(11, 0)),
+        18 => check(phase, edits == 7 && at(s, 23) && text[23] == 10 && driver::key(17, 0)),
+        19 => check(phase, edits == 8 && at(s, 34) && driver::click_text(40, 2)),
+        20 => check(phase, s.anchor == 39 && s.cursor == 43 && driver::click_text(40, 3)),
+        21 => check(phase, s.anchor == 35 && s.cursor > 43 && s.cursor < 100 &&
+            driver::capture("wrapped.png") && driver::key(22, 0)),
+        22 => check(phase, at(s, n) && driver::glyph_visible(n-1) && driver::key(21, 1)),
+        23 => check(phase, s.anchor == n && s.cursor == 0 &&
+            driver::glyph_visible(0) && driver::wheel(40.0, 80.0, 2000)),
+        24 => check(phase, s.anchor == n && s.cursor == 0 && driver::glyph_visible(n-1) &&
+            !driver::glyph_visible(0) && driver::capture("scrolled.png") && driver::reveal_text(0, 1)),
+        25 => check(phase, s.anchor == n && s.cursor == 0 &&
+            driver::glyph_visible(0) && driver::select_text(3, 9)),
+        26 => check(phase, s.anchor == 3 && s.cursor == 9 &&
+            driver::capture("replacement.png") && driver::preedit("abc", 3)),
+        // The preedit joins the first and third paragraphs on screen.
+        // A click past that run selects the end of the original third
+        // paragraph when the offscreen input method cancels composition.
+        27 => {
+            if (!driver::changed(10, 6, 160, 56)) { return; }
+            check(phase, driver::pointer(4, 280.0, 18.0) && driver::pointer(5, 280.0, 18.0));
+        },
+        28 => {
+            if (s.anchor == 3 && s.cursor == 9) { return; }
+            check(phase, at(s, 15) && edits == 8 && driver::close());
+        },
+        _ => { return; },
+    }
+    *step += 1;
+}
+
+fn main() -> void {
+    let backend = qt::backend();
+    let m = application(boot, update, screen).size(320, 240)
+        .on_event(|m, e| with (step = 0) {
+            advance(&mut step, m, (*e).input);
+            Option::None
+        }).run_model(&backend).unwrap();
+    let actual = m.buffer.data.try_with(document::serialize).unwrap();
+    let expected = initial();
+    check(29, m.edits == 8 && bytes::equal(&actual[..], &expected[..]));
+}

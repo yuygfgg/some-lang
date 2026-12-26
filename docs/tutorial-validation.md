@@ -26,14 +26,24 @@ The runner uses a temporary directory for each case. It compares successful
 programs' output byte for byte. For an expected failure, `check` must exit
 with code 1 and report the specified diagnostic.
 
-Use `--compiler PATH` to select another compiler. Pass Markdown files to
-check a chapter, the transformation reference, or the library guides.
+Use `--compiler PATH` to select another compiler. The runner allows 90 seconds
+for each command. Use `--timeout SECONDS` to set a different limit in whole
+seconds. The value must be positive.
+
+Pass Markdown files to check a chapter, the transformation reference, or the
+library guides.
 
 ```sh
 python3 tools/test-tutorial.py skills/some-lang/references/05-iteration.md
 python3 tools/test-tutorial.py docs/meta.md
 python3 tools/test-tutorial.py std/*/README.md
+python3 tools/test-tutorial.py --timeout 300 packages/view/controls/timeline.md
 ```
+
+Library examples require Python 3.11 or later. For guides under `packages/`,
+the runner uses the nearest enclosing `some.toml` to resolve imports.
+If a project at `tests/some.toml` declares the library as a dependency,
+the runner uses that project. This gives the example access to test backends.
 
 Only check trusted sources. Source transformations and C bindings can
 execute code on the host.

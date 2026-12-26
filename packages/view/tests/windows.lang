@@ -1,0 +1,193 @@
+import /bytes as bytes;
+import /unwrap;
+import view;
+import view/platform as p;
+import view/headless as h;
+
+struct Model {
+    value: i64;
+    show: bool;
+    prompt: bool;
+    exit: bool;
+    opened: i64;
+    modes: i64;
+    activation_changes: i64;
+}
+
+enum Msg { Toggle, Added(Box<i64>), Prompt, Exit, Ready, State(i64), Active(bool) }
+
+fn boot() -> Model {
+    Model { value: 0, show: true, prompt: false, exit: false, opened: 0, modes: 0, activation_changes: 0 }
+}
+
+fn update(m: &mut Model, msg: Msg) -> void {
+    match (move msg) {
+        Msg::Toggle => { (*m).show = !(*m).show; },
+        Msg::Added(step) => { (*m).value += unbox(move step); },
+        Msg::Prompt => { (*m).prompt = true; },
+        Msg::Exit => { (*m).exit = true; },
+        Msg::Ready => { (*m).opened += 1; },
+        Msg::State(code) => { (*m).modes = (*m).modes * 10 + code; },
+        Msg::Active(active) => {
+            if (active != ((*m).activation_changes == 0)) { abort(); }
+            (*m).activation_changes += 1;
+        },
+    }
+}
+
+fn main_view(m: &Model) -> View<Msg> {
+    if ((*m).prompt) { return button("Discard").on_press(Msg::Exit).into_view(); }
+    button("Toggle").on_press(Msg::Toggle).into_view()
+}
+
+fn caption(m: &Model) -> Array<u8> {
+    if ((*m).prompt) { bytes::copy("Save changes?") } else { bytes::copy("Workspace") }
+}
+
+fn details(m: &Model) -> Array<Window<Msg>> {
+    let b = window(22, "Tens", 164, 48, button("Add ten").on_press(Msg::Added(boxed(10))).into_view());
+    if (!(*m).show) { return [move b]; }
+    let name = if ((*m).value == 0) { "Ones" } else { "Ones edited" };
+    let a = window(11, name, 80, 80, button("Add one").on_press(Msg::Added(boxed(1))).into_view())
+        .min_size(144, 32).max_size(180, 40).mode(WindowMode::Maximized);
+    if ((*m).value == 0) { [move a, move b] } else { [move b, move a] }
+}
+
+fn desired(m: &Model) -> WindowMode {
+    match ((*m).value) {
+        1 => WindowMode::Maximized,
+        11 => WindowMode::Minimized,
+        21 => WindowMode::Fullscreen,
+        _ => WindowMode::Normal,
+    }
+}
+
+fn observe(m: &Model, e: &p::Event) -> Option<Msg> {
+    let input = (*e).input;
+    if (input.kind == 1) {
+        match (input.window) {
+            0 => { if (input.width != 180.0) { abort(); } },
+            11 => { if (input.width != 144.0 || input.height != 40.0) { abort(); } },
+            22 => { if (input.width != 164.0) { abort(); } },
+            _ => abort(),
+        }
+        return Option::Some(Msg::Ready);
+    }
+    match (window_state(e)) {
+        Option::Some(state) => {
+            let code = match (state) {
+                WindowMode::Normal => 1, WindowMode::Minimized => 2,
+                WindowMode::Maximized => 3, WindowMode::Fullscreen => 4,
+            };
+            if (input.window == 0) { return Option::Some(Msg::State(code)); }
+            if (input.window != 11 || code != 3) { abort(); }
+        },
+        _ => {},
+    }
+    match (window_active(e)) {
+        Option::Some(active) => {
+            if (input.window != 22) { abort(); }
+            return Option::Some(Msg::Active(active));
+        },
+        _ => {},
+    }
+    // A retired handle must not reach either the view or this observer.
+    if (input.kind == 18) { abort(); }
+    Option::None
+}
+
+fn closing(m: &Model, key: u64) -> Option<Msg> {
+    if (key == 0) { Option::Some(Msg::Prompt) } else { Option::None }
+}
+
+fn exit_when_done(m: &Model) -> bool { (*m).exit }
+
+fn event(window: u64, kind: i32, code: i32) -> p::Event {
+    let @e = p::event(kind);
+    e.input.key = code;
+    h::to_window(window, move e)
+}
+
+fn lifecycle() -> void {
+    let b = h::backend([
+        // A native fullscreen change must survive an unrelated rebuild.
+        event(0, 26, 4), event(2, 27, 1), event(2, 27, 0),
+        // Keep a press in the Tens window across a reorder from Ones.
+        event(0, 7, 1), event(1, 7, 1), event(2, 7, 1), event(2, 7, 2),
+        event(1, 7, 2), event(1, 8, 2), event(2, 8, 2),
+        // Close Ones. Another update must not reopen the same declaration.
+        h::to_window(1, p::event(13)), event(2, 7, 2), event(2, 8, 2),
+        // Omit and restore the key. Reject late input to the previous handle.
+        event(0, 7, 2), event(0, 8, 2), event(0, 7, 2), event(0, 8, 2),
+        h::to_window(1, p::event(18)), event(1, 7, 1), event(1, 7, 2), event(1, 8, 2),
+        event(3, 7, 1), event(3, 7, 2), event(3, 8, 2),
+        // Intercept a close. Keep the UI alive to confirm it.
+        p::event(13), event(0, 7, 2), event(0, 8, 2), p::event(18),
+    ]);
+    let result = application(boot, update, main_view).size(40, 60).min_size(180, 48).max_size(220, 110)
+        .window_mode(desired).windows(details).window_title(caption).on_event(observe)
+        .on_close(closing).exit_when(exit_when_done).run_model(&b).unwrap();
+    if (result.activation_changes != 2 || result.modes != 43241) { abort(); }
+    if (result.opened != 4 || !result.exit || !result.prompt || !result.show || result.value != 22) { abort(); }
+    let main_name = h::window_title(&b, 0).unwrap();
+    if (!bytes::equal(&main_name[..], "Save changes?")) { abort(); }
+    let other_name = h::window_title(&b, 3).unwrap();
+    if (!bytes::equal(&other_name[..], "Ones edited")) { abort(); }
+    match (h::last_scene_for(&b, 1)) { Option::None => {}, _ => abort(), }
+    let a = h::last_scene_for(&b, 3).unwrap();
+    let other = h::last_scene_for(&b, 2).unwrap();
+    if (a.frame == 0 || other.frame == 0 || (a.nodes[0].flags & 1) == 0 ||
+        (other.nodes[0].flags & 1) == 0) { abort(); }
+}
+
+fn focused(m: &Model) -> Array<Window<Msg>> {
+    if (!(*m).show) { return []; }
+    let body = button("Add one").on_press(Msg::Added(boxed(1))).request_focus(1).into_view();
+    [window(11, "Ones", 144, 48, move body)]
+}
+
+fn shortcut(m: &Model, e: &p::Event) -> Option<Msg> {
+    let input = (*e).input;
+    if (input.kind != 7) { return Option::None; }
+    if (input.window == 0) {
+        if (input.key == 84) { return Option::Some(Msg::Toggle); }
+        if (input.key == 65) { return Option::Some(Msg::Added(boxed(10))); }
+    }
+    if (input.window != 11 || (*m).value != 10) { abort(); }
+    Option::None
+}
+
+fn deferred_input() -> void {
+    let b = h::delayed([
+        // Retire the first window while Enter waits for its focus frame.
+        event(1, 7, 2), event(1, 8, 2), event(0, 7, 84), event(0, 7, 84),
+        // The main window processes A before the new window presents.
+        event(2, 7, 2), event(2, 8, 2), event(0, 7, 65),
+    ], 16);
+    let m = application(boot, update, main_view).windows(focused).on_event(shortcut).run_model(&b).unwrap();
+    if (m.value != 11) { abort(); }
+}
+
+fn invalid(m: &Model) -> Array<Window<Msg>> {
+    [window(9, "First", 60, 40, main_view(m)), window(9, "Second", 60, 40, main_view(m))]
+}
+
+fn reserved(m: &Model) -> Array<Window<Msg>> {
+    [window(0, "Main", 60, 40, main_view(m))]
+}
+
+fn rejected(describe: fn(&Model) -> Array<Window<Msg>>, expected: u64) -> void {
+    let b = h::backend([]);
+    match (application(boot, update, main_view).windows(move describe).run(&b)) {
+        Result::Err(RunError::DuplicateWindow(key)) => { if (key != expected) { abort(); } },
+        _ => abort(),
+    }
+    if (h::stats(&b).submitted != 0) { abort(); }
+}
+
+fn main() -> void {
+    lifecycle();
+    deferred_input();
+    rejected(invalid, 9);
+    rejected(reserved, 0);
+}

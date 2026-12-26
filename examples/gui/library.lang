@@ -1,0 +1,184 @@
+import /bytes as bytes;
+import /random as random;
+import /string as str;
+import /time as time;
+import /unwrap;
+import view;
+import view/effects as fx;
+import view/controls/palette as colors;
+import view/controls/themes as themes;
+import view/platform as p;
+
+export struct Library {
+    items: Array<colors::Swatch>;
+    names: Array<str::String>;
+    selected: i64;
+    random: random::Random;
+    menu: bool;
+    dark: bool;
+    dense: bool;
+    width: f64;
+    changes: usize;
+}
+
+export enum Msg {
+    Select(i64), Reorder(i64, i64), Rename(str::String),
+    Options, Dismiss, Shuffle, Restore, Density, Appearance(bool), Resize(f64),
+}
+
+export fn boot() -> Library {
+    let @names = array::<str::String>();
+    for (word in ["Cobalt", "Lapis", "Sky", "Mist", "Iris", "Amethyst", "Orchid", "Lilac",
+        "Mulberry", "Rose", "Blossom", "Shell", "Clay", "Coral", "Apricot", "Honey",
+        "Pine", "Jade", "Sea glass", "Mint", "Fjord", "Ocean", "Lagoon", "Ice"]) {
+        push(&mut names, str::from(word).unwrap());
+    }
+    Library { items: colors::swatches(), names: move names, selected: 1, random: random::seed(time::unix_ms() as u64),
+        menu: false, dark: false, dense: false, width: 920.0, changes: 0 }
+}
+
+export fn observe(m: &Library, event: &p::Event) -> Option<Msg> {
+    let e = (*event).input;
+    if (e.kind == 1 || e.kind == 2) { return Option::Some(Msg::Resize(e.width)); }
+    if (e.kind == 15) { return Option::Some(Msg::Appearance((e.mods & 32) != 0)); }
+    Option::None
+}
+
+export fn update(m: &mut Library, message: Msg) -> void {
+    (*m).menu = false;
+    match (move message) {
+        Msg::Select(id) => { (*m).selected = id; },
+        Msg::Reorder(id, destination) => {
+            if (colors::reorder(&mut (*m).items, id, destination)) {
+                (*m).selected = id;
+                (*m).changes += 1;
+            }
+        },
+        Msg::Rename(value) => {
+            let i = ((*m).selected - 1) as usize;
+            (*m).names[i] = move value;
+        },
+        Msg::Options => { (*m).menu = true; },
+        Msg::Dismiss => {},
+        Msg::Shuffle => {
+            random::shuffle(&mut (*m).random, &mut (*m).items[..]);
+            (*m).changes += 1;
+        },
+        Msg::Restore => { (*m).items = colors::swatches(); (*m).changes = 0; },
+        Msg::Density => { (*m).dense = !(*m).dense; },
+        Msg::Appearance(dark) => { (*m).dark = dark; },
+        Msg::Resize(width) => { (*m).width = width; },
+    }
+}
+
+fn rename(value: str::String) -> Msg { Msg::Rename(move value) }
+
+fn palette_message(signal: Signal) -> Msg {
+    match (move signal) {
+        Signal::Value(id) => Msg::Select(id),
+        Signal::Reorder(id, destination) => Msg::Reorder(id, destination),
+        _ => abort(),
+    }
+}
+
+fn selected_color(m: &Library) -> u32 {
+    for (item in &(*m).items[..]) {
+        if ((*item).id == (*m).selected) { return (*item).color; }
+    }
+    abort()
+}
+
+fn hex(color: u32) -> str::String {
+    let digits = "0123456789ABCDEF";
+    let @out = bytes::copy("#");
+    for (i in 0..6) {
+        let digit = ((color >> ((5 - i) as u32 * 4)) & 15) as usize;
+        push(&mut out, digits[digit]);
+    }
+    str::from_utf8(move out).unwrap()
+}
+
+fn option(title: &[u8], action: Msg) -> View<Msg> {
+    button(title).style(themes::quiet).height(38).width(184).on_press(move action).into_view()
+}
+
+fn menu(m: &Library) -> View<Msg> {
+    let trigger = button("View").style(secondary).on_press(Msg::Options).width(76).height(38).into_view();
+    if (!(*m).menu) { return stack([move trigger]).into_view(); }
+    let density = if ((*m).dense) { "Larger swatches" } else { "Compact grid" };
+    let tone = if ((*m).dark) { "Light theme" } else { "Dark theme" };
+    let choices = column([
+        option(density, Msg::Density),
+        option(tone, Msg::Appearance(!(*m).dark)),
+        option("Restore order", Msg::Restore),
+    ]).style(themes::card).padding(8).spacing(3).into_view();
+    popover(move trigger, move choices).on_dismiss(Msg::Dismiss).into_view()
+}
+
+fn dot(color: u32, left: f64, y: f64) -> View<Msg> {
+    let pos = layout::Edges { top: y, left: left, bottom: -1.0, right: -1.0 };
+    text("").width(19).height(19).rounded(10).fill(color).insets(pos).into_view()
+}
+
+fn mark() -> View<Msg> {
+    stack([dot(0xff7f6af3, 0.0, 0.0), dot(0xeaff9963, 12.0, 0.0),
+        dot(0xe947cdb3, 6.0, 11.0)]).width(31).height(30).into_view()
+}
+
+fn toolbar(m: &Library) -> View<Msg> {
+    let @children = array::<View<Msg>>();
+    if ((*m).width >= 410.0) { push(&mut children, mark()); }
+    let title = if ((*m).width >= 355.0) { "Swatches" } else { "" };
+    push(&mut children, text(title).size(20).bold().width(layout::Length::Fill).into_view());
+    push(&mut children, menu(m));
+    push(&mut children, button("Shuffle").on_press(Msg::Shuffle).width(102).height(38).into_view());
+    row(move children).align_y(layout::Align::Center).spacing(12).padding([0, 16])
+        .height(68).width(layout::Length::Fill).style(themes::glass).block_input().backdrop_filter(fx::gaussian(10.0))
+        .inset_top(18).inset_horizontal(20).into_view()
+}
+
+fn swatch_name(m: &Library) -> View<Msg> {
+    let id = (*m).selected;
+    let name = str::as_bytes(&(*m).names[(id - 1) as usize]);
+    text_input("Color name", name).key(id).on_input(rename).height(40).into_view()
+}
+
+fn inspector(m: &Library, t: Theme) -> View<Msg> {
+    let color = selected_color(m);
+    column([
+        text("Selected color").size(15).bold().into_view(),
+        text("").fill(color).width(layout::Length::Fill).height(144).rounded(12).into_view(),
+        text_owned(hex(color)).bold().size(23).theme(theme().monospace(true)).into_view(),
+        text("Name").size(13).foreground(t.secondary).into_view(),
+        swatch_name(m),
+        text("Drag a tile to reorder. Use Shift and the arrow keys to move a focused color.")
+            .size(13).foreground(t.secondary).wrap().width(layout::Length::Fill).into_view(),
+    ]).padding(19).spacing(13).style(themes::card).into_view()
+}
+
+fn tiles(m: &Library, t: Theme) -> View<Msg> {
+    let width = (*m).width;
+    let @columns: usize = if (width >= 765.0) { 4 } else if (width >= 450.0) { 3 } else { 2 };
+    if ((*m).dense) { columns += 1; }
+    let grid = colors::selected_palette(&(*m).items[..], columns, (*m).selected).on_action(palette_message).into_view();
+    column([
+        text("Studio palette").size(25).bold().padding([0, 6]).into_view(),
+        text("24 colors").foreground(t.secondary).size(14).padding([0, 6]).into_view(),
+        move grid,
+    ]).spacing(9).width(layout::Length::Fill).into_view()
+}
+
+export fn screen(m: &Library) -> View<Msg> {
+    let t = if ((*m).dark) { themes::dark() } else { themes::light() };
+    let inset = layout::Edges { top: 111.0, right: 26.0, bottom: 22.0, left: 20.0 };
+    let body = if ((*m).width >= 700.0) {
+        row([tiles(m, t), inspector(m, t).width(244)]).spacing(24)
+    } else {
+        column([tiles(m, t), inspector(m, t).width(layout::Length::Fill)]).spacing(20)
+    };
+    let content = (move body).padding(inset).width(layout::Length::Fill).into_view();
+    stack([
+        scrollable(move content).height(layout::Length::Fill).width(layout::Length::Fill).into_view(),
+        toolbar(m),
+    ]).fill(t.background).theme(t).into_view()
+}

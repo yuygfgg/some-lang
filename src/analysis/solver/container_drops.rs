@@ -3,12 +3,16 @@
 
 use super::*;
 use crate::ids::TypeId;
-use crate::types::{BuiltinType, RefMode, TypeDefKind, TypeKind};
+use crate::types::{BuiltinType, InternalType, RefMode, TypeDefKind, TypeKind};
 
 impl ProgramSolver<'_> {
-    /// Follow owned types only. Crossing a reference does not destroy its target.
-    fn may_contain_hook(&self, mut pending: Vec<TypeId>) -> bool {
+    /// A destructor can reach a lender only through a loan in its own
+    /// value. Do not combine one capture's private cleanup with another
+    /// capture's exclusive borrow. Never descend into a borrowed target.
+    fn may_access_lender_on_drop(&self, mut pending: Vec<TypeId>) -> bool {
         let mut seen = BTreeSet::new();
+        let mut hook = false;
+        let mut loan = false;
         while let Some(ty) = pending.pop() {
             if !seen.insert(ty) {
                 continue;
@@ -18,9 +22,7 @@ impl ProgramSolver<'_> {
                     definition,
                     arguments,
                 }) => {
-                    if self.definitions.destructor(*definition).is_some() {
-                        return true;
-                    }
+                    hook |= self.definitions.destructor(*definition).is_some();
                     pending.extend(arguments);
                     if let Some(def) = self.definitions.type_def(*definition) {
                         match &def.kind {
@@ -30,8 +32,16 @@ impl ProgramSolver<'_> {
                             TypeDefKind::Enum { variants } => {
                                 pending.extend(variants.iter().flat_map(|v| &v.payload))
                             }
+                            TypeDefKind::Builtin(
+                                BuiltinType::RowView
+                                | BuiltinType::Frame
+                                | BuiltinType::Task
+                                | BuiltinType::TaskGroup,
+                            ) => loan = true,
                             TypeDefKind::Builtin(_) | TypeDefKind::ForeignHandle => {}
                         }
+                    } else {
+                        return true;
                     }
                 }
                 Some(TypeKind::InlineArray { element, .. }) => pending.push(*element),
@@ -54,16 +64,27 @@ impl ProgramSolver<'_> {
                         pending.extend(frame.iter_locals().map(|(_, local)| local.ty));
                     }
                 }
-                Some(TypeKind::Function(_)) => return true,
+                Some(
+                    TypeKind::Reference { .. } | TypeKind::Slice { .. } | TypeKind::Parameter(_),
+                ) => {
+                    loan = true;
+                }
+                // A call borrows this handle. The callable owns the captures
+                // and its implementation facts determine their drop effects.
+                Some(TypeKind::Internal(InternalType::CallableEnvironment)) => {}
+                Some(TypeKind::Function(_) | TypeKind::Internal(_)) | None => return true,
                 _ => {}
+            }
+            if hook && loan {
+                return true;
             }
         }
         false
     }
 
     /// A function signature erases its environment. Only the implementation
-    /// facts on this value can prove that none of its owned captures run hooks.
-    fn callable_may_contain_hook(&self, ids: impl Iterator<Item = ImplementationId>) -> bool {
+    /// facts on this value can prove that its captures leave lenders alone.
+    fn callable_may_access_lender(&self, ids: impl Iterator<Item = ImplementationId>) -> bool {
         let mut known = false;
         for id in ids {
             known = true;
@@ -81,7 +102,7 @@ impl ProgramSolver<'_> {
                 let concrete = capture.and_then(|ty| {
                     crate::analysis::prepare::concrete_capture_type(self.types, ty, bindings)
                 });
-                if concrete.is_none_or(|ty| self.may_contain_hook(vec![ty])) {
+                if concrete.is_none_or(|ty| self.may_access_lender_on_drop(vec![ty])) {
                     return true;
                 }
             }
@@ -106,10 +127,10 @@ impl ProgramSolver<'_> {
                             | BuiltinType::Claim
                             | BuiltinType::Matrix
                     )
-                ) && self.may_contain_hook(arguments.clone())
+                ) && self.may_access_lender_on_drop(arguments.clone())
             }
             Some(TypeKind::Function(_)) => {
-                self.callable_may_contain_hook(may.iter().filter_map(|&fact| match fact {
+                self.callable_may_access_lender(may.iter().filter_map(|&fact| match fact {
                     MayFact::Implementation(holder, id) if holder == slot => Some(id),
                     _ => None,
                 }))
@@ -132,14 +153,14 @@ impl ProgramSolver<'_> {
                         }
                         _ => None,
                     });
-                    if self.callable_may_contain_hook(ids) {
+                    if self.callable_may_access_lender(ids) {
                         return true;
                     }
                 }
-                self.may_contain_hook(owned)
+                self.may_access_lender_on_drop(owned)
             }
             Some(TypeKind::Closure { .. } | TypeKind::InlineArray { .. }) => {
-                self.may_contain_hook(vec![ty])
+                self.may_access_lender_on_drop(vec![ty])
             }
             _ => false,
         }
@@ -150,15 +171,12 @@ impl ProgramSolver<'_> {
         shape: &ContextShape,
         slot: SlotId,
         ty: TypeId,
-        state: &BaseState,
-        body: BodyId,
-        point: ProgramPoint,
-    ) -> Result<BaseState, AnalysisFailure> {
-        let BaseState::Reachable { may, must } = state else {
-            return Ok(state.clone());
-        };
+        may: &BTreeSet<MayFact>,
+        must: &mut BTreeSet<MustFact>,
+        (body, point): (BodyId, ProgramPoint),
+    ) -> Result<(), AnalysisFailure> {
         if !self.opaque_payload(ty, slot, may) {
-            return Ok(state.clone());
+            return Ok(());
         }
         let owned: BTreeSet<_> = super::super::transfer::subtree_slots(shape, slot)
             .into_iter()
@@ -206,11 +224,11 @@ impl ProgramSolver<'_> {
                 }
             }
         }
-        let mut must = must.clone();
-        must.retain(
-            |fact| !matches!(fact, MustFact::BoolValue(slot, _) if overwritten.contains(slot)),
-        );
-        Ok(BaseState::reachable(may.clone(), must))
+        for slot in overwritten {
+            must.remove(&MustFact::BoolValue(slot, false));
+            must.remove(&MustFact::BoolValue(slot, true));
+        }
+        Ok(())
     }
 
     pub(super) fn container_intrinsic_input(
@@ -220,7 +238,7 @@ impl ProgramSolver<'_> {
         point: ProgramPoint,
         kind: Option<IntrinsicKind>,
         args: &[crate::mir::CallArgument],
-        state: AbstractState,
+        mut state: AbstractState,
     ) -> Result<AbstractState, AnalysisFailure> {
         if self.prepared.destructors.is_empty()
             || !matches!(
@@ -253,35 +271,25 @@ impl ProgramSolver<'_> {
         else {
             return Ok(state);
         };
-        let mut output = AbstractState::new();
-        for (key, base) in state.iter() {
-            let mut current = base.clone();
+        for base in state.values_mut() {
+            let BaseState::Reachable { may, must } = base else {
+                continue;
+            };
             if let (Some(IntrinsicKind::Clear), Some(TypeKind::Reference { target: ty, .. })) =
                 (kind, self.types.get(ty))
             {
-                if let Some(may) = base.may() {
-                    let loans: BTreeSet<_> = may
-                        .iter()
-                        .filter_map(|fact| match *fact {
-                            MayFact::HeldBy(loan, slot, _) if slot == holder => Some(loan),
-                            _ => None,
-                        })
-                        .collect();
-                    for fact in may {
-                        if let MayFact::Targets(loan, slot) = fact {
-                            if loans.contains(loan) {
-                                current = self.apply_container_drop(
-                                    shape, *slot, *ty, &current, body, point,
-                                )?;
-                            }
+                let loans = super::super::transfer::loans_held_by(may, holder);
+                for &fact in may.iter() {
+                    if let MayFact::Targets(loan, slot) = fact {
+                        if loans.contains(&loan) {
+                            self.apply_container_drop(shape, slot, *ty, may, must, (body, point))?;
                         }
                     }
                 }
             } else {
-                current = self.apply_container_drop(shape, holder, ty, &current, body, point)?;
+                self.apply_container_drop(shape, holder, ty, may, must, (body, point))?;
             }
-            output.insert_join(key.clone(), current);
         }
-        Ok(output)
+        Ok(state)
     }
 }

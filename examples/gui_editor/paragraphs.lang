@@ -1,0 +1,11 @@
+import view;
+import view/qt as qt;
+import ./editor as editor;
+
+fn main() -> void {
+    let backend = qt::backend();
+    match (editor::app().run(&backend)) {
+        Result::Ok(_) => {},
+        Result::Err(_) => abort(),
+    }
+}

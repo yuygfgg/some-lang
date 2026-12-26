@@ -1,0 +1,187 @@
+import /bytes as bytes;
+import /string as str;
+import /utf8 as utf8;
+import view/platform as p;
+import ./tree as t;
+import ./widget as w;
+import ./geometry as g;
+
+fn replace(value: &[u8], start: usize, end: usize, insertion: &[u8]) -> Option<w::Signal> {
+    let @out = array::<u8>();
+    bytes::append(&mut out, &value[..start]);
+    bytes::append(&mut out, insertion);
+    bytes::append(&mut out, &value[end..]);
+    match (str::from_utf8(move out)) {
+        Result::Ok(s) => Option::Some(w::Signal::Input(move s)),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// The preedit cursor counts bytes in the original text. Keep its position
+// relative to the retained characters when removing line separators.
+fn single_line(data: &[u8], cursor: usize) -> Option<(Array<u8>, usize)> {
+    let @out = array::<u8>();
+    let @i: usize = 0;
+    let @at: usize = 0;
+    while (i < len(data)) {
+        let (c, width) = match (utf8::decode(data, i)) {
+            Result::Ok(pair) => pair,
+            Result::Err(_) => { return Option::None; },
+        };
+        if (c != 10 && c != 13 && c != 0x85 && c != 0x2028 && c != 0x2029) {
+            for (j in i..(i + width)) { push(&mut out, data[j]); }
+        }
+        i += width;
+        if (i <= cursor) { at = len(&out[..]); }
+    }
+    Option::Some((move out, at))
+}
+
+// The backend is responsible for cursor boundaries. Query committed text
+// directly, even when the last frame displayed a placeholder or preedit.
+fn metrics<B: p::Display>(backend: &B, n: &t::Node, bounds: p::Rect, event: p::Input) -> p::Metrics {
+    let value = &(*n).value[..];
+    let @r = g::request(n, 0, len(value), (*n).state.editor.cursor);
+    r.x = event.x - bounds.x - (*n).spec.padding.left + (*n).state.editor.offset;
+    let @result = [p::metrics()];
+    if (!p::measure(backend, &[r], value, &mut result[..])) {
+        // A failed query must not turn Backspace into deletion to offset zero.
+        let @unchanged = p::metrics();
+        unchanged.prev = r.cursor;
+        unchanged.next = r.cursor;
+        unchanged.left = r.cursor;
+        unchanged.right = r.cursor;
+        unchanged.word_prev = r.cursor;
+        unchanged.word_next = r.cursor;
+        unchanged.hit = r.cursor;
+        return unchanged;
+    }
+    result[0]
+}
+
+// Collapse a selection toward the requested visual edge. The smaller byte
+// offset can be on the right. Query both endpoints in one batch on keydown.
+fn horizontal<B: p::Display>(backend: &B, n: &t::Node, bounds: p::Rect, input: p::Input) -> usize {
+    let left = input.key == 5;
+    let (start, end) = g::selection(&(*n).state.editor);
+    if (start == end || (input.mods & 1) != 0) {
+        let m = metrics(backend, n, bounds, input);
+        return if (left) { m.left } else { m.right };
+    }
+    let value = &(*n).value[..];
+    let requests = [g::request(n, 0, len(value), start), g::request(n, 0, len(value), end)];
+    let @points = [p::metrics(), p::metrics()];
+    if (!p::measure(backend, &requests[..], value, &mut points[..])) {
+        return (*n).state.editor.cursor;
+    }
+    if (left == (points[0].caret_x <= points[1].caret_x)) { start } else { end }
+}
+
+export fn edit<B: p::Display>(backend: &B, nodes: &mut [t::Node], i: usize,
+    bounds: p::Rect, event: &p::Event) -> Option<w::Signal> {
+    let input = (*event).input;
+    if (input.target != 0 && input.target != nodes[i].id) { return Option::None; }
+    let count = len(&nodes[i].value[..]);
+    let (first, last) = g::selection(&nodes[i].state.editor);
+    let @start = first;
+    let @end = last;
+    if (input.kind == 10) {
+        let bytes = &(*event).bytes[..];
+        let cursor = if (input.start >= 0) { input.start as usize } else { len(bytes) };
+        let (preedit, at) = match (single_line(bytes, cursor)) {
+            Option::Some(pair) => move pair,
+            _ => { return Option::None; },
+        };
+        nodes[i].state.editor.preedit = move preedit;
+        nodes[i].state.editor.composition_cursor = at;
+        return Option::None;
+    }
+    if ((input.kind == 9 || input.kind == 20) && input.start >= 0) {
+        // IME selections follow the commit and refer to its resulting text.
+        let frame = nodes[i].state.editor.value_frame;
+        if ((input.kind == 9 || input.key == 0) && input.frame != 0
+            && (frame == 0 || frame > input.frame)) { return Option::None; }
+        let first = input.start as usize;
+        if (first > count || input.length > count - first) { return Option::None; }
+        start = t::boundary(&nodes[i].value[..], first);
+        end = t::boundary(&nodes[i].value[..], first + input.length);
+    }
+    if (input.kind == 9 && input.key == 15 && (first == last || start != first || end != last)) {
+        return Option::None;
+    }
+    clear(&mut nodes[i].state.editor.preedit);
+    let @cursor = nodes[i].state.editor.cursor;
+    let @insertion = array::<u8>();
+    let @change = false;
+    let @extend = (input.mods & 1) != 0;
+    if (input.kind == 9) {
+        insertion = match (single_line(&(*event).bytes[..], 0)) {
+            Option::Some((value, _)) => move value,
+            _ => { return Option::None; },
+        };
+        if (input.key == 16 && len(&insertion[..]) == 0) { return Option::None; }
+        change = true;
+    } else if (input.kind == 20) {
+        nodes[i].state.editor.anchor = start;
+        cursor = end;
+        extend = true;
+    } else if (input.kind == 3 || input.kind == 4) {
+        let hit = metrics(backend, &nodes[i], bounds, input);
+        cursor = hit.hit;
+        if (input.kind == 3) { extend = true; }
+        else if (input.key >= 2) {
+            nodes[i].state.editor.anchor = if (input.key == 2) { hit.hit_start } else { 0 };
+            cursor = if (input.key == 2) { hit.hit_end } else { count };
+            extend = true;
+        }
+    } else if (input.kind == 7) {
+        match (input.key) {
+            2 => {
+                if ((input.mods & 16) == 0) { return Option::Some(w::Signal::Press); }
+                return Option::None;
+            },
+            5 => { cursor = horizontal(backend, &nodes[i], bounds, input); },
+            6 => { cursor = horizontal(backend, &nodes[i], bounds, input); },
+            9 => { cursor = 0; },
+            10 => { cursor = count; },
+            11 => {
+                if (start == end) { start = metrics(backend, &nodes[i], bounds, input).prev; }
+                change = start < end;
+            },
+            12 => {
+                if (start == end) { end = metrics(backend, &nodes[i], bounds, input).next; }
+                change = start < end;
+            },
+            13 => { nodes[i].state.editor.anchor = 0; cursor = count; extend = true; },
+            21 => { cursor = 0; },
+            22 => { cursor = count; },
+            23 => { cursor = metrics(backend, &nodes[i], bounds, input).word_prev; },
+            24 => { cursor = metrics(backend, &nodes[i], bounds, input).word_next; },
+            25 => {
+                if (start == end) { start = metrics(backend, &nodes[i], bounds, input).word_prev; }
+                change = start < end;
+            },
+            26 => {
+                if (start == end) { end = metrics(backend, &nodes[i], bounds, input).word_next; }
+                change = start < end;
+            },
+            _ => { return Option::None; },
+        }
+    } else { return Option::None; }
+    if (change) {
+        if (end > count || start > end) { return Option::None; }
+        let message = replace(&nodes[i].value[..], start, end, &insertion[..]);
+        match (&message) {
+            Option::Some(_) => {
+                nodes[i].state.editor.anchor = start + len(&insertion[..]);
+                nodes[i].state.editor.cursor = start + len(&insertion[..]);
+            },
+            _ => {},
+        }
+        return move message;
+    }
+    cursor = t::boundary(&nodes[i].value[..], cursor);
+    nodes[i].state.editor.cursor = cursor;
+    if (!extend) { nodes[i].state.editor.anchor = cursor; }
+    Option::None
+}

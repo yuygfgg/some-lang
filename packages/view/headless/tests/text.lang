@@ -1,0 +1,129 @@
+import view/platform as p;
+import view/headless as h;
+import /math as math;
+
+fn request(length: usize) -> p::TextRequest {
+    p::TextRequest { width: 0.0, size: 10.0, flags: 0, offset: 0,
+        length: length, cursor: 0, x: 0.0, y: 0.0 }
+}
+
+fn query(b: &h::Headless, bytes: &[u8], q: p::TextRequest) -> p::Metrics {
+    let @out = [p::metrics()];
+    if (!p::measure(b, &[q], bytes, &mut out[..])) { abort(); }
+    out[0]
+}
+
+fn positions(m: p::Metrics, x: f64, y: f64, prev: usize, next: usize, hit: usize) -> void {
+    if (m.caret_x != x || m.caret_y != y || m.prev != prev || m.next != next
+        || m.left != prev || m.right != next || m.hit != hit) {
+        abort();
+    }
+}
+
+fn lines(b: &h::Headless) -> void {
+    let @q = request(5);
+    q.cursor = 2;
+    q.y = 13.0;
+    q.x = 6.0;
+    let hard = query(b, "a\r\nb\n", q);
+    positions(hard, 6.0, 0.0, 0, 3, 4);
+    if (hard.h != 37.5 || hard.w != 6.0 || hard.baseline != 10.0) { abort(); }
+    if (hard.caret_h != 12.5 || hard.line_start != 0 || hard.line_end != 1 ||
+        hard.hit_line_start != 3 || hard.hit_line_end != 4) { abort(); }
+    q.cursor = 3;
+    q.width = 24.0;
+    q.flags = 16;
+    let soft = query(b, "ab cd", q);
+    positions(soft, 0.0, 12.5, 2, 4, 4);
+    if (soft.h != 25.0 || soft.w != 18.0) { abort(); }
+    if (soft.line_start != 3 || soft.line_end != 5 || soft.hit_line_start != 3 ||
+        soft.hit_line_end != 5 || soft.hit_start != 3 || soft.hit_end != 5) { abort(); }
+    q.flags = 272;
+    let upstream = query(b, "ab cd", q);
+    positions(upstream, 18.0, 0.0, 2, 4, 4);
+    if (upstream.line_start != 0 || upstream.line_end != 3) { abort(); }
+    q.flags = 18;
+    let word = query(b, "abcde", q);
+    positions(word, 18.0, 0.0, 2, 4, 4);
+    if (word.h != 25.0 || word.w != 24.0) { abort(); }
+    q.flags = 20;
+    q.cursor = 5;
+    positions(query(b, "abcde", q), 24.0, 12.5, 4, 5, 4);
+    q.width = -1.0;
+    positions(query(b, "abcde", q), 30.0, 0.0, 4, 5, 1);
+    let empty = query(b, "", request(0));
+    positions(empty, 0.0, 0.0, 0, 0, 0);
+    if (empty.w != 0.0 || empty.h != 12.5) { abort(); }
+}
+
+fn words(b: &h::Headless) -> void {
+    let text = "red  blue!\n";
+    let @q = request(len(text));
+    q.x = 53.0;
+    q.cursor = 5;
+    let blue = query(b, text, q);
+    if (blue.word_prev != 0 || blue.word_next != 9 || blue.hit_start != 5 ||
+        blue.hit_end != 9 || blue.hit != 9) { abort(); }
+    q.x = 59.0;
+    q.cursor = 3;
+    let mark = query(b, text, q);
+    if (mark.word_prev != 0 || mark.word_next != 5 ||
+        mark.hit_start != 9 || mark.hit_end != 10) { abort(); }
+    q.cursor = len(text);
+    q.y = 16.0;
+    q.flags = 256;
+    let blank = query(b, text, q);
+    if (blank.line_start != 11 || blank.line_end != 11 || blank.hit_start != 11 ||
+        blank.hit_end != 11 || blank.caret_y != 12.5 || blank.word_prev != 9) { abort(); }
+}
+
+fn boundaries(b: &h::Headless) -> void {
+    // A Latin letter with a combining mark, a CJK character, and a ZWJ emoji.
+    let bytes: Array<u8> = [0, 0x65, 0xcc, 0x81, 0xe6, 0xbc, 0xa2,
+        0xf0, 0x9f, 0x91, 0xa9, 0xe2, 0x80, 0x8d, 0xf0, 0x9f, 0x92, 0xbb, 0];
+    let @a = request(17);
+    a.offset = 1;
+    a.cursor = 2;
+    a.x = 7.0;
+    let @c = a;
+    c.cursor = 4;
+    c.x = 15.0;
+    let @e = a;
+    e.cursor = 14;
+    e.x = 28.0;
+    let @out = [p::metrics(), p::metrics(), p::metrics()];
+    if (!p::measure(b, &[a, c, e], &bytes[..], &mut out[..])) { abort(); }
+    positions(out[0], 0.0, 0.0, 0, 3, 3);
+    positions(out[1], 6.0, 0.0, 0, 6, 6);
+    positions(out[2], 18.0, 0.0, 3, 17, 17);
+    if (out[2].w != 30.0) { abort(); }
+    e.cursor = 123;
+    positions(query(b, &bytes[..], e), 30.0, 0.0, 6, 17, 17);
+}
+
+fn invalid(b: &h::Headless) -> void {
+    let @out = [p::metrics()];
+    let @q = request(1);
+    if (p::measure(b, &[], "a", &mut out[..])) { abort(); }
+    if (p::measure(b, &[q], &[0xc3], &mut out[..])) { abort(); }
+    q.offset = 1;
+    if (p::measure(b, &[q], "a", &mut out[..])) { abort(); }
+    q.offset = 0;
+    q.size = 0.0;
+    if (p::measure(b, &[q], "a", &mut out[..])) { abort(); }
+    q.size = 10.0;
+    q.x = math::infinity();
+    if (p::measure(b, &[q], "a", &mut out[..])) { abort(); }
+    q.x = 0.0;
+    q.y = math::nan();
+    if (p::measure(b, &[q], "a", &mut out[..])) { abort(); }
+}
+
+fn main() -> void {
+    let b = h::backend([]);
+    lines(&b);
+    words(&b);
+    boundaries(&b);
+    invalid(&b);
+    if (h::stats(&b).measured != 14) { abort(); }
+}

@@ -3,6 +3,7 @@
 /out.txt
 .some-build/
 /examples/**/build/
+/packages/**/build/
 /web-notes.sqlite3
 /web-notes.sqlite3-*
 .vscode/settings.json

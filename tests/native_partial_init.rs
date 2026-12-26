@@ -33,6 +33,32 @@ fn nested_hooks_run_once_after_field_by_field_construction() {
 }
 
 #[test]
+fn plain_fields_do_not_hide_hooks_and_borrowed_fields_in_the_same_buffer() {
+    expect(
+        r#"
+        import /fmt/raw as out;
+        struct Point { x: i64; y: i64; }
+        struct Token { id: i64; }
+        drop(t: &mut Token) { out::write_i64((*t).id); }
+        struct Row { bounds: [Point; 2]; name: &[u8]; guard: Option<Token>; }
+        fn make(name: &[u8], id: i64) -> Row {
+            let origin = Point { x: 0, y: 0 };
+            Row { bounds: [origin, origin], name: name, guard: Option::Some(Token { id: id }) }
+        }
+        fn main() -> void {
+            let name: Array<u8> = [65];
+            let @rows = [make(&name[..], 0), make(&name[..], 7)];
+            let last = remove(&mut rows, 1);
+            out::write_bytes(last.name);
+            drop rows;
+            drop last;
+        }
+        "#,
+        b"A07",
+    );
+}
+
+#[test]
 fn a_partial_array_drops_only_its_initialized_items() {
     expect(
         r#"

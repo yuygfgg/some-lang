@@ -1,0 +1,177 @@
+import view;
+import view/controls/palette as c;
+import view/platform as p;
+
+enum Msg { Selected(i64), Reordered(i64, i64) }
+
+fn handle(signal: Signal) -> Msg {
+    match (move signal) {
+        Signal::Value(item) => Msg::Selected(item),
+        Signal::Reorder(a, b) => Msg::Reordered(a, b),
+        _ => abort(),
+    }
+}
+
+fn build(items: &[c::Swatch]) -> View<Msg> {
+    c::palette(items, 2).width(400).on_action(handle).key(47).into_view()
+}
+
+fn event(phase: Phase, x: f64, y: f64) -> Interaction {
+    let @input = p::input(0);
+    input.x = x;
+    input.y = y;
+    let area = p::rect(0.0, 0.0, 400.0, 192.0);
+    Interaction { phase: phase, bounds: area, input: input, focused: true, region: Option::None, displayed_range: p::no_range(),
+        inside: layout::contains(area, 0.0, x, y), reduced_motion: false }
+}
+
+fn send(w: &mut dyn Widget, data: &[i64], phase: Phase, x: f64, y: f64) -> Reply {
+    let e = event(phase, x, y);
+    interact(w, &e, data)
+}
+
+fn tile(w: &mut dyn Widget, data: &[i64], phase: Phase, x: f64, y: f64, id: i64) -> Reply {
+    let @e = event(phase, x, y);
+    e.region = Option::Some(id);
+    interact(w, &e, data)
+}
+
+fn press_key(w: &mut dyn Widget, data: &[i64], code: i32, mods: u32) -> Reply {
+    let @e = event(Phase::Key, 0.0, 0.0);
+    e.input.key = code;
+    e.input.mods = mods;
+    interact(w, &e, data)
+}
+
+fn silent(reply: Reply) -> void {
+    match (move reply.signal) {
+        Option::Some(_) => abort(),
+        Option::None => {},
+    }
+}
+
+fn control(w: &mut dyn Widget, data: &[i64]) -> Signal {
+    silent(send(w, data, Phase::Mount, 0.0, 0.0));
+    let gap = send(w, data, Phase::Down, 200.0, 48.0);
+    match (gap.capture) { Capture::None => {}, _ => abort(), }
+    if (gap.focus) { abort(); }
+    let down = tile(w, data, Phase::Down, 100.0, 48.0, -7);
+    match (down.capture) { Capture::Drag => {}, _ => abort(), }
+    if (!down.focus || !down.redraw) { abort(); }
+    silent(tile(w, data, Phase::Move, 300.0, 48.0, 9));
+    silent(send(w, data, Phase::Cancel, 300.0, 48.0));
+    silent(tile(w, data, Phase::Up, 300.0, 48.0, 9));
+    silent(tile(w, data, Phase::Down, 100.0, 48.0, -7));
+    silent(press_key(w, data, 4, 0));
+    silent(tile(w, data, Phase::Up, 300.0, 48.0, 9));
+    silent(tile(w, data, Phase::Down, 100.0, 48.0, -7));
+    silent(send(w, data, Phase::Up, 300.0, 144.0));
+    silent(tile(w, data, Phase::Down, 100.0, 48.0, -7));
+    silent(send(w, data, Phase::Up, 500.0, 48.0));
+    silent(tile(w, data, Phase::Down, 100.0, 48.0, -7));
+    let click = tile(w, data, Phase::Up, 101.0, 48.0, -7);
+    match (move click.signal) {
+        Option::Some(Signal::Value(-7)) => {},
+        _ => abort(),
+    }
+    silent(tile(w, data, Phase::Down, 100.0, 48.0, -7));
+    silent(tile(w, data, Phase::Move, 100.0, 144.0, 41));
+    let moved = tile(w, data, Phase::Up, 100.0, 144.0, 41);
+    match (move moved.signal) { Option::Some(signal) => move signal, _ => abort(), }
+}
+
+fn keyboard(w: &mut dyn Widget, data: &[i64]) -> void {
+    silent(send(w, data, Phase::Refresh, 0.0, 0.0));
+    let activate = send(w, data, Phase::Activate, 0.0, 0.0);
+    match (move activate.signal) {
+        Option::Some(Signal::Value(-7)) => {},
+        _ => abort(),
+    }
+    silent(press_key(w, data, 7, 0));
+    let reorder = press_key(w, data, 6, 1);
+    match (move reorder.signal) {
+        Option::Some(Signal::Reorder(9, 41)) => {},
+        _ => abort(),
+    }
+    silent(press_key(w, data, 10, 0));
+    silent(press_key(w, data, 6, 1));
+    let home = press_key(w, data, 9, 1);
+    match (move home.signal) {
+        Option::Some(Signal::Reorder(-7, 9)) => {},
+        _ => abort(),
+    }
+}
+
+fn expect_selection(w: &mut dyn Widget, data: &[i64], expected: i64) -> void {
+    let reply = send(w, data, Phase::Activate, 0.0, 0.0);
+    match (move reply.signal) {
+        Option::Some(Signal::Value(id)) => { if (id != expected) { abort(); } },
+        _ => abort(),
+    }
+}
+
+fn previous_order(w: &mut dyn Widget, data: &[i64]) -> void {
+    // The display shows -7 and 9. The live first row now contains 9 and 41.
+    silent(tile(w, data, Phase::Down, 100.0, 48.0, -7));
+    let click = tile(w, data, Phase::Up, 100.0, 48.0, -7);
+    match (move click.signal) { Option::Some(Signal::Value(-7)) => {}, _ => abort(), }
+    silent(tile(w, data, Phase::Down, 100.0, 48.0, -7));
+    let moved = tile(w, data, Phase::Up, 300.0, 48.0, 9);
+    match (move moved.signal) { Option::Some(Signal::Reorder(-7, 9)) => {}, _ => abort(), }
+    let action = tile(w, data, Phase::Activate, 0.0, 0.0, 41);
+    match (move action.signal) { Option::Some(Signal::Value(41)) => {}, _ => abort(), }
+    expect_selection(w, data, 41);
+}
+
+fn controlled(items: &[c::Swatch]) -> void {
+    let @first = c::selected_palette(items, 2, 41).on_action(handle).into_view();
+    match (move first.root.widget) {
+        Option::Some(@w) => {
+            expect_selection(&mut *w, &first.root.data[..], 41);
+            let next = c::selected_palette(items, 1, 9).on_action(handle).into_view();
+            silent(send(&mut *w, &next.root.data[..], Phase::Refresh, 0.0, 0.0));
+            expect_selection(&mut *w, &next.root.data[..], 9);
+            let absent = c::selected_palette(items, 1, 99).on_action(handle).into_view();
+            silent(send(&mut *w, &absent.root.data[..], Phase::Refresh, 0.0, 0.0));
+            expect_selection(&mut *w, &absent.root.data[..], -7);
+        },
+        _ => abort(),
+    }
+}
+
+fn main() -> void {
+    let @items = [c::Swatch { id: -7, color: 0xff4050b0 },
+        c::Swatch { id: 9, color: 0xff80a0d0 }, c::Swatch { id: 41, color: 0xffedd9cc }];
+    controlled(&items[..]);
+    let @v = build(&items[..]);
+    if (v.root.span != 1 || len(&v.bindings[..]) != 1) { abort(); }
+    match (move v.root.widget) {
+        Option::Some(@w) => {
+            let signal = control(&mut *w, &v.root.data[..]);
+            match (v.bindings[0].emit(0, move signal)) {
+                Option::Some(Msg::Reordered(a, b)) => {
+                    if (a != -7 || b != 41 || !c::reorder(&mut items, a, b)) { abort(); }
+                },
+                _ => abort(),
+            }
+            if (items[0].id != 9 || items[1].id != 41 || items[2].id != -7) { abort(); }
+            let next = build(&items[..]);
+            keyboard(&mut *w, &next.root.data[..]);
+            previous_order(&mut *w, &next.root.data[..]);
+            silent(tile(&mut *w, &next.root.data[..], Phase::Down, 100.0, 144.0, -7));
+            let _ = remove(&mut items, 2);
+            let last = build(&items[..]);
+            silent(send(&mut *w, &last.root.data[..], Phase::Refresh, 0.0, 0.0));
+            silent(tile(&mut *w, &last.root.data[..], Phase::Up, 100.0, 48.0, 9));
+            let stale = tile(&mut *w, &last.root.data[..], Phase::Down, 100.0, 48.0, -7);
+            match (stale.capture) { Capture::None => {}, _ => abort(), }
+            silent(tile(&mut *w, &last.root.data[..], Phase::Activate, 0.0, 0.0, -7));
+            expect_selection(&mut *w, &last.root.data[..], 41);
+        },
+        _ => abort(),
+    }
+    if (c::reorder(&mut items, -7, 9)) { abort(); }
+    if (c::reorder(&mut items, 9, 9)) { abort(); }
+    if (!c::reorder(&mut items, 41, 9)) { abort(); }
+    if (items[0].id != 41 || items[1].id != 9) { abort(); }
+}

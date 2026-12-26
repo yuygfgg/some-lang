@@ -564,11 +564,35 @@ fn main() -> void {
 "#;
     accepts_and_runs("nested_append.lang", source);
     rejects("nested_append_live.lang", &source.replace("drop xs;", ""));
-    rejects(
+    accepts_and_runs(
         "nested_clear.lang",
         &source.replace(
             "push(&mut (*entry).actions, n);",
             "clear(&mut (*entry).actions);",
         ),
     );
+}
+
+#[test]
+fn clearing_one_borrowed_row_does_not_release_the_other_rows_loans() {
+    let source = r#"
+struct Endpoint { actions: Array<&i64>; }
+fn empty_first(endpoints: &mut Array<Endpoint>) -> void {
+    for (entry in &mut (*endpoints)[..]) {
+        clear(&mut (*entry).actions);
+        break;
+    }
+}
+fn main() -> void {
+    let @n = 11;
+    let @xs = [Endpoint { actions: [&n] }, Endpoint { actions: [&n] }];
+    empty_first(&mut xs);
+    WRITE
+    if (len(&xs[0].actions[..]) != 0 || *xs[1].actions[0] != 11) { abort(); }
+    drop xs;
+    n = 7;
+}
+"#;
+    accepts_and_runs("cleared_row.lang", &source.replace("WRITE", ""));
+    rejects("borrowed_neighbor.lang", &source.replace("WRITE", "n = 3;"));
 }

@@ -117,6 +117,90 @@ fn nonterminating_run_hits_the_default_limit_and_exits_two() {
 }
 
 #[test]
+fn both_interpreters_honor_the_selected_instruction_budget() {
+    let source = TempSource::new(
+        "fn main() -> void { let @n = 0; while (n < 8) { n += 1; } if (n != 8) { abort(); } }",
+    );
+    let path = source.display();
+    for interpreter in ["rust", "lean"] {
+        let (short, _) = run_with_deadline(
+            &[
+                "run",
+                "--instruction-limit",
+                "1",
+                "--interpreter",
+                interpreter,
+                &path,
+            ],
+            ROW_PIPELINE_DEADLINE,
+        );
+        let error = String::from_utf8_lossy(&short.stderr);
+        assert_eq!(
+            short.status.code(),
+            Some(EXIT_USAGE_IO_RESOURCE_LIMIT),
+            "{error}"
+        );
+        assert!(
+            error.contains("R004") && error.contains("instruction limit reached"),
+            "{error}"
+        );
+        let (long, _) = run_with_deadline(
+            &[
+                "run",
+                &path,
+                "--interpreter",
+                interpreter,
+                "--instruction-limit",
+                &u64::MAX.to_string(),
+            ],
+            ROW_PIPELINE_DEADLINE,
+        );
+        assert!(
+            long.status.success(),
+            "{}",
+            String::from_utf8_lossy(&long.stderr)
+        );
+    }
+}
+
+#[test]
+fn invalid_or_misplaced_instruction_limits_are_usage_errors() {
+    let cases: &[&[&str]] = &[
+        &["run", "--instruction-limit"],
+        &["run", "--instruction-limit", "0"],
+        &["run", "--instruction-limit", "-1"],
+        &["run", "--instruction-limit", "1.5"],
+        &["run", "--instruction-limit", "18446744073709551616"],
+        &[
+            "run",
+            "--instruction-limit",
+            "10",
+            "--instruction-limit",
+            "20",
+        ],
+        &["check", "--instruction-limit", "10"],
+        &["build", "--instruction-limit", "10"],
+    ];
+    for args in cases {
+        let (output, _) = run_with_deadline(args, RUNAWAY_DEADLINE);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(EXIT_USAGE_IO_RESOURCE_LIMIT),
+            "{args:?}: {error}"
+        );
+        assert!(
+            error
+                .lines()
+                .next()
+                .unwrap()
+                .contains("--instruction-limit"),
+            "{args:?}: {error}"
+        );
+    }
+}
+
+#[test]
 fn row_pipeline_still_runs_to_completion_under_the_default_limit() {
     let path: &Path = &workspace().join("examples/row_pipeline.lang");
     let (output, _) = run_with_deadline(&["run", &path.to_string_lossy()], ROW_PIPELINE_DEADLINE);

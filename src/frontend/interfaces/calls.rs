@@ -1,5 +1,6 @@
 use super::expressions::{result_args, unbound, Expectation};
 use super::*;
+use crate::frontend::check::strip_parens;
 
 // The propagated error must agree exactly. A success value can coerce
 // to the expected type, so use it only to fill missing type arguments.
@@ -40,7 +41,49 @@ pub(super) fn with_hints(env: &Bindings, hints: &Bindings) -> Option<Bindings> {
     Some(combined)
 }
 
+// Selector lookup uses only the nominal head. Argument inference also
+// needs to know whether the producer can determine its own type arguments.
+#[derive(Clone, Copy)]
+struct OpenReceiver<'a> {
+    head: selectors::Receiver<'a>,
+    needs_context: bool,
+}
+
 impl Elaborator {
+    // A callback can constrain a pending argument only when its inputs
+    // are known. Preserve each annotated parameter in the closure itself.
+    fn callback_hint(
+        &self,
+        expr: &Expr,
+        formal: &Type,
+        scope: &Scope,
+        vars: &BTreeSet<String>,
+        known: &Bindings,
+    ) -> Option<Type> {
+        let TypeKind::Function { params, result } = &formal.kind else {
+            return None;
+        };
+        let expr = strip_parens(expr);
+        let ExprKind::Closure(closure) = &expr.kind else {
+            return self.function_input_hint(expr, scope, params, vars, known);
+        };
+        if params.len() != closure.params.len()
+            || params
+                .iter()
+                .zip(&closure.params)
+                .any(|(ty, input)| input.ty.is_none() && unbound(ty, vars, known))
+        {
+            return None;
+        }
+        let mut hint = substitute(formal, known);
+        if unbound(result, vars, known) {
+            if let TypeKind::Function { result, .. } = &mut hint.kind {
+                result.kind = TypeKind::Invalid;
+            }
+        }
+        Some(hint)
+    }
+
     // Lookup only needs the nominal head. The enclosing call can still
     // supply missing type arguments during ordinary inference.
     fn open_receiver(&self, expr: &Expr, scope: &Scope) -> Option<selectors::Receiver<'_>> {
@@ -84,33 +127,68 @@ impl Elaborator {
             .or_else(|| self.enums.get(name).map(selectors::Receiver::OpenEnum))
     }
 
-    // Only commit when the nominal receiver alone selects one declaration.
-    // Otherwise infer the receiver first to distinguish concrete overloads.
-    fn open_selector(&self, field: &FieldExpr, scope: &Scope) -> Option<selectors::SelectorCall> {
-        let mut base = &*field.base;
-        while let ExprKind::Paren(inner) = &base.kind {
-            base = inner;
-        }
-        let ExprKind::Call(call) = &base.kind else {
+    fn open_call(&self, expr: &Expr, scope: &Scope) -> Option<OpenReceiver<'_>> {
+        let ExprKind::Call(call) = &strip_parens(expr).kind else {
             return None;
         };
-        let receiver = match &call.callee.kind {
-            ExprKind::Field(inner) => {
-                let selected = self.open_selector(inner, scope)?;
-                self.open_result(&selected.name)?
+        let (f, input) = match &call.callee.kind {
+            ExprKind::Field(field) => {
+                let (sel, input) = self.open_selector(field, scope)?;
+                (
+                    self.functions.get(&sel.name)?,
+                    sel.borrow.is_none().then_some((sel.parameter, input)),
+                )
             }
-            ExprKind::Path(path) if path.segments.len() == 1 => self.open_receiver(base, scope)?,
+            ExprKind::Path(path) if path.segments.len() == 1 => {
+                let name = &path.segments[0].name;
+                let f = self
+                    .functions
+                    .get(name)
+                    .filter(|_| !scope.locals.contains_key(name))?;
+                let input = f.selector.as_ref().and_then(|sel| {
+                    let arg = &call.args.get(sel.parameter)?.expr;
+                    Some((sel.parameter, self.open_call(arg, scope)?))
+                });
+                (f, input)
+            }
             _ => return None,
         };
+        if self.generators.contains(&f.name) {
+            return None;
+        }
+        // A modifier returning its receiver preserves both the nominal head
+        // and any need for context that its other arguments cannot supply.
+        let passthrough = input.filter(|(i, _)| registry::same_type(&f.params[*i].ty, &f.result));
+        let head = passthrough
+            .map(|(_, input)| input.head)
+            .or_else(|| self.open_result(&f.name))?;
+        let open = passthrough
+            .filter(|(_, input)| input.needs_context)
+            .map(|(i, _)| i);
+        Some(OpenReceiver {
+            head,
+            needs_context: self.registry.needs_result_context(f, open),
+        })
+    }
+
+    // Only commit when the nominal receiver alone selects one declaration.
+    // Otherwise infer the receiver first to distinguish concrete overloads.
+    fn open_selector(
+        &self,
+        field: &FieldExpr,
+        scope: &Scope,
+    ) -> Option<(selectors::SelectorCall, OpenReceiver<'_>)> {
+        let receiver = self.open_call(&field.base, scope)?;
         selectors::resolve(
             field,
-            receiver,
+            receiver.head,
             false,
             self.functions.values(),
             &self.registry,
         )
         .ok()
         .flatten()
+        .map(|selection| (selection, receiver))
     }
 
     pub(super) fn call(
@@ -140,8 +218,8 @@ impl Elaborator {
         let mut field_type = None;
         let mut selector = None;
         if let ExprKind::Field(f) = &mut base.kind {
-            let selected = if let Some(sel) = self.open_selector(f, s) {
-                deferred = Some(sel.parameter);
+            let selected = if let Some((sel, input)) = self.open_selector(f, s) {
+                deferred = Some((sel.parameter, input.needs_context));
                 Some(sel)
             } else {
                 let actual = self.expr(&mut f.base, s, None)?;
@@ -265,7 +343,13 @@ impl Elaborator {
                 _ => None,
             });
             for (i, a) in c.args.iter_mut().enumerate() {
-                self.expr(&mut a.expr, s, signature.and_then(|(ps, _)| ps.get(i)))?;
+                self.argument(
+                    &mut a.expr,
+                    s,
+                    signature.and_then(|(ps, _)| ps.get(i)),
+                    None,
+                    None,
+                )?;
             }
             return Ok(signature
                 .map(|(_, r)| r.clone())
@@ -291,24 +375,21 @@ impl Elaborator {
         } else {
             infer_return(&fun, operation, context, &vars, &mut env)
         };
-        // A callback can depend on a type supplied by any other argument.
-        // Visit contextual callbacks last, without changing evaluation order in the AST.
+        // Callbacks and generic interface views can depend on a type
+        // supplied by a later argument. Preserve evaluation order in the AST.
         let (contextual, order): (Vec<_>, Vec<_>) = (0..c.args.len()).partition(|&i| {
             if operation && i == 0 {
                 return false;
             }
-            let expr = &c.args[i].expr;
+            let expr = strip_parens(&c.args[i].expr);
             let needs_signature = matches!(expr.kind, ExprKind::Closure(_))
-                || expr_name(expr)
-                    .and_then(|p| p.segments.first())
-                    .filter(|p| !s.locals.contains_key(&p.name))
-                    .and_then(|p| self.functions.get(&p.name))
-                    .is_some_and(|f| !f.generics.is_empty());
-            needs_signature
-                && fun
-                    .params
-                    .get(i)
-                    .is_some_and(|p| unbound(&p.ty, &vars, &env))
+                || self
+                    .function_item(expr, s)
+                    .is_some_and(|(f, supplied)| f.generics.len() > supplied.len());
+            fun.params.get(i).is_some_and(|p| {
+                (needs_signature || dynamic::borrow_mode(&p.ty).is_some())
+                    && unbound(&p.ty, &vars, &env)
+            })
         });
         let mut widths = BTreeMap::new();
         let (literals, mut order): (Vec<_>, Vec<_>) = order.into_iter().partition(|&i| {
@@ -332,55 +413,98 @@ impl Elaborator {
             widths.insert(var.to_owned(), kind);
             true
         });
-        // Infer an open receiver after the arguments that can constrain it.
-        if let Some(index) = deferred {
+        if let Some((index, _)) = deferred {
             order.retain(|&i| i != index);
         }
+        // An ordinary call and a selector can both pass a constructor
+        // that requires the callback's result to fill a type argument.
+        let callbacks = !operation
+            && fun
+                .params
+                .iter()
+                .any(|p| matches!(p.ty.kind, TypeKind::Function { .. }));
+        let mut pending: Vec<_> = order
+            .extract_if(.., |&mut i| {
+                callbacks
+                    && fun
+                        .params
+                        .get(i)
+                        .is_some_and(|p| unbound(&p.ty, &vars, &env))
+                    && self
+                        .open_call(&c.args[i].expr, s)
+                        .is_some_and(|input| input.needs_context)
+            })
+            .collect();
         let first_literal = order.len();
         order.extend_from_slice(&literals);
-        order.extend(deferred);
-        let first_callback = order.len();
-        let mut unknown_locals = Vec::new();
+        if let Some((index, needs_context)) = deferred {
+            if callbacks && needs_context {
+                pending.push(index);
+            } else {
+                order.push(index);
+            }
+        }
+        let first_callback = (!contextual.is_empty()).then_some(order.len());
+        let reorder = !pending.is_empty();
+        order.extend(pending);
         order.extend(contextual);
-        for (position, i) in order.into_iter().enumerate() {
+        let mut unknown_locals = Vec::new();
+        for position in 0..order.len() {
             if position == first_literal && !literals.is_empty() {
                 self.infer_literal_inputs(&fun, &widths, &mut env, s, c.span)?;
             }
-            if position == first_callback {
+            if Some(position) == first_callback {
                 // Known determinants can supply the input types of a callback.
                 // Obligations still missing arguments are checked after inference.
                 let _ =
                     self.registry
                         .check_bounds_in(&fun.generics, &mut env, &s.assumptions, c.span);
+                if reorder {
+                    // Ordinary arguments now constrain the callback inputs.
+                    // Check ready callbacks before pending constructors.
+                    // Keep callbacks that need a receiver type at the end.
+                    order[position..].sort_by_cached_key(|&i| {
+                        self.callback_hint(&c.args[i].expr, &fun.params[i].ty, s, &vars, &env)
+                            .is_none()
+                    });
+                }
             }
+            let i = order[position];
             let a = &mut c.args[i];
             let p = fun.params.get(i);
             let contextual = with_hints(&env, &result_hints);
             let known = contextual.as_ref().unwrap_or(&env);
-            let hint = p
-                .map(|p| &p.ty)
-                .filter(|p| !unbound(p, &vars, known) ||
-                    matches!((&a.expr.kind, &p.kind), (ExprKind::Closure(_), TypeKind::Function { params, .. })
-                        if params.iter().all(|t| !unbound(t, &vars, known))))
-                .map(|p| substitute(p, known));
-            let mut hint = hint;
-            if let Some(Type {
-                kind: TypeKind::Function { result, .. },
-                ..
-            }) = &mut hint
-            {
-                if matches!(a.expr.kind, ExprKind::Closure(_)) && unbound(result, &vars, known) {
-                    result.kind = TypeKind::Invalid;
+            let hint = p.and_then(|p| {
+                if unbound(&p.ty, &vars, known) {
+                    self.callback_hint(&a.expr, &p.ty, s, &vars, known)
+                } else {
+                    Some(substitute(&p.ty, known))
                 }
-            }
+            });
             if let Some(p) = p {
                 s.constrain_literal(&a.expr, &p.ty);
             }
-            let actual = if let Some((_, t)) = receiver.as_ref().filter(|(j, _)| *j == i) {
-                t.clone()
-            } else {
-                self.expr(&mut a.expr, s, hint.as_ref())?
-            };
+            let checked = receiver.as_ref().filter(|(j, _)| *j == i).map(|(_, t)| t);
+            let actual = self.argument(&mut a.expr, s, hint.as_ref(), p.map(|p| &p.ty), checked)?;
+            // A selector has now been lowered to its ordinary function.
+            // Its result can have a known head but unresolved type arguments.
+            let actual = actual.or_else(|| {
+                if !operation || i != 0 {
+                    return None;
+                }
+                let ExprKind::Call(call) = &a.expr.kind else {
+                    return None;
+                };
+                let [producer] = expr_name(&call.callee)?.segments.as_slice() else {
+                    return None;
+                };
+                if s.locals.contains_key(&producer.name) {
+                    return None;
+                }
+                self.open_result(&producer.name)?;
+                self.registry
+                    .receiver_hint(&fun, known, self.functions.get(&producer.name)?)
+            });
             if actual.is_none() {
                 if let (Some(p), ExprKind::Unary(u)) = (p, &a.expr.kind) {
                     if u.op == UnaryOp::RefMut {
@@ -405,7 +529,13 @@ impl Elaborator {
                             self.specializations.require_current();
                         }
                         for (j, a) in c.args.iter_mut().enumerate().skip(1) {
-                            self.expr(&mut a.expr, s, dispatch.params.get(j).map(|p| &p.ty))?;
+                            self.argument(
+                                &mut a.expr,
+                                s,
+                                dispatch.params.get(j).map(|p| &p.ty),
+                                None,
+                                None,
+                            )?;
                         }
                         let types = dispatch
                             .generics

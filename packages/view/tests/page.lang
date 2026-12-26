@@ -1,0 +1,232 @@
+import /bytes as bytes;
+import /sync;
+import /unwrap;
+import ../core/editor_page as page;
+import ../core/document as doc;
+import ../core/editor_motion as motion;
+import view/platform as p;
+import view/headless as h;
+
+fn measure(b: &h::Headless, @v: page::Page, width: f64, height: f64, flags: u32) -> page::Page {
+    let @owner = try_claim(&v.buffer.data).unwrap();
+    let frame = v.sent + 1;
+    let result = page::prepare(b, claim_mut(&mut owner), &mut v,
+        p::rect(0.0, 0.0, width, height), 16.0, flags, frame, true);
+    publish(move owner);
+    result.unwrap();
+    move v
+}
+
+fn layout(b: &h::Headless, v: page::Page, width: f64, height: f64) -> page::Page {
+    measure(b, move v, width, height, 16)
+}
+
+fn fresh(b: &h::Headless, text: &[u8], width: f64, height: f64) -> page::Page {
+    let buffer = doc::buffer(1, doc::from(text).unwrap());
+    layout(b, page::page(move buffer), width, height)
+}
+
+fn send(b: &h::Headless, v: page::Page, e: p::Event) -> page::Page {
+    let r = v.area;
+    let @items = [move v];
+    let _ = motion::edit(b, &mut items[..], 0, 16, &e);
+    layout(b, remove(&mut items, 0), r.w, r.h)
+}
+
+fn expect(v: &page::Page, anchor: usize, cursor: usize) -> void {
+    if ((*v).selection.anchor != anchor || (*v).selection.cursor != cursor) { abort(); }
+}
+
+fn text(v: &page::Page, value: &[u8]) -> void {
+    let data = (*v).buffer.data.try_with(doc::serialize).unwrap();
+    if (!bytes::equal(&data[..], value)) { abort(); }
+}
+
+fn movement(b: &h::Headless) -> void {
+    // A short intervening paragraph must not reset the preferred column.
+    let a = fresh(b, "first\nx\nthird\n", 120.0, 40.0);
+    let b1 = send(b, move a, h::key(7, 10, 0));
+    expect(&b1, 5, 5);
+    let c = send(b, move b1, h::key(7, 8, 1));
+    expect(&c, 5, 7);
+    let d = send(b, move c, h::key(7, 8, 1));
+    expect(&d, 5, 13);
+    if (d.y != 20.0 || d.caret.y != 40.0 || d.caret.h != 20.0) { abort(); }
+    let e = send(b, move d, h::key(7, 7, 1));
+    expect(&e, 5, 7);
+    let f = send(b, move e, h::commit("!"));
+    text(&f, "first!\nthird\n");
+    if (f.change.start != 5 || f.change.removed != 2 || !bytes::equal(&f.payload[..], "!")) { abort(); }
+    let g = send(b, move f, h::key(7, 17, 0));
+    expect(&g, 5, 7);
+    text(&g, "first\nx\nthird\n");
+    let j = send(b, move g, h::key(7, 18, 0));
+    let k = send(b, move j, h::key(7, 12, 0));
+    text(&k, "first!third\n");
+    let l = send(b, move k, h::key(7, 2, 0));
+    let m = send(b, move l, h::key(7, 11, 0));
+    text(&m, "first!third\n");
+    let n = send(b, move m, h::key(7, 22, 0));
+    expect(&n, 12, 12);
+    let o = send(b, move n, h::key(7, 21, 1));
+    expect(&o, 12, 0);
+    let q = send(b, move o, h::commit("ab\r\ncd\nef"));
+    text(&q, "ab\ncd\nef");
+    expect(&q, 8, 8);
+}
+
+fn wrapped(b: &h::Headless) -> void {
+    // Four cells fit in a line. At offset 4, End and Home resolve to
+    // different edges according to the side of the wrap that was hit.
+    let a = fresh(b, "abcdeFGHI", 40.0, 60.0);
+    let c = send(b, move a, h::key(7, 10, 0));
+    expect(&c, 4, 4);
+    if (c.caret.y != 0.0 || c.caret.x < 38.0) { abort(); }
+    let d = send(b, move c, h::pointer(4, 0.0, 24.0));
+    expect(&d, 4, 4);
+    if (d.caret.y != 20.0 || d.caret.x != 0.0) { abort(); }
+    let e = send(b, move d, h::pointer(3, 11.0, 42.0));
+    expect(&e, 4, 9);
+    let f = layout(b, move e, 120.0, 40.0);
+    if (f.caret.y != 0.0 || f.total != 20.0) { abort(); }
+    expect(&f, 4, 9);
+}
+
+fn compose(b: &h::Headless) -> void {
+    let a = fresh(b, "one\ntwo\nthree", 120.0, 100.0);
+    let @range = p::event(20);
+    range.input.start = 1;
+    range.input.length = 5;
+    let c = send(b, move a, move range);
+    let @event = p::event(10);
+    event.bytes = [0xe4, 0xbd, 0xa0];
+    let d = send(b, move c, move event);
+    text(&d, "one\ntwo\nthree");
+    expect(&d, 1, 6);
+    if (d.runs[0].marked != 3 || !d.runs[0].composition || d.total != 40.0) { abort(); }
+    let e = send(b, move d, p::event(10));
+    if (e.total != 60.0) { abort(); }
+    let f = send(b, move e, h::commit("a\nb"));
+    text(&f, "oa\nbo\nthree");
+    expect(&f, 4, 4);
+}
+
+fn burst(b: &h::Headless) -> void {
+    // Three replacements before presentation, including an overlap and
+    // an edit before the first span. The receiver needs just one patch.
+    let @items = [fresh(b, "abcde\nxyz", 100.0, 80.0)];
+    let @first = h::commit("123");
+    first.input.start = 3;
+    first.input.length = 1;
+    let @second = h::commit("!");
+    second.input.start = 5;
+    second.input.length = 2;
+    let @third = h::commit("?");
+    third.input.start = 1;
+    third.input.length = 1;
+    for (e in [move first, move second, move third]) {
+        if (!motion::edit(b, &mut items[..], 0, 16, &e)) { abort(); }
+    }
+    let v = layout(b, remove(&mut items, 0), 100.0, 80.0);
+    text(&v, "a?c12!\nxyz");
+    if (v.change.start != 1 || v.change.removed != 4 || !bytes::equal(&v.payload[..], "?c12!")) { abort(); }
+    let next = layout(b, move v, 100.0, 80.0);
+    if (len(&next.payload[..]) != 0 || (next.flags & 128) == 0) { abort(); }
+}
+
+fn unwrapped(b: &h::Headless) -> void {
+    let buffer = doc::buffer(7, doc::from("ab").unwrap());
+    let @items = [measure(b, page::page(move buffer), 100.0, 80.0, 0)];
+    let @proposed = p::event(10);
+    proposed.bytes = bytes::copy("a long preedit that must scroll");
+    let _ = motion::edit(b, &mut items[..], 0, 0, &proposed);
+    let long = measure(b, remove(&mut items, 0), 100.0, 80.0, 0);
+    if (long.x == 0.0 || long.widest < 100.0) { abort(); }
+    push(&mut items, move long);
+    let cancel = p::event(10);
+    let _ = motion::edit(b, &mut items[..], 0, 0, &cancel);
+    let short = measure(b, remove(&mut items, 0), 100.0, 80.0, 0);
+    if (short.x != 0.0 || short.widest > 100.0) { abort(); }
+    push(&mut items, move short);
+    for (e in [h::commit("new"), h::key(7, 2, 0), h::key(7, 12, 0), h::key(7, 17, 0)]) {
+        if (motion::edit(b, &mut items[..], 0, 32, &e)) { abort(); }
+    }
+    text(&items[0], "ab");
+}
+
+fn displayed_text(b: &h::Headless) -> void {
+    let @first = fresh(b, "one\ntwo\nthree\nfour\nfive", 120.0, 40.0);
+    let _ = page::scroll(&mut first, 0.0, 40.0);
+    let next = layout(b, move first, 120.0, 40.0);
+    if (next.runs[0].start != 8) { abort(); }
+    // The pointer still sees paragraph two. The pending frame would put
+    // paragraph four at the same position.
+    let @click = h::pointer(4, 0.0, 25.0);
+    click.input.frame = 1;
+    let result = send(b, move next, move click);
+    expect(&result, 4, 4);
+}
+
+fn hit_composition(b: &h::Headless) -> void {
+    for (commit in [false, true]) {
+        let a = fresh(b, "one\ntwo\nthree", 120.0, 100.0);
+        let @range = p::event(20);
+        range.input.start = 1;
+        range.input.length = 5;
+        let selected = send(b, move a, move range);
+        let @preview = p::event(10);
+        preview.bytes = bytes::copy("a");
+        let shown = send(b, move selected, move preview);
+        let @click = h::pointer(4, 100.0, 5.0);
+        click.input.frame = shown.sent;
+        let @items = [move shown];
+        // The platform can cancel or commit the composition before it
+        // delivers the click on the displayed end of the joined paragraph.
+        let finish = if (commit) { h::commit("new") } else { p::event(10) };
+        let _ = motion::edit(b, &mut items[..], 0, 16, &finish);
+        let result = send(b, remove(&mut items, 0), move click);
+        if (commit) { expect(&result, 5, 5); } else { expect(&result, 7, 7); }
+    }
+}
+
+fn page_turns(b: &h::Headless) -> void {
+    // A four-line viewport initially sees only the short paragraphs.
+    // The middle paragraph spans five visual lines, but its estimate
+    // is just one. Turn a page toward it from each direction.
+    let source = "a\nb\nc\nd\n0123456789abcdefghij\nf\ng\nh\ni";
+    for (up in [false, true]) {
+        let initial = fresh(b, source, 40.0, 80.0);
+        let edge = send(b, move initial, h::key(7, if (up) { 22 } else { 10 }, 0));
+        let key: i32 = if (up) { 19 } else { 20 };
+        let start = send(b, move edge, h::key(7, key, 0));
+        let anchor: usize = if (up) { 30 } else { 7 };
+        expect(&start, anchor, anchor);
+        if (start.buffer.data.try_with(|d| doc::measured(d, 4)).unwrap()) { abort(); }
+        let selected = send(b, move start, h::key(7, key, 1));
+        expect(&selected, anchor, 17);
+        let top = if (up) { 120.0 } else { 60.0 };
+        if (selected.y != top || selected.caret.y != 120.0 || selected.total != 260.0) { abort(); }
+        let back = send(b, move selected, h::key(7, if (up) { 20 } else { 19 }, 0));
+        expect(&back, anchor, anchor);
+    }
+    // An estimated gap to EOF can be shorter than a page. Measure the
+    // last paragraph before deciding whether to clamp to the final byte.
+    let initial = fresh(b, "a\nb\nc\nd\n0123456789abcdefghij", 40.0, 80.0);
+    let edge = send(b, move initial, h::key(7, 20, 0));
+    let middle = send(b, move edge, h::key(7, 20, 0));
+    expect(&middle, 16, 16);
+    let end = send(b, move middle, h::key(7, 20, 0));
+    expect(&end, 28, 28);
+}
+
+fn main() -> void {
+    let b = h::backend([]);
+    page_turns(&b);
+    movement(&b);
+    wrapped(&b);
+    compose(&b);
+    burst(&b);
+    unwrapped(&b);
+    displayed_text(&b);
+    hit_composition(&b);
+}

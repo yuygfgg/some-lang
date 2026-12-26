@@ -1,0 +1,309 @@
+import /bytes as bytes;
+import /string as str;
+import view;
+import view/controls/scrollbar;
+import view/controls/themes as themes;
+import view/controls/virtual_list as lists;
+import view/platform as p;
+import ./records as data;
+
+export struct Model {
+    width: f64;
+    height: f64;
+    offset: f64;
+    descending: bool;
+    dark: bool;
+    selected: i64;
+    query: Array<u8>;
+    invalid: bool;
+}
+
+export enum Msg {
+    Viewport(f64, f64, bool),
+    Appearance(bool),
+    Reverse,
+    Select(i64),
+    Scroll(f64),
+    Query(str::String),
+    Jump,
+    First,
+    Last,
+}
+
+export fn boot() -> Model {
+    Model { width: 960.0, height: 700.0, offset: 0.0, descending: false, dark: false,
+        selected: 0, query: bytes::copy("80000"), invalid: false }
+}
+
+export fn observe(m: &Model, e: &p::Event) -> Option<Msg> {
+    let input = (*e).input;
+    if (input.kind == 1 || input.kind == 2) {
+        let dark = if (input.kind == 1) { (input.mods & 32) != 0 } else { (*m).dark };
+        return Option::Some(Msg::Viewport(input.width, input.height, dark));
+    }
+    if (input.kind == 15) { return Option::Some(Msg::Appearance((input.mods & 32) != 0)); }
+    Option::None
+}
+
+// Keep the viewport calculation and the outer layout on the same dimensions.
+struct Sizes { margin: i64; title: i64; gap: i64; heading: i64; footer: i64; row: i64; }
+
+fn sizes(m: &Model) -> Sizes {
+    let small = (*m).width < 640.0 || (*m).height < 450.0;
+    Sizes { margin: if (small) { 12 } else { 24 }, title: if (small) { 42 } else { 56 },
+        gap: if (small) { 12 } else { 20 }, heading: 42, footer: 50, row: 44 }
+}
+
+fn range(m: &Model, extra: usize) -> lists::RowRange {
+    let s = sizes(m);
+    let chrome = 2 * s.margin + s.title + s.gap + s.heading + s.footer;
+    lists::fixed(data::count(), s.row as f64, (*m).offset,
+        (*m).height - chrome as f64, extra)
+}
+
+fn offset_for(m: &Model, id: i64) -> f64 {
+    (data::index_of(id, (*m).descending) as f64) * (sizes(m).row as f64)
+}
+
+export fn update(m: &mut Model, msg: Msg) -> void {
+    match (move msg) {
+        Msg::Viewport(w, h, dark) => { (*m).width = w; (*m).height = h; (*m).dark = dark; },
+        Msg::Appearance(dark) => { (*m).dark = dark; },
+        Msg::Reverse => {
+            let current = range(&*m, 0);
+            let id = data::id_at(current.first, (*m).descending);
+            (*m).descending = !(*m).descending;
+            if (current.end > current.first) {
+                (*m).offset = offset_for(&*m, id) + (current.offset - current.before);
+            }
+        },
+        Msg::Select(id) => { (*m).selected = id; },
+        Msg::Scroll(y) => { (*m).offset = y; },
+        Msg::Query(s) => {
+            (*m).query = str::into_bytes(move s);
+            (*m).invalid = false;
+        },
+        Msg::Jump => {
+            (*m).invalid = true;
+            match (parse_i64(&(*m).query[..])) {
+                Result::Ok(id) => {
+                    if (id > 0 && id <= data::count() as i64) {
+                        (*m).offset = offset_for(&*m, id);
+                        (*m).selected = id;
+                        (*m).invalid = false;
+                    }
+                },
+                _ => {},
+            }
+        },
+        Msg::First => { (*m).offset = 0.0; },
+        Msg::Last => { (*m).offset = (data::count() as f64) * (sizes(&*m).row as f64); },
+    }
+    let current = range(&*m, 0);
+    (*m).offset = current.offset;
+}
+
+fn scrolled(y: f64) -> Msg { Msg::Scroll(y) }
+fn query(s: str::String) -> Msg { Msg::Query(move s) }
+fn dragged(signal: Signal) -> Msg {
+    match (move signal) { Signal::Scroll(y) => Msg::Scroll(y), _ => abort(), }
+}
+
+fn archive_title(t: Theme, width: f64, subtitle: bool) -> View<Msg> {
+    let @heading = array::<View<Msg>>();
+    let name = if (width >= 640.0) { "Station archive" } else if (width >= 320.0) { "Archive" } else { "Log" };
+    let font = if (width >= 640.0) { 26 } else { 20 };
+    push(&mut heading, text(name).bold().size(font).into_view());
+    if (subtitle) {
+        let summary = if (width >= 870.0) { "100,000 simulated readings from eight stations" }
+            else { "100,000 simulated readings" };
+        push(&mut heading, text(summary).size(13).foreground(t.secondary).into_view());
+    }
+    column(move heading).width(layout::Length::Fill).spacing(3).into_view()
+}
+
+fn tool(key: i64, label: &[u8], msg: Msg, width: i64,
+    style: fn(&Theme, ButtonStatus) -> Paint) -> View<Msg> {
+    button(label).key(key).on_press(move msg).style(move style).width(width).height(38).into_view()
+}
+
+fn toolbar(m: &Model, t: Theme, s: Sizes) -> View<Msg> {
+    let large = (*m).width >= 640.0;
+    let @items = [archive_title(t, (*m).width, s.title >= 56)];
+    if (large) {
+        let order = if ((*m).descending) { "Newest first" } else { "Oldest first" };
+        push(&mut items, tool(1, order, Msg::Reverse, 122, secondary));
+    }
+    push(&mut items, text_input("ID", &(*m).query[..]).key(2).on_input(query)
+        .width(100).height(38).into_view());
+    let label = if (large) { "Go to ID" } else { "Go" };
+    let w = if (large) { 94 } else { 58 };
+    push(&mut items, tool(3, label, Msg::Jump, w, primary));
+    if ((*m).width >= 780.0) {
+        let mode = if ((*m).dark) { "Light" } else { "Dark" };
+        push(&mut items, tool(4, mode, Msg::Appearance(!(*m).dark), 80, themes::quiet));
+    }
+    row(move items).width(layout::Length::Fill).height(s.title)
+        .align_y(layout::Align::Center).spacing(10).into_view()
+}
+
+fn row_paint(t: &Theme, status: ButtonStatus) -> Paint {
+    let ink = (*t).accent & 0xffffff;
+    let fill = match (status) {
+        ButtonStatus::Hovered => ink | 0x10000000,
+        ButtonStatus::Pressed => ink | 0x20000000,
+        _ => 0,
+    };
+    paint().background(fill).color((*t).foreground)
+}
+
+fn selected_paint(t: &Theme, status: ButtonStatus) -> Paint {
+    let alpha: u32 = match (status) {
+        ButtonStatus::Hovered => 0x30000000,
+        ButtonStatus::Pressed => 0x40000000,
+        _ => 0x20000000,
+    };
+    paint().background(((*t).accent & 0xffffff) | alpha).color((*t).foreground)
+}
+
+fn badge(id: i64, dark: bool) -> View<Msg> {
+    let (label, background, foreground) = match (data::quality(id)) {
+        data::Quality::Normal => ("Normal", 0x1c17a879, if (dark) { 0xff74dfa8 } else { 0xff116447 }),
+        data::Quality::Review => ("Review", 0x22d8940a, if (dark) { 0xffffcb70 } else { 0xff845402 }),
+        data::Quality::Missing => ("Missing", 0x22969db6, if (dark) { 0xffc6cfe8 } else { 0xff515b73 }),
+    };
+    container(text(label).size(12).bold().foreground(foreground as u32).into_view())
+        .align_x(layout::Align::Center).align_y(layout::Align::Center)
+        .fill(background as u32).rounded(12).width(84).height(24).into_view()
+}
+
+fn cell(value: &[u8], pixels: i64, color: u32, width: i64) -> View<Msg> {
+    text(value).size(pixels).foreground(color).width(width).into_view()
+}
+
+// Use the same column order and widths for the heading and every row.
+enum Column { Serial, Station, Recorded, Temperature, Humidity, Quality }
+
+fn columns(width: f64) -> Array<Column> {
+    let @fields = [Column::Serial, Column::Station];
+    if (width >= 690.0) { push(&mut fields, Column::Recorded); }
+    if (width >= 390.0) { push(&mut fields, Column::Temperature); }
+    if (width >= 810.0) { push(&mut fields, Column::Humidity); }
+    if (width >= 510.0) { push(&mut fields, Column::Quality); }
+    move fields
+}
+
+fn field(m: &Model, t: Theme, id: i64, col: Column) -> View<Msg> {
+    let heading = id == 0;
+    let pixels = if (heading) { 12 } else { 14 };
+    let color = if (heading) { t.secondary } else { t.foreground };
+    match (col) {
+        Column::Serial => {
+            let serial = if (heading) { bytes::copy("ID") } else { data::serial(id) };
+            let ink = if (!heading && (*m).selected == id) { t.accent } else { t.secondary };
+            cell(&serial[..], pixels, ink, 82)
+        },
+        Column::Station => {
+            let station = if (heading) { "Station" } else { data::station(id) };
+            text(station).size(pixels).bold().foreground(color).width(layout::Length::Fill).into_view()
+        },
+        Column::Recorded => {
+            let time = if (heading) { bytes::copy("Recorded") } else { data::timestamp(id) };
+            cell(&time[..], pixels, color, 140)
+        },
+        Column::Temperature => {
+            let temp = if (heading) { bytes::copy("Temp (C)") } else { data::temperature(id) };
+            cell(&temp[..], pixels, color, 86)
+        },
+        Column::Humidity => {
+            let humidity = if (heading) { bytes::copy("Humidity") } else { data::relative_humidity(id) };
+            cell(&humidity[..], pixels, color, 96)
+        },
+        Column::Quality => {
+            if (heading) {
+                container(text("Quality").size(pixels).foreground(color).into_view())
+                    .align_x(layout::Align::Center).width(84).into_view()
+            } else { badge(id, (*m).dark) }
+        },
+    }
+}
+
+fn line(m: &Model, t: Theme, id: i64) -> View<Msg> {
+    let @cells = array::<View<Msg>>();
+    for (col in columns((*m).width)) { push(&mut cells, field(m, t, id, col)); }
+    // The heading reserves the width of the scrollbar at its right edge.
+    let right = if (id == 0) { 34.0 } else { 18.0 };
+    let inset = layout::Edges { top: 0.0, bottom: 0.0, left: 18.0, right: right };
+    row(move cells).align_y(layout::Align::Center).spacing(12).padding(inset)
+        .width(layout::Length::Fill).height(layout::Length::Fill).into_view()
+}
+
+fn reading(m: &Model, t: Theme, index: usize, height: i64) -> View<Msg> {
+    let id = data::id_at(index, (*m).descending);
+    let @label = data::serial(id);
+    bytes::append(&mut label, "  ");
+    bytes::append(&mut label, data::station(id));
+    let style = if ((*m).selected == id) { selected_paint } else { row_paint };
+    button(line(m, t, id)).label(&label[..]).on_press(Msg::Select(id)).style(style)
+        .width(layout::Length::Fill).height(height).key(id).padding(0).rounded(0).into_view()
+}
+
+fn footer_label(m: &Model) -> Array<u8> {
+    if ((*m).invalid) {
+        return bytes::copy(if ((*m).width >= 480.0) { "Enter an ID from 1 to 100000" } else { "Invalid ID" });
+    }
+    let r = range(m, 0);
+    if (r.end == 0) { return bytes::copy("No visible rows"); }
+    let first = data::number((r.first + 1) as i64);
+    let last = data::number(r.end as i64);
+    let @out = bytes::copy(if ((*m).width >= 360.0) { "Rows " } else { "" });
+    bytes::append(&mut out, &first[..]);
+    bytes::append(&mut out, " - ");
+    bytes::append(&mut out, &last[..]);
+    if ((*m).selected > 0 && (*m).width >= 640.0) {
+        let id = data::serial((*m).selected);
+        bytes::append(&mut out, "     Selected ");
+        bytes::append(&mut out, &id[..]);
+        bytes::append(&mut out, "  ");
+        bytes::append(&mut out, data::station((*m).selected));
+    }
+    move out
+}
+
+fn footer(m: &Model, t: Theme, s: Sizes) -> View<Msg> {
+    let label = footer_label(m);
+    let ink: u32 = if ((*m).invalid) { if ((*m).dark) { 0xffffb6b6 } else { 0xffb42544 } } else { t.secondary };
+    row([
+        text(&label[..]).size(13).foreground(ink).width(layout::Length::Fill).into_view(),
+        button("First").style(themes::quiet).on_press(Msg::First).width(68).height(34).into_view(),
+        button("Last").style(themes::quiet).on_press(Msg::Last).width(68).height(34).into_view(),
+    ]).padding([0, 18]).spacing(6).height(s.footer).width(layout::Length::Fill)
+        .fill((t.accent & 0xffffff) | 0x07000000).align_y(layout::Align::Center).into_view()
+}
+
+fn body(m: &Model, t: Theme, s: Sizes) -> View<Msg> {
+    let r = range(m, 1);
+    let @rows = array::<View<Msg>>();
+    for (i in r.first..r.end) { push(&mut rows, reading(m, t, i, s.row)); }
+    let content = lists::windowed(r, move rows).into_view();
+    let port = scrollable(move content).offset_y(r.offset).on_scroll(scrolled)
+        .width(layout::Length::Fill).height(layout::Length::Fill).into_view();
+    let bar = scrollbar(r.total, r.offset, s.row as f64).on_action(dragged).into_view();
+    row([move port, move bar]).width(layout::Length::Fill).height(layout::Length::Fill).into_view()
+}
+
+export fn screen(m: &Model) -> View<Msg> {
+    let t = if ((*m).dark) { themes::dark() } else { themes::light() };
+    let s = sizes(m);
+    let header = container(line(m, t, 0)).width(layout::Length::Fill).height(s.heading)
+        .fill((t.accent & 0xffffff) | 0x0c000000).into_view();
+    let table = column([move header, body(m, t, s), footer(m, t, s)])
+        .style(themes::card).clip().rounded(16)
+        .width(layout::Length::Fill).height(layout::Length::Fill).into_view();
+    column([toolbar(m, t, s), move table]).padding(s.margin).spacing(s.gap)
+        .theme(t).fill(t.background).into_view()
+}
+
+export fn app() -> Application<Model, Msg, void> {
+    application(boot, update, screen).title("Station archive").size(960, 700).on_event(observe)
+}

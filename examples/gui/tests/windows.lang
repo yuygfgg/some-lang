@@ -1,0 +1,119 @@
+import /unwrap;
+import /wait as wait;
+import view;
+import view/qt as qt;
+import view/qt/driver as driver;
+import ../score as score;
+
+fn receive(b: &qt::Qt) -> platform::Input {
+    while (true) {
+        match (platform::poll(b)) {
+            Option::Some(event) => { return event.input; },
+            _ => {
+                let ready = wait::event();
+                platform::arm(b, &ready);
+                wait::wait(&ready);
+            },
+        }
+    }
+    abort()
+}
+
+// This offscreen window has no scene. Its state transitions must reach the
+// UI even while a minimized window cannot acknowledge a frame.
+fn states() -> void {
+    let b = qt::backend();
+    let child = spawn(|| with (q = &b) {
+        let first = receive(q);
+        if (first.kind != 1 || first.width != 240.0 || first.height != 120.0) { abort(); }
+        let requests: Array<i32> = [2, 3, 4, 1];
+        for (state in move requests) {
+            platform::request(q, 5000);
+            if (!platform::set_mode(q, 0, state)) { abort(); }
+            while (true) {
+                let e = receive(q);
+                if (e.kind == 26 && e.key == state) { break; }
+                if (e.kind == 12 || e.kind == 13 || e.kind == 14) { abort(); }
+            }
+        }
+        platform::finish(q);
+    });
+    let @spec = platform::window_spec(100, 400);
+    spec.min_width = 240;
+    spec.max_height = 120;
+    platform::serve_window(&b, "Modes", spec);
+    join(move child);
+}
+
+// Wait for the relevant committed frame at each step. Either window
+// can present first after a shared model update.
+fn exercise(step: &mut i64, m: &score::Model, e: &platform::Event) -> void {
+    let input = (*e).input;
+    if (input.kind == 26 && input.window == 41) {
+        match ((*step, window_state(e))) {
+            (5, Option::Some(WindowMode::Fullscreen)) => { *step = 6; },
+            (7, Option::Some(WindowMode::Normal)) => {
+                if (!driver::close()) { abort(); }
+                *step = 8;
+            },
+            _ => {},
+        }
+        return;
+    }
+    if (input.kind != 16) { return; }
+    match (*step) {
+        0 => {
+            if (input.window != 41) { return; }
+            if (!driver::has_window(41, "Scoreboard") || !driver::click_in(41, "Add point")) { abort(); }
+            // The hidden board must not block a frame in the main window.
+            if (!driver::show_window(41, false)) { abort(); }
+        },
+        1 => {
+            if (input.window != 0 || !driver::has_label("1")) { return; }
+            if (!driver::capture("controls.png")) { abort(); }
+            if ((*m).points != 1 || !driver::has_window(0, "Score controls *")
+                || driver::has_window(41, "Scoreboard *") || !driver::show_window(41, true)) { abort(); }
+        },
+        2 => {
+            if (input.window != 41) { return; }
+            if (input.frame < 2 || !driver::has_window(41, "Scoreboard *") || !driver::close_window(41)) { abort(); }
+        },
+        3 => {
+            if (input.window != 0 || !driver::has_button("Show board")) { return; }
+            if ((*m).visible || driver::has_window(41, "Scoreboard *") || !driver::click("Show board")) { abort(); }
+        },
+        4 => {
+            if (input.window != 41) { return; }
+            if (input.frame != 1 || !driver::has_window(41, "Scoreboard *")
+                || !driver::capture_in(41, "board.png") || !driver::click_in(41, "Full screen")) { abort(); }
+        },
+        6 => {
+            if (input.window != 41 || !driver::click_in(41, "Restore")) { return; }
+            if (input.frame < 2) { abort(); }
+        },
+        8 => {
+            if (input.window != 0 || !driver::has_button("Continue")) { return; }
+            if (!(*m).confirming || !driver::click("Continue")) { abort(); }
+        },
+        9 => {
+            if (input.window != 0 || !driver::has_button("Hide board")) { return; }
+            if ((*m).confirming || !driver::close()) { abort(); }
+        },
+        10 => {
+            if (input.window != 0 || !driver::has_button("Discard")) { return; }
+            if (!driver::click("Discard")) { abort(); }
+        },
+        _ => { return; },
+    }
+    *step += 1;
+}
+
+fn main() -> void {
+    states();
+    let backend = qt::backend();
+    let model = score::app().on_event(|m, event| with (step = 0) {
+        exercise(&mut step, m, event);
+        score::observe(m, event)
+    }).run_model(&backend).unwrap();
+    if (!model.done || model.points != 1 || !model.visible) { abort(); }
+}

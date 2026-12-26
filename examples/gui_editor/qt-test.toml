@@ -1,0 +1,15 @@
+manifest_version = 1
+
+[package]
+name = "gui_editor_qt_test"
+kind = "project"
+
+[dependencies.view]
+path = "../../packages/view"
+[dependencies.view_qt_driver]
+path = "../../packages/view/qt/tests"
+
+[project.entries]
+smoke = "tests/smoke.lang"
+files = "tests/files.lang"
+notebook = "tests/notebook.lang"

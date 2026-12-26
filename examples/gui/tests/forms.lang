@@ -1,0 +1,31 @@
+import view;
+import view/qt as qt;
+import view/qt/driver as driver;
+import ../forms as reader;
+import /unwrap;
+
+fn observe(m: &reader::Reader, e: &platform::Event) -> Option<reader::Msg> {
+    let input = (*e).input;
+    if (input.kind == 16) {
+        if (input.frame == 1) {
+            if (driver::slider_value("Page").unwrap() != 2.0 || !driver::has_label("2 / 5")) { abort(); }
+            if (!driver::capture("light.png")) { abort(); }
+            // Change the theme and typeface, then advance one page.
+            if (!driver::key(1, 0) || !driver::key(3, 0) || !driver::key(1, 0) ||
+                !driver::key(1, 0) || !driver::key(1, 0) || !driver::key(3, 0) ||
+                !driver::key(1, 1) || !driver::key(1, 1) || !driver::key(6, 0)) { abort(); }
+        } else if ((*m).dark && (*m).fixed && (*m).page == 3 && driver::has_label("3 / 5")) {
+            if (driver::slider_value("Page").unwrap() != 3.0) { abort(); }
+            if (!driver::capture("dark.png")) { abort(); }
+            if (!driver::close()) { abort(); }
+        }
+    }
+    Option::None
+}
+
+fn main() -> void {
+    let b = qt::backend();
+    let m = application(reader::boot, reader::update, reader::screen)
+        .title("Forms test").size(440, 430).on_event(observe).run_model(&b).unwrap();
+    if (!m.dark || !m.fixed || m.page != 3) { abort(); }
+}

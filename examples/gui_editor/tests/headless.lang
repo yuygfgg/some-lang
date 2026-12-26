@@ -1,0 +1,63 @@
+import /bytes as bytes;
+import /unwrap;
+import view;
+import view/headless as h;
+import ../document as doc;
+import ../editor as editor;
+
+fn verify(scene: &platform::Scene, value: &[u8]) -> void {
+    let @fields = 0;
+    let @preview = false;
+    for (node in &(*scene).nodes[..]) {
+        let n = *node;
+        if (n.role == 3) {
+            let shown = &(*scene).bytes[n.value_offset..n.value_offset + n.value_length];
+            if (!bytes::equal(shown, value)) { abort(); }
+            fields += 1;
+        } else if (n.role == 1 && bytes::equal(&(*scene).bytes[n.offset..n.offset + n.length], value)) {
+            preview = true;
+        }
+    }
+    if (fields != 1 || !preview || len(&(*scene).nodes[..]) > 24) { abort(); }
+}
+
+fn anchor() -> void {
+    let @m = editor::boot();
+    editor::update(&mut m, editor::Msg::Scroll(4999.5 * 46.0));
+    editor::update(&mut m, editor::Msg::Resize(426.0, 620.0));
+    if (m.offset != 4999.5 * 38.0) { abort(); }
+    editor::update(&mut m, editor::Msg::Resize(1000.0, 700.0));
+    editor::update(&mut m, editor::Msg::Select(5008, 5009));
+    editor::update(&mut m, editor::Msg::Resize(426.0, 620.0));
+    if (m.offset != 5007.0 * 38.0) { abort(); }
+    editor::update(&mut m, editor::Msg::Select(5000, 5009));
+    if (m.document.selected != 5008) { abort(); }
+}
+
+fn main() -> void {
+    anchor();
+    // Two rows fit the outline. Jump to the last pair with one wheel event.
+    let @wheel = h::pointer(6, 110.0, 130.0);
+    wheel.input.dy = 9998.0 * 38.0;
+    // A supplementary character crosses the outline's byte limit.
+    let @input = bytes::copy("abcdefghijklmnopqrstuvwx1234");
+    bytes::append(&mut input, &[0xf0, 0x9f, 0x8c, 0x8a]);
+    let replacement = &input[..];
+    let b = h::backend([
+        move wheel,
+        h::pointer(4, 80.0, 166.0), h::pointer(5, 80.0, 166.0),
+        h::pointer(4, 180.0, 570.0), h::pointer(5, 180.0, 570.0),
+        h::key(7, 13, 2), h::commit(replacement),
+        // Retire and remount the edited row.
+        h::pointer(4, 328.0, 87.0), h::pointer(5, 328.0, 87.0),
+        h::pointer(4, 376.0, 87.0), h::pointer(5, 376.0, 87.0),
+    ]);
+    let m = editor::app().size(426, 620).run_model(&b).unwrap();
+    let shown = editor::range(&m);
+    if (m.document.selected != 9999 || shown.first != 9997 || shown.end != 10000 ||
+        !bytes::equal(doc::text(&m.document, 9999), replacement)) { abort(); }
+    let stats = h::stats(&b);
+    if (stats.measured >= 400 || stats.submitted != stats.presented) { abort(); }
+    let scene = h::last_scene(&b);
+    verify(&scene, replacement);
+}

@@ -1,0 +1,48 @@
+import view;
+import /bytes as bytes;
+import /string as str;
+import /unwrap;
+import ../archive as a;
+import ../records as records;
+
+fn expect_window(m: &a::Model, visible: usize) -> void {
+    let screen = a::screen(m);
+    let @rows: usize = 0;
+    for (child in &screen.descendants[..]) {
+        match ((*child).kind) {
+            Kind::Button => { if ((*child).span > 1) { rows += 1; } },
+            _ => {},
+        }
+    }
+    if (rows != visible || screen.root.span > 200) { abort(); }
+}
+
+fn main() -> void {
+    let @m = a::boot();
+    expect_window(&m, 12);
+    a::update(&mut m, a::Msg::Jump);
+    if (m.selected != 80000 || m.offset != 79999.0 * 44.0 || m.invalid) { abort(); }
+    expect_window(&m, 13);
+    let next = m.offset + 8.5;
+    a::update(&mut m, a::Msg::Scroll(next));
+    a::update(&mut m, a::Msg::Reverse);
+    if (!m.descending || m.offset != 20000.0 * 44.0 + 8.5) { abort(); }
+    expect_window(&m, 14);
+    a::update(&mut m, a::Msg::Query(str::from("100001").unwrap()));
+    a::update(&mut m, a::Msg::Jump);
+    if (!m.invalid || m.selected != 80000 || m.offset != 880008.5) { abort(); }
+    a::update(&mut m, a::Msg::Query(str::from("1").unwrap()));
+    a::update(&mut m, a::Msg::Jump);
+    if (m.invalid || m.selected != 1 || m.offset != 4400000.0 - 484.0) { abort(); }
+    expect_window(&m, 12);
+    a::update(&mut m, a::Msg::Viewport(400.0, 390.0, true));
+    a::update(&mut m, a::Msg::Last);
+    if (m.offset != 4400000.0 - 220.0) { abort(); }
+    expect_window(&m, 6);
+    a::update(&mut m, a::Msg::First);
+    if (m.offset != 0.0 || !m.dark) { abort(); }
+
+    let time = records::timestamp(289);
+    let reading = records::temperature(7);
+    if (!bytes::equal(&time[..], "Day 2  00:00") || !bytes::equal(&reading[..], "-")) { abort(); }
+}

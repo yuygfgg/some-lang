@@ -1,0 +1,196 @@
+import /bytes as bytes;
+import /env as env;
+import /string as str;
+import view/qt/dialogs as dialogs;
+import view/qt/media as media;
+import view/platform as p;
+import ./captions as captions;
+
+export enum Mode { Choose, Loading, Playing, Paused, Ended }
+export enum Source { Video, Subtitles }
+
+export struct Player {
+    session: media::Session;
+    path: Array<u8>;
+    picker: Option<(u64, Source)>;
+    cues: Array<captions::Cue>;
+    error: Array<u8>;
+    mode: Mode;
+    position: i64;
+    duration: i64;
+    width: i32;
+    muted: bool;
+    subtitles: bool;
+    pending: bool;
+}
+
+export enum Msg {
+    Browse(Source), Selected(Source, Array<u8>), Cancelled, DialogFailed(Array<u8>),
+    Start, Toggle, Sound, Captions, Seek(i64),
+    Resize(i32),
+    Playback(media::Status, i64, i64),
+    Failed(Array<u8>),
+}
+
+fn choose(p: &mut Player, reason: &[u8]) -> void {
+    let _ = media::close(&mut (*p).session);
+    (*p).mode = Mode::Choose;
+    (*p).pending = false;
+    (*p).error = bytes::copy(reason);
+}
+
+fn open(p: &mut Player, path: Array<u8>) -> void {
+    let @session = media::new();
+    if (!media::open(&mut session, &path[..])) {
+        (*p).error = bytes::copy("Cannot open this video.");
+        return;
+    }
+    (*p).session = move session;
+    (*p).path = move path;
+    (*p).mode = Mode::Loading;
+    (*p).muted = true;
+    (*p).subtitles = true;
+    (*p).position = 0;
+    (*p).duration = 0;
+    (*p).pending = true;
+    clear(&mut (*p).cues);
+    clear(&mut (*p).error);
+}
+
+fn subtitles(p: &mut Player, path: &[u8]) -> void {
+    match (captions::load(path)) {
+        Result::Ok(items) => {
+            (*p).cues = move items;
+            (*p).subtitles = true;
+            clear(&mut (*p).error);
+        },
+        _ => { (*p).error = bytes::copy("Choose a UTF-8 SubRip (.srt) file up to 2 MiB."); },
+    }
+}
+
+fn browse(p: &mut Player, source: Source) -> void {
+    match ((*p).picker) { Option::Some(_) => { return; }, _ => {}, }
+    let title = match (source) {
+        Source::Video => "Open video",
+        Source::Subtitles => "Open SubRip subtitles (.srt)",
+    };
+    let id = dialogs::open_file(0, title);
+    if (id == 0) { (*p).error = bytes::copy("Cannot open the file chooser."); }
+    else { (*p).picker = Option::Some((id, source)); }
+}
+
+export fn boot() -> Player {
+    let args = env::args();
+    let @p = Player {
+        session: media::new(), path: array(), picker: Option::None, cues: array(), error: array(),
+        mode: Mode::Choose, position: 0, duration: 0, width: 960,
+        pending: false, muted: true, subtitles: true,
+    };
+    for (arg in &args[..]) {
+        match (str::validate(&(*arg)[..])) {
+            Result::Err(_) => {
+                p.error = bytes::copy("Use UTF-8 paths for video and subtitles.");
+                return move p;
+            },
+            _ => {},
+        }
+    }
+    if (len(&args[..]) > 0) {
+        open(&mut p, clone(&args[0]));
+        if (p.pending && len(&args[..]) > 1) { subtitles(&mut p, &args[1][..]); }
+    }
+    move p
+}
+
+export fn observe(p: &Player, event: &p::Event) -> Option<Msg> {
+    let input = (*event).input;
+    if (input.kind == 1 || input.kind == 2) { return Option::Some(Msg::Resize(input.width as i32)); }
+    if (input.kind == 7 && input.key == 79 && (input.mods & 31) == 2) {
+        return Option::Some(Msg::Browse(Source::Video));
+    }
+    if (input.kind == 22) {
+        let (id, source) = match ((*p).picker) {
+            Option::Some(request) => request,
+            _ => { return Option::None; },
+        };
+        return match (dialogs::response(id, event)) {
+            Option::Some(dialogs::Response::Selected(path)) => Option::Some(Msg::Selected(source, bytes::copy(path))),
+            Option::Some(dialogs::Response::Cancelled) => Option::Some(Msg::Cancelled),
+            Option::Some(dialogs::Response::Failed(reason)) => Option::Some(Msg::DialogFailed(bytes::copy(reason))),
+            _ => Option::None,
+        };
+    }
+    // Start after the first scene reaches the window, including on slow hosts.
+    if (input.kind == 16 && (*p).pending) { return Option::Some(Msg::Start); }
+    match (media::notice(&(*p).session, event)) {
+        Option::Some(n) => match (n.status) {
+            media::Status::Failed => Option::Some(Msg::Failed(bytes::copy(n.detail))),
+            media::Status::FirstFrame => Option::None,
+            media::Status::Loading => Option::None,
+            _ => Option::Some(Msg::Playback(n.status, n.position_ms, n.duration_ms)),
+        },
+        _ => Option::None,
+    }
+}
+
+fn playback(p: &mut Player, status: media::Status, position: i64, duration: i64) -> void {
+    if (duration > 0) { (*p).duration = duration; }
+    if (position >= 0) { (*p).position = position; }
+    match (status) {
+        media::Status::Playing => { (*p).mode = Mode::Playing; },
+        media::Status::Paused => { (*p).mode = Mode::Paused; },
+        media::Status::Ended => {
+            (*p).mode = Mode::Ended;
+            (*p).position = (*p).duration;
+        },
+        _ => {},
+    }
+}
+
+fn toggle(p: &Player) -> bool {
+    match ((*p).mode) {
+        Mode::Playing => media::pause(&(*p).session),
+        Mode::Ended => media::seek(&(*p).session, 0) && media::play(&(*p).session),
+        Mode::Paused => media::play(&(*p).session),
+        _ => true,
+    }
+}
+
+export fn update(p: &mut Player, msg: Msg) -> void {
+    match (move msg) {
+        Msg::Browse(source) => browse(p, source),
+        Msg::Cancelled => { (*p).picker = Option::None; },
+        Msg::DialogFailed(reason) => {
+            (*p).picker = Option::None;
+            (*p).error = move reason;
+        },
+        Msg::Selected(source, path) => {
+            (*p).picker = Option::None;
+            match (source) {
+                Source::Video => open(p, move path),
+                Source::Subtitles => subtitles(p, &path[..]),
+            }
+        },
+        Msg::Start => {
+            (*p).pending = false;
+            if (!media::play(&(*p).session)) { choose(p, "Cannot start playback."); }
+        },
+        Msg::Toggle => {
+            if (!toggle(&*p)) { choose(p, "Cannot change playback state."); }
+        },
+        Msg::Seek(ms) => {
+            if (media::seek(&(*p).session, ms)) {
+                (*p).position = ms;
+                match ((*p).mode) { Mode::Ended => { (*p).mode = Mode::Paused; }, _ => {}, }
+            }
+        },
+        Msg::Sound => {
+            let muted = !(*p).muted;
+            if (media::mute(&mut (*p).session, muted)) { (*p).muted = muted; }
+        },
+        Msg::Captions => { (*p).subtitles = !(*p).subtitles; },
+        Msg::Resize(width) => { (*p).width = width; },
+        Msg::Playback(status, position, duration) => playback(p, status, position, duration),
+        Msg::Failed(detail) => choose(p, &detail[..]),
+    }
+}

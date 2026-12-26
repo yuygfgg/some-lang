@@ -14,6 +14,20 @@ use program::{capability_rejection as rejected, checked as accepted};
 const RECORD: &str = "struct R { a: i64; b: i64; }\n";
 
 #[test]
+fn a_surviving_loan_does_not_reinitialize_a_dropped_descriptor() {
+    let source = r#"
+        fn main() -> void {
+            let @n = 1;
+            let p = &mut n;
+            if (*p > 0) { drop p; }
+            let _ = *p;
+        }
+    "#;
+    rejected("dropped_reference.lang", source);
+    accepted("live_reference.lang", &source.replace("drop p;", "*p = 2;"));
+}
+
+#[test]
 fn subslices_of_stored_references_borrow_the_underlying_data() {
     let source = r#"
         import /fmt/raw as out;

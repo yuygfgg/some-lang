@@ -1,4 +1,5 @@
 use super::*;
+use crate::types::RefMode;
 
 pub(super) fn deref_type(ty: Type) -> Option<Type> {
     match ty.kind {
@@ -63,8 +64,6 @@ pub(super) struct Expectation<'a> {
     pub value: Option<&'a Type>,
     pub try_ok: Option<&'a Type>,
     pub try_error: Option<&'a Type>,
-    /// A dynamic box exposes its payload only to a borrow.
-    pub borrowed: bool,
 }
 
 impl<'a> From<Option<&'a Type>> for Expectation<'a> {
@@ -264,9 +263,13 @@ impl Elaborator {
                     let effect = discarded_type(value.as_ref(), stmt.span);
                     if let (None, PatternKind::Binding { name, .. }) = (&s.ty, &s.pattern.kind) {
                         let literal = s.init.as_ref().and_then(|e| scope.literal(e));
-                        scope
-                            .locals
-                            .insert(name.clone(), Local { ty: value, literal });
+                        scope.locals.insert(
+                            name.clone(),
+                            Local {
+                                literal,
+                                ..Local::new(value)
+                            },
+                        );
                     } else {
                         self.bind_pattern(&mut s.pattern, hint.or(value), &mut scope)?;
                     }
@@ -402,21 +405,7 @@ impl Elaborator {
             ExprKind::Closure(c) => self.closure_expr(c, s, expected, span),
             ExprKind::Unary(u) if matches!(u.op, UnaryOp::Neg | UnaryOp::Pos | UnaryOp::Not | UnaryOp::BitNot) =>
                 self.unary_operator(e, s, expected),
-            ExprKind::Unary(u) => {
-                let result = self.unary_expr(u, s, expected, span)?;
-                if let Some(ty) = &result {
-                    match u.op {
-                        UnaryOp::Ref | UnaryOp::RefMut => {
-                            self.views.borrow_payload(e, ty, &s.assumptions, &self.registry)?;
-                        }
-                        UnaryOp::Deref if !context.borrowed && matches!(ty.kind, TypeKind::Dyn(_)) => {
-                            return Err(error(span, "borrow the interface payload with `&*owner` or `&mut *owner`"));
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(result)
-            },
+            ExprKind::Unary(_) => self.unary_expr(e, s, expected),
             ExprKind::Binary(_) => self.binary_operator(e, s, expected),
             ExprKind::Call(_) => self.call(e, s, context),
             ExprKind::Field(f) => self.field_expr(f, s),
@@ -427,6 +416,51 @@ impl Elaborator {
             ExprKind::Invalid => Ok(None),
         }?;
         self.finish_expr(e, s, t, expected)
+    }
+
+    /// MIR reborrows exclusive parameters at calls. A dynamic view is a
+    /// tagged value by then, so reborrow its payload before erasing the type.
+    pub(super) fn argument(
+        &mut self,
+        expr: &mut Expr,
+        scope: &mut Scope,
+        hint: Option<&Type>,
+        formal: Option<&Type>,
+        receiver: Option<&Option<Type>>,
+    ) -> Outcome<Option<Type>> {
+        // The declaration controls the calling convention. A value parameter
+        // T still consumes its argument when T is an exclusive view.
+        let reborrow = formal.or(hint).and_then(dynamic::borrow_mode) == Some(RefMode::Exclusive)
+            && crate::frontend::check::place_root_path(expr)
+                .and_then(|(_, name)| scope.locals.get(name))
+                .is_some_and(|local| local.parameter);
+        let actual = match receiver {
+            // Selector lookup already visited the receiver, even if its type
+            // was unknown. Never elaborate that expression twice.
+            Some(ty) => ty.clone(),
+            None => self.expr(expr, scope, hint.filter(|_| !reborrow))?,
+        };
+        if !reborrow {
+            return Ok(actual);
+        }
+        if let Some(owner) = &actual {
+            if dynamic::borrow_mode(owner) == Some(RefMode::Exclusive) {
+                let dest = hint.unwrap_or(owner);
+                *expr = self.views.borrow_payload(
+                    build::take(expr),
+                    owner,
+                    dest,
+                    &scope.assumptions,
+                    &self.registry,
+                )?;
+                return Ok(Some(dest.clone()));
+            }
+            if matches!(owner.kind, TypeKind::Reference { mutable: true, .. }) {
+                let value = build::unary(UnaryOp::Deref, build::take(expr));
+                *expr = build::unary(UnaryOp::RefMut, value);
+            }
+        }
+        self.finish_expr(expr, scope, actual, hint)
     }
 
     fn finish_expr(
@@ -604,6 +638,9 @@ impl Elaborator {
         span: Span,
     ) -> Outcome<Option<Type>> {
         let mut sc = s.clone();
+        for outer in sc.locals.values_mut() {
+            outer.parameter = false;
+        }
         for cap in &mut c.captures {
             let hint = cap.ty.as_ref().map(|t| substitute(t, &s.substitutions));
             let actual = self.expr(&mut cap.init, s, hint.as_ref())?;
@@ -626,7 +663,8 @@ impl Elaborator {
                 p.ty.as_ref()
                     .map(|t| substitute(t, &s.substitutions))
                     .or_else(|| signature.and_then(|(ps, _)| ps.get(i).cloned()));
-            sc.locals.insert(p.name.clone(), Local::new(t.clone()));
+            sc.locals
+                .insert(p.name.clone(), Local::parameter(t.clone()));
             if let Some(t) = t {
                 params.push(t);
             }
@@ -652,38 +690,85 @@ impl Elaborator {
 
     fn unary_expr(
         &mut self,
-        u: &mut UnaryExpr,
+        expr: &mut Expr,
         s: &mut Scope,
         expected: Option<&Type>,
-        span: Span,
     ) -> Outcome<Option<Type>> {
-        let mut operand = &*u.expr;
-        while let ExprKind::Paren(inner) = &operand.kind {
-            operand = inner;
-        }
-        let borrowed_literal = u.op == UnaryOp::Ref && matches!(operand.kind, ExprKind::Array(_));
-        let hint = match u.op {
-            UnaryOp::Ref | UnaryOp::RefMut => expected.and_then(|t| match &t.kind {
-                TypeKind::Reference { target, .. } if !matches!(target.kind, TypeKind::Dyn(_)) => {
-                    Some(&**target)
-                }
-                _ => None,
+        let span = expr.span;
+        let ExprKind::Unary(u) = &mut expr.kind else {
+            unreachable!()
+        };
+        let mut operand = &mut *u.expr;
+        let operand = loop {
+            match &mut operand.kind {
+                ExprKind::Paren(inner) => operand = inner,
+                kind => break kind,
+            }
+        };
+        let borrow = matches!(u.op, UnaryOp::Ref | UnaryOp::RefMut);
+        let borrowed_literal = u.op == UnaryOp::Ref && matches!(operand, ExprKind::Array(_));
+        // Keep the owner's type through `&*owner`. A dynamic payload has no
+        // stand-alone value and must borrow the active variant of its owner.
+        if let (
+            true,
+            ExprKind::Unary(UnaryExpr {
+                op: UnaryOp::Deref,
+                expr: source,
+                ..
             }),
+        ) = (borrow, operand)
+        {
+            let Some(owner) = self.expr(source, s, None)? else {
+                return Ok(None);
+            };
+            let Some(target) = deref_type(owner.clone()) else {
+                return Ok(None);
+            };
+            let dynamic = matches!(target.kind, TypeKind::Dyn(_));
+            let result = reference(u.op == UnaryOp::RefMut, target);
+            if !dynamic {
+                return Ok(Some(result));
+            }
+            let dest = expected
+                .filter(|t| dynamic::borrow_mode(t) == dynamic::borrow_mode(&result))
+                .unwrap_or(&result);
+            *expr = self.views.borrow_payload(
+                build::take(source),
+                &owner,
+                dest,
+                &s.assumptions,
+                &self.registry,
+            )?;
+            return Ok(Some(dest.clone()));
+        }
+        let hint = expected.and_then(|t| match &t.kind {
+            TypeKind::Reference { target, .. }
+                if borrow && !matches!(target.kind, TypeKind::Dyn(_)) =>
+            {
+                Some(&**target)
+            }
             _ => None,
-        };
-        let context = Expectation {
-            value: hint,
-            borrowed: matches!(u.op, UnaryOp::Ref | UnaryOp::RefMut),
-            ..Expectation::default()
-        };
-        let inner = self.expr(&mut u.expr, s, context)?;
+        });
+        let inner = self.expr(&mut u.expr, s, hint)?;
         Ok(match u.op {
             UnaryOp::Ref if borrowed_literal => inner
                 .as_ref()
                 .and_then(element_type)
                 .map(|t| reference(false, ty(TypeKind::Slice(Box::new(t)), span))),
             UnaryOp::Ref | UnaryOp::RefMut => inner.map(|t| reference(u.op == UnaryOp::RefMut, t)),
-            UnaryOp::Deref => inner.and_then(deref_type),
+            UnaryOp::Deref => {
+                let target = inner.and_then(deref_type);
+                if target
+                    .as_ref()
+                    .is_some_and(|ty| matches!(ty.kind, TypeKind::Dyn(_)))
+                {
+                    return Err(error(
+                        span,
+                        "borrow the interface payload with `&*owner` or `&mut *owner`",
+                    ));
+                }
+                target
+            }
             _ => inner,
         })
     }
@@ -742,7 +827,6 @@ impl Elaborator {
             value: hint.as_ref(),
             try_ok: expected,
             try_error: error.as_ref(),
-            ..Expectation::default()
         };
         Ok(self.expr(inner, s, operand)?.and_then(|operand| {
             if is_never(&operand) {

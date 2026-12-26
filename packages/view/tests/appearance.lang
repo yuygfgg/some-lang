@@ -1,0 +1,81 @@
+import view;
+import view/platform as p;
+import view/headless as h;
+import ../core/geometry as g;
+import ../core/tree as t;
+import ../core/scene as s;
+import /unwrap;
+
+fn plain(theme: &Theme, status: ButtonStatus) -> Paint {
+    paint().shadow(0, 0.0, 0.0, 0.0)
+}
+
+fn controls() -> View<i64> {
+    let compact = theme().gap(11).density(0.5).button_radius(4)
+        .shadow_color(0x60334455).monospace(true);
+    let buttons = row([
+        button("A").on_press(1).into_view(),
+        button("B").on_press(2).style(plain).padding(0).rounded(0)
+            .theme(theme().monospace(false)).into_view(),
+    ]).into_view();
+    let captions: View<i64> = row([text("X").into_view(), text("Y").into_view()])
+        .spacing(0).into_view();
+    column([move buttons, move captions]).theme(compact).into_view()
+}
+
+fn check_controls() -> void {
+    let @tree = t::empty();
+    let _ = t::reconcile(&mut tree, controls(), dark_theme()).unwrap();
+    if (tree.nodes[1].spec.spacing != 11.0 || tree.nodes[4].spec.spacing != 0.0) { abort(); }
+    let a = tree.nodes[2].spec;
+    let b = tree.nodes[3].spec;
+    if (a.padding.left != 8.0 || a.padding.top != 4.5 || a.radius != 4.0
+        || b.padding.left != 0.0 || b.padding.top != 0.0 || b.radius != 0.0) { abort(); }
+    let backend = h::backend([]);
+    let viewport = p::rect(0.0, 0.0, 320.0, 120.0);
+    let @labels = g::measure_text(&backend, &mut tree, viewport).unwrap();
+    if ((labels.runs[2].request.flags & 128) == 0 || (labels.runs[3].request.flags & 128) != 0
+        || (labels.runs[5].request.flags & 128) == 0) { abort(); }
+    let frame = g::arrange(&mut tree, &mut labels, 1, viewport, 0);
+    let scene = s::record_scene(&mut tree, &frame, &labels, s::status(), viewport, 0xffffffff);
+    if (len(&scene.nodes[..]) != 4) { abort(); }
+    let first = scene.nodes[0].rect;
+    if (scene.nodes[1].rect.x != first.x + first.w + 11.0) { abort(); }
+    let @shadows = 0;
+    for (i in 0..len(&scene.commands[..])) {
+        let c = scene.commands[i];
+        if (c.op == 12) {
+            let shadow = scene.commands[i + 1];
+            let kernel = scene.effects[c.offset];
+            if (kernel.radius != 9.0 || kernel.length < 2 || shadow.op != 1 || shadow.color != 0x60334455
+                || shadow.rect.y != first.y + 2.0 || scene.commands[i + 2].op != 13) { abort(); }
+            shadows += 1;
+        }
+    }
+    if (shadows != 1) { abort(); }
+}
+
+fn boot() -> i64 { 0 }
+fn update(m: &mut i64, n: i64) -> void { *m = n; }
+fn screen(m: &i64) -> View<i64> {
+    let options = carousel_options().interval_ms(100).transition(Transition::Slide);
+    carousel(options, [
+        button("A").on_press(1).key(1).into_view(),
+        button("B").on_press(2).key(2).into_view(),
+    ]).theme(light_theme()).width(160).height(60).into_view()
+}
+
+fn main() -> void {
+    check_controls();
+    let @prefs = p::event(15);
+    prefs.input.mods = 64;
+    let @press = h::pointer(4, 10.0, 10.0);
+    press.input.time_ms = 101;
+    let @up = h::pointer(5, 10.0, 10.0);
+    up.input.time_ms = 102;
+    let b = h::backend([move prefs, move press, move up]);
+    let value = application(boot, update, screen).window_theme(dark_theme())
+        .size(160, 60).run_model(&b).unwrap();
+    // The system preference skips the slide even under complete local themes.
+    if (value != 2) { abort(); }
+}

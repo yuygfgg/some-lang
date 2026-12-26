@@ -1,0 +1,95 @@
+import view;
+import view/platform as p;
+import view/headless as h;
+import ../core/surface as ui;
+import ../core/input as input;
+import ../core/actions as a;
+import /wait as wait;
+import /unwrap;
+
+fn receive(backend: &h::Headless) -> p::Event {
+    while (true) {
+        match (p::poll(backend)) {
+            Option::Some(event) => { return move event; },
+            _ => {
+                let ready = wait::event();
+                p::arm(backend, &ready);
+                wait::wait(&ready);
+            },
+        }
+    }
+    abort()
+}
+
+enum Step { Presented(u64), Down(u64), Up(u64), Replace, Submit }
+
+fn test(b: &h::Headless) -> void {
+    let @s = ui::surface(light_theme());
+    let ready = receive(b);
+    if (ready.input.kind != 1) { abort(); }
+    s.viewport = p::rect(0.0, 0.0, ready.input.width, ready.input.height);
+    let @bindings = ui::rebuild(&mut s, button("Go").on_press(7).key(7).into_view()).unwrap();
+    let first = s.tree.nodes[0].id;
+    ui::submit(b, &mut s).unwrap();
+    ui::present(&mut s, 99);
+    if (s.displayed.number != 0 || s.submitted != 1) { abort(); }
+    let script = [
+        // The first frame cannot receive input until it reaches the screen.
+        Step::Down(1), Step::Presented(1),
+        // Frame one remains valid while the pressed frame is in flight.
+        Step::Down(1), Step::Submit, Step::Up(1), Step::Presented(2),
+        // Ignore stale presses and cancel a press when its owner disappears.
+        Step::Down(1), Step::Down(2), Step::Replace, Step::Up(2),
+        Step::Submit, Step::Submit, Step::Presented(3),
+    ];
+    let @presses = 0;
+    for (step in move script) {
+        let event = match (step) {
+            Step::Presented(number) => {
+                let event = receive(b);
+                if (event.input.kind != 16 || event.input.frame != number) { abort(); }
+                move event
+            },
+            Step::Submit => {
+                ui::submit(b, &mut s).unwrap();
+                continue;
+            },
+            Step::Replace => {
+                if (s.capture != first) { abort(); }
+                let _ = ui::rebuild(&mut s, button("New").on_press(9).key(9).into_view()).unwrap();
+                if (s.capture != 0 || s.tree.nodes[0].id == first) { abort(); }
+                continue;
+            },
+            Step::Down(n) => pointer(4, n),
+            Step::Up(n) => pointer(5, n),
+        };
+        let stale = event.input.frame != s.displayed.number;
+        let signals = input::dispatch(b, &mut s, &event);
+        if (event.input.kind == 4 && stale && s.capture != 0) { abort(); }
+        for (activation in move signals) {
+            if (activation.id != first || event.input.frame != 1 || event.input.kind != 5) { abort(); }
+            match (a::dispatch(&mut bindings[..], 0, move activation.signal)) {
+                Option::Some(7) => { presses += 1; }, _ => abort(),
+            }
+        }
+    }
+    if (presses != 1 || s.displayed.number != 3 || h::stats(b).submitted != 3) { abort(); }
+    // A replacement cannot inherit keyboard focus from a retired button.
+    if (s.status.focus != 0) { abort(); }
+}
+
+fn pointer(kind: i32, n: u64) -> p::Event {
+    let @e = h::pointer(kind, 50.0, 80.0);
+    e.input.frame = n;
+    move e
+}
+
+fn main() -> void {
+    let b = h::backend([]);
+    let child = spawn(|| with (backend = &b) {
+        test(backend);
+        p::finish(backend);
+    });
+    p::serve(&b, "Input", 400, 200);
+    join(move child);
+}

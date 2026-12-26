@@ -452,6 +452,337 @@ fn main() -> void { if (run(0) != 0 || run(4) != 4) { abort(); } }
 }
 
 #[test]
+fn a_dynamic_write_keeps_the_callback_on_its_table() {
+    let source = r#"
+struct Row { actions: Array<fn() -> i64>; }
+fn empty() -> Row { Row { actions: [] } }
+fn index() -> usize { 0 }
+fn once() -> fn() -> i64 { || with (n = boxed(7)) unbox(move n) }
+fn add(table: &mut Array<fn() -> i64>) -> void { push(table, once()); }
+fn actions() -> Array<fn() -> i64> { [once()] }
+fn invoke(rows: Array<Row>) -> i64 {
+    let @sum = 0;
+    for (row in move rows) {
+        for (@f in move row.actions) { sum += f(); }
+    }
+    sum
+}
+fn main() -> void {
+    let @rows = [empty(), empty()];
+    EDIT
+    if (invoke(move rows) != 7) { abort(); }
+}
+"#;
+    for edit in [
+        "push(&mut rows[index()].actions, once());",
+        "add(&mut rows[index()].actions);",
+        "let row = &mut rows[index()]; add(&mut (*row).actions);",
+        "rows[index()].actions = actions();",
+        "rows[index()] = Row { actions: actions() };",
+    ] {
+        let case = source.replace("EDIT", edit);
+        program::run("write_callback.lang", &case);
+        program::capability_rejection(
+            "repeat_callback.lang",
+            &case.replace("sum += f();", "sum += f(); sum += f();"),
+        );
+    }
+    let loan = source.replace(
+        "EDIT",
+        "let @n = 7; push(&mut rows[index()].actions, || with(p = &n) *p);",
+    );
+    program::run("live_callback.lang", &loan);
+    program::capability_rejection(
+        "invalidate_callback.lang",
+        &loan.replace("if (invoke(", "n = 8; if (invoke("),
+    );
+}
+
+#[test]
+fn another_row_cannot_restore_a_consumed_capture() {
+    let source = r#"
+struct Row { actions: Array<fn() -> i64>; }
+fn empty() -> Row { Row { actions: [] } }
+fn once() -> fn() -> i64 { || with (n = boxed(7)) unbox(move n) }
+fn main() -> void {
+    let @rows = [empty(), empty()];
+    let @f = once();
+    USE
+    push(&mut rows[0].actions, move f);
+    OTHER
+    for (row in move rows) {
+        for (@action in move row.actions) { let _ = action(); }
+    }
+}
+"#;
+    for other in [
+        "",
+        "push(&mut rows[1].actions, once());",
+        "push(&mut rows[1].actions, || 2);",
+    ] {
+        let case = source.replace("OTHER", other);
+        program::run("fresh_table.lang", &case.replace("USE", ""));
+        program::capability_rejection("spent_table.lang", &case.replace("USE", "let _ = f();"));
+    }
+}
+
+#[test]
+fn a_replaced_callback_reaches_both_indexed_and_erased_reads() {
+    let source = r#"
+struct Row { left: Array<fn() -> i64>; right: Array<fn() -> i64>; }
+fn index() -> usize { 0 }
+fn assign(p: &mut Array<fn() -> i64>, f: fn() -> i64) -> void { *p = [move f]; }
+fn set(p: &mut Array<fn() -> i64>, f: fn() -> i64) -> void { (*p)[0] = move f; }
+fn add(p: &mut Array<fn() -> i64>, f: fn() -> i64) -> void { push(p, move f); }
+fn main() -> void {
+    let @rows = [Row { left: [|| 1], right: [|| 2] }, Row { left: [|| 3], right: [|| 4] }];
+    let @f: fn() -> i64 = || with (n = boxed(7)) unbox(move n);
+    USE
+    EDIT
+    let @total = 0;
+    for (row in move rows) {
+        for (@action in move row.left) { total += action(); }
+    }
+    if (total != EXPECTED) { abort(); }
+}
+"#;
+    for (edit, expected) in [
+        ("rows[index()].left[0] = move f;", "10"),
+        ("assign(&mut rows[index()].left, move f);", "10"),
+        ("set(&mut rows[index()].left, move f);", "10"),
+        ("add(&mut rows[index()].left, move f);", "11"),
+    ] {
+        let case = source.replace("EDIT", edit).replace("EXPECTED", expected);
+        program::run("update_table.lang", &case.replace("USE", ""));
+        program::capability_rejection("spent_action.lang", &case.replace("USE", "let _ = f();"));
+    }
+}
+
+#[test]
+fn nested_indices_and_reborrows_preserve_the_callback_path() {
+    let source = r#"
+struct Row { actions: Array<fn() -> i64>; }
+struct Page { nested: Row; tables: Array<Row>; }
+fn page() -> Page { Page { nested: Row { actions: [] }, tables: [Row { actions: [|| 1] }] } }
+fn index() -> usize { 0 }
+fn add(p: &mut Array<fn() -> i64>, f: fn() -> i64) -> void { push(p, move f); }
+fn main() -> void {
+    let @pages = [page(), page()];
+    let @f: fn() -> i64 = || with (n = boxed(7)) unbox(move n);
+    USE
+    EDIT
+    let @total = 0;
+    for (page in move pages) {
+        for (@a in move page.nested.actions) { total += a(); }
+        for (row in move page.tables) {
+            for (@a in move row.actions) { total += a(); }
+        }
+    }
+    if (total != 9) { abort(); }
+}
+"#;
+    for edit in [
+        "let row = &mut pages[index()].nested; push(&mut (*row).actions, move f);",
+        "add(&mut pages[index()].tables[index()].actions, move f);",
+    ] {
+        let case = source.replace("EDIT", edit);
+        program::run("nested_table.lang", &case.replace("USE", ""));
+        program::capability_rejection("spent_nested.lang", &case.replace("USE", "let _ = f();"));
+    }
+}
+
+#[test]
+fn an_indexed_grant_starts_at_the_resolved_array() {
+    let source = r#"
+struct Row { actions: Array<fn() -> i64>; }
+struct Page { rows: Array<Row>; }
+fn row() -> Row { Row { actions: [|| 1] } }
+fn index() -> usize { 0 }
+fn sum(pages: Array<Page>) -> i64 {
+    let @total = 0;
+    for (page in move pages) {
+        for (row in move page.rows) {
+            for (@f in move row.actions) { total += f(); }
+        }
+    }
+    total
+}
+fn main() -> void {
+    let @pages = [Page { rows: [ROW] }, Page { rows: [ROW] }];
+    let @f: fn() -> i64 = || with (n = boxed(7)) unbox(move n);
+    USE
+    EDIT
+    if (sum(move pages) != 9) { abort(); }
+}
+"#;
+    for (row, edit) in [
+        (
+            "row()",
+            "let r = &mut pages[0].rows[index()]; push(&mut (*r).actions, move f);",
+        ),
+        (
+            "row()",
+            "let p = &mut pages[0].rows; push(&mut (*p)[index()].actions, move f);",
+        ),
+        (
+            "Row { actions: [|| 1] }",
+            "let r = &mut pages[0].rows[0]; push(&mut (*r).actions, move f);",
+        ),
+    ] {
+        let case = source.replace("ROW", row).replace("EDIT", edit);
+        program::run("append_action.lang", &case.replace("USE", ""));
+        program::capability_rejection("append_spent.lang", &case.replace("USE", "let _ = f();"));
+    }
+}
+
+#[test]
+fn a_field_grant_keeps_its_path_after_the_parent_reference_ends() {
+    let source = r#"
+struct Row { actions: Array<fn() -> i64>; }
+struct Pair { first: Row; second: Row; }
+fn row() -> Row { Row { actions: [|| 1] } }
+fn index() -> usize { 0 }
+fn add(p: &mut Array<fn() -> i64>, f: fn() -> i64) -> void { push(p, move f); }
+fn relay(p: &mut Array<fn() -> i64>) -> &mut Array<fn() -> i64> { move p }
+fn run(first: bool) -> void {
+    let @pairs = [Pair { first: row(), second: row() }, Pair { first: row(), second: row() }];
+    let @f: fn() -> i64 = || with (n = boxed(7)) unbox(move n);
+    USE
+    let current = if (first) { &mut pairs[index()].first } else { &mut pairs[index()].second };
+    let table = &mut (*current).actions;
+    EDIT
+    let @total = 0;
+    for (pair in move pairs) {
+        for (@a in move pair.first.actions) { total += a(); }
+        for (@a in move pair.second.actions) { total += a(); }
+    }
+    if (total != 11) { abort(); }
+}
+fn main() -> void { run(true); run(false); }
+"#;
+    for edit in [
+        "push(move table, move f);",
+        "add(move table, move f);",
+        "let p = relay(move table); add(move p, move f);",
+    ] {
+        let case = source.replace("EDIT", edit);
+        program::run("held_table.lang", &case.replace("USE", ""));
+        program::capability_rejection("held_spent.lang", &case.replace("USE", "let _ = f();"));
+        let twice = case.replace("USE", "").replace("a();", "a(); let _ = a();");
+        program::capability_rejection("held_twice.lang", &twice);
+    }
+}
+
+#[test]
+fn a_nested_callback_update_accepts_a_fresh_callback_and_rejects_a_spent_one() {
+    let source = r#"
+struct Row { left: Array<fn() -> i64>; right: Array<fn() -> i64>; }
+struct Outer { nested: Row; }
+fn outer() -> Outer {
+    Outer { nested: Row { left: [|| 1], right: [|| 2] } }
+}
+fn index() -> usize { 0 }
+fn once() -> fn() -> i64 { || with (n = boxed(7)) unbox(move n) }
+fn invoke(items: Array<Outer>) -> i64 {
+    let @total = 0;
+    for (item in move items) {
+        for (@action in move item.nested.left) { total += action(); }
+    }
+    total
+}
+fn main() -> void {
+    let @items = [outer(), outer()];
+    let @f: fn() -> i64 = once();
+    USE
+    let row = &mut items[index()];
+    push(&mut (*row).nested.left, move f);
+    if (invoke(move items) != 9) { abort(); }
+}
+"#;
+    program::run("nested_append.lang", &source.replace("USE", ""));
+    program::capability_rejection("nested_spent.lang", &source.replace("USE", "let _ = f();"));
+}
+
+#[test]
+fn an_unresolved_inner_index_cannot_hide_a_consumed_callback() {
+    let source = r#"
+struct Row { actions: Array<fn() -> i64>; }
+fn row() -> Row { Row { actions: [|| 1] } }
+fn index() -> usize { 0 }
+fn add(p: &mut Array<fn() -> i64>, f: fn() -> i64) -> void { push(p, move f); }
+fn sum(groups: Array<Array<Row>>) -> i64 {
+    let @total = 0;
+    for (group in move groups) {
+        for (row in move group) {
+            for (@f in move row.actions) { total += f(); }
+        }
+    }
+    total
+}
+fn main() -> void {
+    let @groups = [[row()], [row()]];
+    let @f: fn() -> i64 = || with (n = boxed(7)) unbox(move n);
+    let _ = f();
+    let rows = &mut groups[index()];
+    let row = &mut (*rows)[index()];
+    EDIT
+    let _ = sum(move groups);
+}
+"#;
+    for edit in [
+        "push(&mut (*row).actions, move f);",
+        "let table = &mut (*row).actions; add(move table, move f);",
+    ] {
+        program::capability_rejection("lost_index.lang", &source.replace("EDIT", edit));
+    }
+}
+
+#[test]
+fn a_box_capture_does_not_inherit_another_callbacks_loan() {
+    use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
+
+    let source = r#"
+struct Row { emit: fn() -> i64; }
+fn main() -> void {
+    let @n = 7;
+    let @rows = [
+        Row { emit: || with (x = boxed(3)) unbox(move x) },
+        Row { emit: || with (p = &n) *p },
+    ];
+    let @sum = 0;
+    for (@row in move rows) { sum += row.emit(); }
+    n = sum;
+    if (n != 10) { abort(); }
+}
+"#;
+    program::run("consumed_rows.lang", source);
+    let suffix = source.replace(
+        "let @sum = 0;",
+        "let @first = remove(&mut rows, 0); let @sum = first.emit(); n = 8;",
+    );
+    let boxed_reference = r#"
+fn main() -> void {
+    let @n = 7;
+    let @get: fn() -> &i64 = || with (p = boxed(&n)) unbox(move p);
+    let result = get();
+    n = 8;
+    if (*result != 7) { abort(); }
+}
+"#;
+    for invalid in [suffix.as_str(), boxed_reference] {
+        let errors = program::capability_rejection("still_borrowed.lang", invalid);
+        let write = invalid.find("n = 8;").unwrap();
+        assert!(
+            errors.iter().any(|d| {
+                d.code == DiagnosticCode::Capability(CapabilityCode::ConflictingBorrow)
+                    && d.primary.start as usize == write
+            }),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
 fn an_empty_callable_array_has_no_live_capture_beyond_its_layout() {
     use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
 
@@ -655,4 +986,403 @@ fn main() -> void { out::write_i64(test([once(1), once(2)], 1)); }
     ] {
         program::capability_rejection("replace_handler.lang", &reusable.replace("BODY", body));
     }
+}
+
+#[test]
+fn ordinary_member_updates_keep_the_other_fields_live() {
+    let source = r#"
+struct Row { count: i64; emit: fn() -> i64; }
+fn increment(count: &mut i64) -> void { *count += 1; }
+fn index() -> usize { 0 }
+fn main() -> void {
+    let @n = 7;
+    let @rows = [Row { count: 0, emit: || with (p = &n) *p },
+        Row { count: 1, emit: || with (x = boxed(3)) unbox(move x) }];
+    for (row in &mut rows[..]) { (*row).count += 1; }
+    increment(&mut rows[index()].count);
+    WRITE
+    let @sum = 0;
+    for (@row in move rows) { sum += row.emit() + row.count; }
+    if (sum != 14) { abort(); }
+}
+"#;
+    let valid = source.replace("WRITE", "");
+    program::run("member_counts.lang", &valid);
+    program::capability_rejection("borrowed_count.lang", &source.replace("WRITE", "n = 8;"));
+    program::capability_rejection(
+        "spent_sibling.lang",
+        &valid.replace("row.emit() +", "row.emit() + row.emit() +"),
+    );
+}
+
+#[test]
+fn a_direct_helper_can_update_data_and_call_an_indexed_rows_callbacks() {
+    let source = r#"
+struct Row { n: i64; actions: Array<fn() -> i64>; }
+fn update(row: &mut Row) -> void { (*row).n += (*row).actions[0](); }
+fn visit(rows: &mut Array<Row>) -> void {
+    LOOP
+}
+fn main() -> void {
+    let @n = 7;
+    let @rows = [Row { n: 1, actions: [|| with (p = &n) *p] }, Row { n: 2, actions: [|| 9] }];
+    visit(&mut rows);
+    WRITE
+    if (rows[0].n != 8 || rows[1].n != 11 || rows[0].actions[0]() != 7) { abort(); }
+}
+"#;
+    for body in [
+        "for (r in &mut (*rows)[..]) { update(move r); }",
+        "for (i in 0..len(&(*rows)[..])) { update(&mut rows[i]); }",
+    ] {
+        let case = source.replace("LOOP", body);
+        let valid = case.replace("WRITE", "");
+        program::run("row_helper.lang", &valid);
+        program::capability_rejection("row_helper_loan.lang", &case.replace("WRITE", "n = 8;"));
+        let once = valid.replace("|| 9", "|| with (x = boxed(9)) unbox(move x)");
+        program::capability_rejection(
+            "row_helper_twice.lang",
+            &once.replace(
+                "+= (*row).actions[0]()",
+                "+= (*row).actions[0]() + (*row).actions[0]()",
+            ),
+        );
+    }
+}
+
+#[test]
+fn a_cursor_can_lend_an_owned_queue_next_to_an_erased_callback() {
+    let source = r#"
+import /collections as c;
+struct Event { data: Array<u8>; }
+struct Row<T> { disabled: bool; keys: c::Deque<Event>; emit: fn() -> T; }
+fn pop<T>(rows: &mut Array<Row<T>>) -> Option<Event> {
+    for (row in &mut (*rows)[..]) {
+        if (!(*row).disabled && !c::deque_is_empty(&(*row).keys)) {
+            return c::deque_pop_front(&mut (*row).keys);
+        }
+    }
+    Option::None
+}
+fn main() -> void {
+    let @n = 7;
+    let @rows = [Row { disabled: false, keys: c::deque_from([Event { data: [42] }]),
+        emit: || with (p = &n) *p }];
+    match (pop(&mut rows)) {
+        Option::Some(event) => { if (event.data[0] != 42) { abort(); } },
+        Option::None => abort(),
+    }
+    WRITE
+    if (!c::deque_is_empty(&rows[0].keys) || rows[0].emit() != 7) { abort(); }
+}
+"#;
+    program::run("event_queue.lang", &source.replace("WRITE", ""));
+    program::capability_rejection("lender.lang", &source.replace("WRITE", "n = 3;"));
+}
+
+#[test]
+fn a_borrowed_cursor_and_an_index_leave_a_sibling_empty_table_intact() {
+    let source = r#"
+import /collections as c;
+struct Row { count: i64; queue: c::Deque<i64>; actions: Array<fn() -> i64>; }
+struct Table { rows: Array<Row>; }
+fn apply(actions: &mut [fn() -> i64]) -> i64 {
+    if (len(&*actions) == 0) { return 0; }
+    actions[0]()
+}
+fn change(t: &mut Table, i: usize) -> void {
+    for (row in &mut (*t).rows[..]) {
+        (*row).count += 1;
+        let _ = c::deque_pop_front(&mut (*row).queue);
+    }
+    c::deque_push_back(&mut (*t).rows[i].queue, 2);
+    EDIT
+}
+fn main() -> void {
+    let @t = Table { rows: [Row { count: 1, queue: c::deque_from([1]), actions: array() }] };
+    change(&mut t, 0);
+    let @row = remove(&mut t.rows, 0);
+    if (apply(&mut row.actions[..]) != EXPECTED) { abort(); }
+}
+"#;
+    program::run(
+        "empty_actions.lang",
+        &source.replace("EDIT", "").replace("EXPECTED", "0"),
+    );
+    let filled = source
+        .replace(
+            "EDIT",
+            "push(&mut (*t).rows[i].actions, || with (p = boxed(7)) unbox(move p));",
+        )
+        .replace("EXPECTED", "7");
+    program::run("filled_actions.lang", &filled);
+    program::capability_rejection(
+        "spent_action.lang",
+        &filled.replace("actions[0]()", "let _ = actions[0](); actions[0]()"),
+    );
+}
+
+#[test]
+fn nested_callback_selection_keeps_the_table_and_capture_path() {
+    let source = r#"
+struct Row { left: Array<fn() -> i64>; right: Array<fn(i64) -> i64>; }
+struct Table { rows: Array<Row>; }
+fn visit(t: &mut Table) -> void {}
+fn index() -> usize { 0 }
+fn first(rows: &mut [Row]) -> i64 {
+    for (r in move rows) { return (*r).left[0](); }
+    0
+}
+fn main() -> void {
+    let @table = Table { rows: [Row {
+        left: [|| with (x = boxed(7)) unbox(move x)], right: [|x| x * 2],
+    }] };
+    visit(&mut table);
+    if (table.rows[index()].right[0](3) != 6) { abort(); }
+    if (CALL != 7) { abort(); }
+}
+"#;
+    for call in [
+        "table.rows[0].left[index()]()",
+        "table.rows[index()].left[0]()",
+        "first(&mut table.rows[..])",
+    ] {
+        program::run("nested_action.lang", &source.replace("CALL", call));
+        program::capability_rejection(
+            "repeat_action.lang",
+            &source.replace("CALL", &format!("{call} + {call}")),
+        );
+    }
+}
+
+#[test]
+fn a_cursor_update_preserves_the_join_obligation_on_each_row() {
+    let source = r#"
+struct Row { count: i64; task: Task<i64>; }
+fn main() -> void {
+    let @value = 7;
+    let @rows = [Row { count: 0, task: spawn(|| with (p = &value) *p) },
+        Row { count: 1, task: spawn(|| 5) }];
+    for (row in &mut rows[..]) { (*row).count += 1; }
+    WRITE
+    for (row in move rows) { let _ = join(move row.task); }
+}
+"#;
+    let valid = source.replace("WRITE", "");
+    program::run("row_tasks.lang", &valid);
+    program::capability_rejection("lender.lang", &source.replace("WRITE", "value = 3;"));
+    program::capability_rejection(
+        "unjoined.lang",
+        &valid.replace("let _ = join(move row.task);", ""),
+    );
+}
+
+#[test]
+fn an_exclusive_iterator_can_call_but_not_replace_member_callbacks() {
+    let source = r#"
+import /fmt/raw as out;
+struct Row { read: fn() -> i64; }
+fn visit(rows: &mut [Row]) -> i64 {
+    let @sum = 0;
+    for (row in move rows) { sum += (*row).read(); }
+    sum
+}
+fn main() -> void {
+    let @rows = [Row { read: || with (n = 1) { n += 1; n } }, Row { read: || 7 }];
+    out::write_i64(visit(&mut rows[..]));
+    out::write_i64(visit(&mut rows[..]));
+}
+"#;
+    assert_eq!(program::run("visit.lang", source), b"910");
+    let replace = source.replace("sum +=", "(*row).read = || 0; sum +=");
+    program::capability_rejection("replace.lang", &replace);
+    let once = source.replace("n = 1) { n += 1; n }", "n = boxed(1)) unbox(move n)");
+    program::capability_rejection("once.lang", &once);
+}
+
+#[test]
+fn a_capture_free_alternative_does_not_vacate_other_callbacks() {
+    let source = r#"
+import /fmt/raw as out;
+struct Item { read: fn() -> i64; }
+fn item(enabled: bool) -> Item {
+    if (!enabled) { return Item { read: || 0 }; }
+    Item { read: || with (n = 1) { n += 1; n } }
+}
+fn main() -> void {
+    for (i in 0..2) {
+        let @v = item(i == 1);
+        out::write_i64(v.read());
+    }
+}
+"#;
+    assert_eq!(program::run("alternative.lang", source), b"02");
+    let once = source.replace("n = 1) { n += 1; n }", "n = boxed(1)) unbox(move n)");
+    assert_eq!(program::run("alternative_once.lang", &once), b"01");
+    let twice = once.replace("out::write_i64", "let _ = v.read(); out::write_i64");
+    program::capability_rejection("alternative_twice.lang", &twice);
+}
+
+#[test]
+fn an_erased_index_keeps_the_containing_array_and_callback_field() {
+    let source = r#"
+import /fmt/raw as out;
+struct Binding { emit: fn() -> i64; }
+struct View { bindings: Array<Binding>; }
+fn table(rows: Array<View>) -> View {
+    let @bindings = array::<Binding>();
+    for (row in move rows) {
+        for (b in move row.bindings) { push(&mut bindings, move b); }
+    }
+    View { bindings: move bindings }
+}
+fn main() -> void {
+    let @rows = array::<View>();
+    for (i in 0..8) {
+        push(&mut rows, View { bindings: [Binding { emit: || with (n = i) n }] });
+    }
+    let @list = table(move rows);
+    out::write_i64(list.bindings[2].emit());
+}
+"#;
+    assert_eq!(program::run("indexed_field.lang", source), b"2");
+}
+
+#[test]
+fn a_copy_of_a_plain_record_does_not_copy_its_sibling_closure() {
+    let source = r#"
+struct Paint { radius: f64; }
+struct Settings { paint: Paint; }
+struct View { config: Settings; emit: fn() -> i64; }
+fn configure(v: &mut View) -> &mut Settings { &mut (*v).config }
+fn radius(@p: Paint, n: f64) -> Paint { p.radius = n; p }
+fn rounded(@v: View) -> View {
+    let c = configure(&mut v);
+    (*c).paint = radius((*c).paint, 1.0);
+    move v
+}
+fn main() -> void {
+    let @v = rounded(View { config: Settings { paint: Paint { radius: 0.0 } },
+        emit: || with (data = [4]) data[0] });
+    if (v.emit() != 4 || v.config.paint.radius != 1.0) { abort(); }
+}
+"#;
+    assert_eq!(program::run("record_projection.lang", source), b"");
+    let invalid = source.replace(
+        "let c = configure",
+        "let duplicate = v.emit; let c = configure",
+    );
+    program::capability_rejection("closure_projection.lang", &invalid);
+}
+
+#[test]
+fn a_selected_closure_recovers_the_signature_of_its_own_captures() {
+    let source = r#"
+enum Signal { Input(Array<u8>), Scroll(f64) }
+struct Binding<M> { emit: fn(usize, Signal) -> Option<M>; }
+fn edit<M>(f: fn(Array<u8>) -> M) -> Binding<M> {
+    Binding { emit: |i, signal| with (send = move f) {
+        match (move signal) {
+            Signal::Input(value) => Option::Some(send(move value)),
+            _ => Option::None,
+        }
+    } }
+}
+fn scroll<M>(f: fn(f64) -> M) -> Binding<M> {
+    Binding { emit: |i, signal| with (send = move f) {
+        match (move signal) {
+            Signal::Scroll(offset) => Option::Some(send(offset)),
+            _ => Option::None,
+        }
+    } }
+}
+fn dispatch<M>(items: &mut [Binding<M>], index: usize, signal: Signal) -> Option<M> {
+    items[index].emit(index, move signal)
+}
+fn input(x: Array<u8>) -> i64 { len(&x[..]) as i64 }
+fn offset(x: f64) -> i64 { x as i64 }
+fn main() -> void {
+    let @items = [edit(input), scroll(offset)];
+    for (i in 0..2) {
+        match (dispatch(&mut items[..], 0, Signal::Input([65]))) { Option::Some(1) => {}, _ => abort(), }
+        match (dispatch(&mut items[..], 1, Signal::Scroll(5.0))) { Option::Some(5) => {}, _ => abort(), }
+    }
+}
+"#;
+    assert_eq!(program::run("mixed_capture_types.lang", source), b"");
+}
+
+#[test]
+fn a_different_signature_does_not_limit_composition_depth() {
+    let source = r#"
+fn all(a: fn() -> bool, b: fn() -> bool, c: fn() -> bool, d: fn() -> bool) -> fn() -> bool {
+    || with (x = move a, y = move b, z = move c, t = move d) x() && y() && z() && t()
+}
+fn wrap(f: fn() -> i64) -> fn() -> i64 { || with (next = move f) next() }
+fn main() -> void {
+    let @flags = all(|| true, || true, || true, || true);
+    if (!flags()) { abort(); }
+    let @f = wrap(wrap(wrap(|| with (n = 5) n + 2)));
+    if (f() != 7 || f() != 7) { abort(); }
+}
+"#;
+    program::run("unrelated_callbacks.lang", source);
+}
+
+#[test]
+fn an_erased_array_callback_keeps_its_innermost_resources() {
+    use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
+    let source = r#"
+fn combine(a: fn() -> i64, b: fn() -> i64, c: fn() -> i64, d: fn() -> i64) -> fn() -> i64 {
+    || with (x = move a, y = move b, z = move c, t = move d) x() + y() + z() + t()
+}
+struct Row { emit: fn() -> i64; }
+fn wrap(row: Row) -> Row { Row { emit: || with (rows = [move row]) rows[0].emit() } }
+fn main() -> void {
+    WIDE
+    SETUP
+    let @row = wrap(wrap(Row { emit: CALLBACK }));
+    FINISH
+}
+"#;
+    // With no construction of the wide alternative, the callback has
+    // enough depth to run the inner task.
+    let deep = source
+        .replace("WIDE", "")
+        .replace("SETUP", "let job = spawn(|| 7);")
+        .replace("CALLBACK", "|| with (j = move job) join(move j)")
+        .replace("FINISH", "if (row.emit() != 7) { abort(); }");
+    program::run("nested_member.lang", &deep);
+    // Force a union with four branches. Its last represented slot must
+    // retain the obligations of any deeper capture.
+    let source = source.replace(
+        "WIDE",
+        "let wide = combine(|| 1, || 2, || 3, || 4); drop wide;",
+    );
+    let make = |setup, callback, finish| {
+        source
+            .replace("SETUP", setup)
+            .replace("CALLBACK", callback)
+            .replace("FINISH", finish)
+    };
+    let task = make(
+        "let job = spawn(|| 7);",
+        "|| with (j = move job) join(move j)",
+        "drop row;",
+    );
+    let borrow = make("let @n = 0;", "|| with (p = &mut n) *p", "n = 7; drop row;");
+    for (program, code) in [
+        (task, CapabilityCode::UnjoinedTask),
+        (borrow, CapabilityCode::ConflictingBorrow),
+    ] {
+        let errors = program::capability_rejection("captured_member.lang", &program);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.code == DiagnosticCode::Capability(code)),
+            "{errors:?}"
+        );
+    }
+    let restored = make("let @n = 0;", "|| with (p = &mut n) *p", "drop row; n = 7;");
+    program::run("restored_member.lang", &restored);
 }

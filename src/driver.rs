@@ -17,7 +17,7 @@ use std::path::Path;
 
 use crate::analysis::limits::{AnalysisLimits, LimitKind};
 use crate::analysis::prepare::{
-    prepare_body_layout, PrepareError, PreparedBodyShapeTable, RoleAllocator,
+    prepare_body_layout, reachable_closures, PrepareError, PreparedBodyShapeTable, RoleAllocator,
 };
 use crate::analysis::solver::{analyze_program_with_constants, AnalysisFailure, ProgramAnalysis};
 use crate::analysis::specialization::{
@@ -64,20 +64,15 @@ pub const EXIT_USAGE_IO_RESOURCE_LIMIT: i32 = 2;
 pub const EXIT_SOURCE_ABORT: i32 = 3;
 pub const EXIT_INTERNAL_DEFECT: i32 = 4;
 
-/// The finite instruction budget installed by the `run` subcommand.
-///
-/// The library still accepts explicit [`ExecutionLimits`], including
-/// `unlimited`; the CLI uses this default so accidental nontermination is a
-/// structured incomplete result rather than an unbounded process. The value is
-/// far above the current example corpus (`row_pipeline` uses about 9k points)
-/// while keeping a runaway run bounded in an unoptimized build.
+/// The finite budget for `run` when the caller omits `--instruction-limit`.
+/// Library callers can also use [`ExecutionLimits::unlimited`].
 pub const DEFAULT_CLI_INSTRUCTION_LIMIT: u64 = 500_000;
 
 pub const USAGE: &str = concat!(
     "usage: some-lang check [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang check [file.lean | --std | --proofs] [--std-root DIR]\n",
     "       some-lang proof init|add|list|show [file.lang] [project options]\n",
-    "       some-lang run [file] [--interpreter rust|lean] [--no-run-checks] [--c-shim file.c] [-I dir] [-L dir] [-l lib] [-- args...]\n",
+    "       some-lang run [file] [--interpreter rust|lean] [--instruction-limit N] [--no-run-checks] [--c-shim file.c] [-I dir] [-L dir] [-l lib] [-- args...]\n",
     "       some-lang build [file] [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang dump expanded|mir|schema|analysis [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang --help\n",
@@ -85,6 +80,7 @@ pub const USAGE: &str = concat!(
     "       project options: [--manifest-path FILE] [--entry NAME] [--package-root DIR]\n",
     "       use --std-root DIR to select a standard library root\n",
     "       use --meta-checks to validate ownership at runtime during source expansion\n",
+    "       use --instruction-limit N to set a positive instruction budget for run (default 500000)\n",
     "       use --no-run-checks to skip runtime ownership validation in the target program\n",
 );
 
@@ -320,8 +316,8 @@ pub struct AnalysisReport {
 ///
 /// ```compile_fail
 /// use some_lang::{driver::CheckedProgram, ids::BodyId};
-/// fn replace_captures(checked: &CheckedProgram, body: BodyId) {
-///     checked.program.definitions.set_closure_capture_types(body, Vec::new());
+/// fn replace_captures(checked: &CheckedProgram, body: BodyId, sig: some_lang::ids::SignatureId) {
+///     checked.program.definitions.set_closure_shape(body, sig, Vec::new());
 /// }
 /// ```
 #[derive(Debug)]
@@ -965,15 +961,32 @@ fn analyze_entry(
         .map(|body| (body.id, body.clone()))
         .collect();
     let mut types = program.types.clone();
-    let analysis = match analyze_program_with_constants(
-        body_id,
-        &bodies,
-        &mut prepared,
-        &mut types,
-        &program.definitions,
-        &program.constants,
-        limits,
+    let solve = |prepared: &mut PreparedBodyShapeTable, types: &mut TypeInterner| {
+        analyze_program_with_constants(
+            body_id,
+            &bodies,
+            prepared,
+            types,
+            &program.definitions,
+            &program.constants,
+            limits,
+        )
+    };
+    let mut result = solve(&mut prepared, &mut types);
+    if matches!(
+        result,
+        Err(AnalysisFailure::Preparation {
+            error: PrepareError::UnresolvedCapture,
+            ..
+        })
     ) {
+        // A layout hint could not be proved for this instantiation. Discard
+        // the entire tentative analysis and retry with open type parameters.
+        prepared = prepare_layouts(program, &specializations, false)?;
+        types = program.types.clone();
+        result = solve(&mut prepared, &mut types);
+    }
+    let analysis = match result {
         Ok(analysis) => analysis,
         Err(AnalysisFailure::Unsupported(unsupported)) => {
             let span = bodies
@@ -1326,6 +1339,14 @@ pub(crate) fn prepare_program(
     program: &CompiledProgram,
     specializations: &SpecializationTable,
 ) -> Result<PreparedBodyShapeTable, Vec<Diagnostic>> {
+    prepare_layouts(program, specializations, true)
+}
+
+fn prepare_layouts(
+    program: &CompiledProgram,
+    specializations: &SpecializationTable,
+    narrow: bool,
+) -> Result<PreparedBodyShapeTable, Vec<Diagnostic>> {
     let mut allocator = RoleAllocator::new();
     let mut prepared = PreparedBodyShapeTable::new();
     for (id, binding, declaration) in program.foreign_functions() {
@@ -1343,6 +1364,17 @@ pub(crate) fn prepare_program(
     let bodies: BTreeMap<BodyId, &TypedBody> =
         program.bodies.iter().map(|body| (body.id, body)).collect();
     let proofs = crate::mir::symbolic::ProofSession::default();
+    let cleanup = program
+        .definitions
+        .destructors()
+        .map(|(_, def)| program.body_of[&def]);
+    let closures = reachable_closures(
+        &bodies,
+        &program.types,
+        &program.definitions,
+        narrow,
+        specializations.iter().map(|(id, _)| id).chain(cleanup),
+    );
     // Keep a layout for every imported body. Only run optional index
     // queries for reachable specializations. A foreign callback can enter
     // a body outside the ordinary call graph, so include all bodies then.
@@ -1359,6 +1391,7 @@ pub(crate) fn prepare_program(
             Some(&program.constants),
             &mut allocator,
             refine.then_some(&proofs),
+            closures.clone(),
         ) {
             Ok(shape) => {
                 prepared.insert(shape);
@@ -1367,6 +1400,7 @@ pub(crate) fn prepare_program(
                 let (code, message) = match error {
                     PrepareError::IdOverflow { .. }
                     | PrepareError::InlineArrayTooLarge { .. }
+                    | PrepareError::UnresolvedCapture
                     | PrepareError::EnvironmentTooLarge => (
                         DiagnosticCode::ResourceLimit(ResourceLimitCode::Preparation),
                         error.to_string(),
@@ -2090,7 +2124,7 @@ impl<'a> SomeLangDriver<'a> {
             Command::Check => CliOutcome::success(Vec::new()),
             Command::Run if matches!(invocation.interpreter, cli::Interpreter::Lean) => {
                 use crate::lean::RunError;
-                match crate::lean::execute(&checked, DEFAULT_CLI_INSTRUCTION_LIMIT) {
+                match crate::lean::execute(&checked, invocation.instruction_limit) {
                     Ok(()) => CliOutcome::success(Vec::new()),
                     Err(RunError::Stalled(span)) => execution_stalled(span, Vec::new()),
                     Err(RunError::Aborted(span, reason)) => CliOutcome {
@@ -2124,7 +2158,7 @@ impl<'a> SomeLangDriver<'a> {
             }
             Command::Run => execution_outcome(execute_checked_with_location(
                 &checked,
-                ExecutionLimits::with_instruction_limit(DEFAULT_CLI_INSTRUCTION_LIMIT),
+                ExecutionLimits::with_instruction_limit(invocation.instruction_limit),
                 &invocation.link,
                 Execution::Run {
                     args: program_args.unwrap_or_default(),
@@ -2624,6 +2658,12 @@ mod tests {
         let parse = |args: &[&str]| cli::Invocation::parse(args);
         let defaults = parse(&["run"]).unwrap().unwrap();
         assert!(!defaults.meta_checks && defaults.run_checks);
+        assert_eq!(defaults.instruction_limit, DEFAULT_CLI_INSTRUCTION_LIMIT);
+        let longer = parse(&["run", "--instruction-limit", "2000000"])
+            .unwrap()
+            .unwrap();
+        assert!(longer.run_checks);
+        assert_eq!(longer.instruction_limit, 2_000_000);
         let both = parse(&["run", "--meta-checks"]).unwrap().unwrap();
         assert!(both.meta_checks && both.run_checks);
         let neither = parse(&["run", "--no-run-checks"]).unwrap().unwrap();

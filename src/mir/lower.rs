@@ -140,7 +140,6 @@ fn lower_selected(
     let mut signature_of = BTreeMap::new();
     let mut body_of = BTreeMap::new();
     let mut body_signatures = BTreeMap::new();
-    let mut next_body = 0_u32;
     let mut next_cleanup_set = 0_u32;
     let mut saved_assignments = Vec::new();
     let mut plan = Vec::new();
@@ -204,7 +203,6 @@ fn lower_selected(
         );
 
         let body_id = definitions.body_id(value.def_id);
-        next_body = next_body.saturating_add(1);
         signature_of.insert(value.def_id, signature_id);
         body_of.insert(value.def_id, body_id);
         body_signatures.insert(body_id, signature_id);
@@ -213,6 +211,10 @@ fn lower_selected(
         }
     }
 
+    let mut closure_ids = ClosureIds {
+        next: body_of.len() as u32,
+        adapters: BTreeMap::new(),
+    };
     let mut scope = ScopeStack::new(definitions);
     for (index, signature_id, body_id) in plan {
         let item = &file.items[index];
@@ -250,7 +252,7 @@ fn lower_selected(
             types,
             constants,
             signatures,
-            &mut next_body,
+            &mut closure_ids,
             &mut next_cleanup_set,
             &mut saved_assignments,
             &mut scope,
@@ -704,7 +706,7 @@ pub(crate) struct LoweringContext<'a, 'd> {
     pub(crate) reference_write_prefixes: BTreeSet<Place>,
     pub(crate) next_request_key: u32,
     pub(crate) next_call_site: u32,
-    pub(crate) next_body: &'a mut u32,
+    closure_ids: &'a mut ClosureIds,
     pub(crate) next_cleanup_set: &'a mut u32,
     saved_assignments: &'a mut Vec<crate::mir::draft::SavedAssignment>,
     /// The declared yielded type of the generator body being lowered.
@@ -789,7 +791,7 @@ fn lower_body(
     types: &mut TypeInterner,
     constants: &mut ConstantPool,
     signatures: &mut SignatureTable,
-    next_body: &mut u32,
+    closure_ids: &mut ClosureIds,
     next_cleanup_set: &mut u32,
     saved_assignments: &mut Vec<crate::mir::draft::SavedAssignment>,
     scope: &mut ScopeStack,
@@ -900,7 +902,7 @@ fn lower_body(
         reference_write_prefixes: BTreeSet::new(),
         next_request_key: 0,
         next_call_site: 0,
-        next_body,
+        closure_ids,
         next_cleanup_set,
         saved_assignments,
         generator_yielded,
@@ -1017,6 +1019,20 @@ fn lower_body(
     })
 }
 
+/// Closure bodies follow the declared functions in the program's ID space.
+struct ClosureIds {
+    next: u32,
+    adapters: BTreeMap<DefId, BodyId>,
+}
+
+impl ClosureIds {
+    fn fresh(&mut self) -> BodyId {
+        let id = BodyId::from_u32(self.next);
+        self.next = self.next.saturating_add(1);
+        id
+    }
+}
+
 struct ClosureChild {
     body: DraftBody,
     children: Vec<ClosureChild>,
@@ -1048,7 +1064,7 @@ fn lower_closure_body<'d>(
     types: &mut TypeInterner,
     constants: &mut ConstantPool,
     signatures: &mut SignatureTable,
-    next_body: &mut u32,
+    closure_ids: &mut ClosureIds,
     next_cleanup_set: &mut u32,
     saved_assignments: &mut Vec<crate::mir::draft::SavedAssignment>,
     scope: &mut ScopeStack,
@@ -1199,7 +1215,7 @@ fn lower_closure_body<'d>(
         reference_write_prefixes: BTreeSet::new(),
         next_request_key: *request_cursor,
         next_call_site: 0,
-        next_body,
+        closure_ids,
         next_cleanup_set,
         saved_assignments,
         generator_yielded: None,
@@ -1363,7 +1379,7 @@ impl ClosureChild {
 
         let mut body = self.body;
         body.signature = signature_id;
-        definitions.set_closure_capture_types(body.id, capture_types);
+        definitions.set_closure_shape(body.id, signature_id, capture_types);
         let requests = BodyRequests {
             body: body.id,
             inference: solved.clone(),
@@ -3400,12 +3416,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         })
     }
 
-    /// Lower a named top-level function used as a callable value.
-    ///
-    /// The runtime represents callable values as closure environments. A named
-    /// function has no captured state, so this synthesizes an empty
-    /// environment plus a closure body that forwards its parameters to the
-    /// named function with an ordinary direct call.
     fn expected_parameter_vacancies(&mut self, expected: &TypeTerm) -> Option<Vec<bool>> {
         if let Some(vacancies) = self.resolved_parameter_vacancies(expected) {
             return Some(vacancies);
@@ -3471,6 +3481,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         }
     }
 
+    /// Construct a callable for a named top-level function.
     fn lower_function_item(
         &mut self,
         def_id: crate::ids::DefId,
@@ -3573,8 +3584,68 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 ExpectedSource::Contextual,
             );
         }
-        let body_id = BodyId::from_u32(*self.next_body);
-        *self.next_body = self.next_body.saturating_add(1);
+        let body_id = self.function_item_adapter(
+            &value,
+            target_body,
+            &parameter_terms,
+            &result_ty,
+            type_argument_terms,
+            span,
+        );
+        let function_ty = TypeTerm::Function {
+            parameters: parameter_terms,
+            result: Box::new(result_ty.clone()),
+            vacancies: value
+                .params
+                .iter()
+                .map(|parameter| parameter.vacant)
+                .collect(),
+        };
+        let (local, destination) = self.new_temp(function_ty.clone(), span);
+        self.builder.emit_concrete(
+            span,
+            OperationKind::Construct {
+                kind: AggregateKind::ClosureEnvironment { body: body_id },
+                fields: Vec::new(),
+                destination,
+            },
+        );
+        self.inference.closure_result(body_id, result_ty);
+        self.inference.equalize(
+            function_ty.clone(),
+            expected,
+            span,
+            ExpectedSource::Contextual,
+        );
+        Value {
+            operand: Operand::Local(local),
+            ty: function_ty,
+        }
+    }
+
+    /// Each use constructs a new callable. Share its empty forwarding body
+    /// only when neither the target nor its enclosing scope supplies type arguments.
+    fn function_item_adapter(
+        &mut self,
+        value: &ValueDef,
+        target_body: BodyId,
+        parameter_terms: &[TypeTerm],
+        result_ty: &TypeTerm,
+        type_argument_terms: Vec<TypeTerm>,
+        span: Span,
+    ) -> BodyId {
+        let shared = value.generics.is_empty() && self.generic_scope.is_empty();
+        if shared {
+            if let Some(&body) = self.closure_ids.adapters.get(&value.def_id) {
+                return body;
+            }
+        }
+        let body_id = self.closure_ids.fresh();
+        // Shared code belongs to the definition. Each construction keeps its use span.
+        let span = if shared { value.span } else { span };
+        self.definitions.set_closure_copyable(body_id, true);
+        self.definitions
+            .set_closure_mutates_environment(body_id, false);
 
         let environment_ty = TypeTerm::Internal(InternalType::CallableEnvironment);
         let mut builder = DraftBuilder::new(body_id, SignatureId::from_u32(0), BodyKind::Closure);
@@ -3587,7 +3658,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             BindingMutability::Immutable,
         ));
         let mut parameter_locals = Vec::with_capacity(value.params.len());
-        for term in &parameter_terms {
+        for term in parameter_terms {
             let ty = term.clone();
             let local = builder.alloc_local(LocalDecl::new(
                 ty,
@@ -3633,8 +3704,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             .collect();
         let point = builder.current_terminator_point();
         let continuation = builder.alloc_block(span);
-        let site = CallSiteId::from_u32(self.next_call_site);
-        self.next_call_site = self.next_call_site.saturating_add(1);
+        let site = CallSiteId::from_u32(0);
         let type_arguments = if type_argument_terms.is_empty() {
             Vec::new()
         } else {
@@ -3664,7 +3734,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             sites: BTreeMap::new(),
             call_type_args,
             diagnostics: Vec::new(),
-            parameters: parameter_terms.clone(),
+            parameters: parameter_terms.to_vec(),
             result: result_ty.clone(),
             captures: Vec::new(),
             vacant_params: value
@@ -3675,42 +3745,10 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             definition: value.def_id,
             span,
         });
-        let function_ty = TypeTerm::Function {
-            parameters: parameter_terms,
-            result: Box::new(result_ty.clone()),
-            vacancies: value
-                .params
-                .iter()
-                .map(|parameter| parameter.vacant)
-                .collect(),
-        };
-        let (local, destination) = self.new_temp(function_ty.clone(), span);
-        self.builder.emit_concrete(
-            span,
-            OperationKind::Construct {
-                kind: AggregateKind::ClosureEnvironment { body: body_id },
-                fields: Vec::new(),
-                destination,
-            },
-        );
-        let closure_copyable = true;
-        self.definitions
-            .set_closure_copyable(body_id, closure_copyable);
-        self.definitions
-            .set_closure_capture_types(body_id, Vec::new());
-        self.definitions
-            .set_closure_mutates_environment(body_id, false);
-        self.inference.closure_result(body_id, result_ty.clone());
-        self.inference.equalize(
-            function_ty.clone(),
-            expected,
-            span,
-            ExpectedSource::Contextual,
-        );
-        Value {
-            operand: Operand::Local(local),
-            ty: function_ty,
+        if shared {
+            self.closure_ids.adapters.insert(value.def_id, body_id);
         }
+        body_id
     }
 
     // ------------------------------------------------------------------
@@ -4386,8 +4424,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             .collect();
         let generic_scope = self.generic_scope.clone();
 
-        let body_id = BodyId::from_u32(*self.next_body);
-        *self.next_body = self.next_body.saturating_add(1);
+        let body_id = self.closure_ids.fresh();
         let child = lower_closure_body(
             body_id,
             self.inference,
@@ -4404,7 +4441,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             self.types,
             self.constants,
             self.signatures,
-            self.next_body,
+            self.closure_ids,
             self.next_cleanup_set,
             self.saved_assignments,
             self.scope,

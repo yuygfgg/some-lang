@@ -55,6 +55,14 @@ The [runtime](../src/native/rt.h) uses immutable layout descriptors for
 operations such as copying a closure, cleaning up a frame and ordering
 destructors across a group of locals.
 
+The compiler marks a layout as trivial when all its inline components
+can be copied and discarded without visiting a loan, owner or destructor.
+The check covers every variant of an enum. References still affect
+destruction order when runtime loan tracking is off. The runtime can
+skip trivial children during cleanup. It still checks initialization
+when a destructor requires a complete receiver. See the
+[partial initialization tests](../tests/native_partial_init.rs).
+
 The [internal calling convention](../src/native/emit/signature.rs) passes
 scalar arguments and results in registers where possible. A numeric leaf
 function can receive a slice as a pointer and length. A view that can escape
@@ -312,6 +320,19 @@ its continuation. Loops and recursive calls can still revisit a point.
 Arguments with different possible lenders or callable implementations keep
 separate call mappings.
 
+When a named function becomes a value, [lowering](../src/mir/lower.rs)
+constructs an empty environment at the use site. All uses of the same
+function share one forwarding body when both the function and the
+enclosing scope have no type parameters. Generic uses keep separate
+signatures. The [lowering tests](../tests/closures_lowering.rs) check
+the body IDs and the source locations of the individual constructions.
+
+The [capture layout](../src/analysis/prepare/captures.rs) follows reachable
+constructors and calls. It places compatible closure bodies in the same
+layout. A caller with unknown type arguments keeps all possible choices.
+Before a generic body uses a narrower layout, the checker verifies that
+the concrete arguments belong to the set used to prepare that layout.
+
 At a spawn the solver enters the child once for each distinct input context.
 The context records that the child owns its closure environment. This makes
 final capture cleanup part of the child's exit. A handle carries a reference
@@ -329,6 +350,15 @@ checks that an owned cursor visits each index once and consumes its item.
 Only the false edge of that cursor's length test can discharge the remaining
 sequence. A `break` to the same exit still owns the unvisited suffix.
 
+When the array has separate element slots, each slice descriptor carries
+its origin into the callee context. Two live results of the same slicing
+function can share a loan role and have different origins. Copying or
+moving the descriptor preserves its origin. The outer offset applies once.
+An index into a nested array starts at that array's own origin.
+An unknown outer index can select several rows. The checker retains
+the lenders from the selected field of each possible row. See the
+[nested array tests](../tests/native_nested_arrays.rs).
+
 An empty array satisfies every condition on all its members. The checker can
 therefore keep a guarantee about initialized captures across a loop that
 appends functions. It checks possible implementations separately to determine
@@ -341,11 +371,57 @@ level. See the [callable](../tests/callable_families.rs),
 [variant](../tests/analysis_member_variants.rs), and
 [recursive tree](../tests/fixtures/generator_callables/recursive.lang) tests.
 
+The checker also tracks empty arrays by member path. For example, each
+record in a row can have an empty array of callbacks. An owned cursor
+passes that guarantee to its current item. Replacing one record through
+an unknown index invalidates the guarantee for every possible destination.
+An unrelated field keeps its own guarantee. The [static view test](../packages/view/tests/static.lang)
+combines labels without creating a callable.
+
+An exclusive cursor borrows a row before the loop selects a field. The
+checker follows that borrow through local bindings. A direct helper can
+take the same row when its body proves that it only accesses fields.
+Editing the [window's input queue](../packages/view/core/desktop.lang) preserves
+the other fields, including any callbacks and pending tasks. A helper
+that moves an element out of a borrowed array must restore that same
+position before returning. See the [restoration tests](../tests/analysis_member_restore.rs).
+
+An exclusive reference returned by a field accessor has two roles.
+`Targets` identifies the field for later projections. `Suspends` keeps
+the original argument borrowed until the returned reference and its
+reborrows expire. For example, a [builder](../packages/view/core/builder.lang)
+can append a filter through a reference to its settings. The caller
+cannot modify a sibling field during the borrow. See the
+[returned field tests](../tests/analysis_returned_fields.rs).
+
+Nested callback dispatch follows the selected array and the remaining
+field and index steps. Two closures can use one capture position for
+different types. The selected closure's concrete capture type determines
+whether that position can hold a loan. A scalar read through a captured
+reference must be valid for every possible lender. See the
+[closure tests](../tests/analysis_closure_shapes.rs).
+
 [Point histories](../src/analysis/point_states.rs) store changes within a
-block. A block entry can also share a common immutable base with other
-entries in its context. A scalar transfer uses only the facts for its
-operands when they are independent. Moves and writes that may affect loans
-or dependencies use the full state. [Analysis measurements](../tests/analysis_measurements.rs)
+block. A block entry can share an immutable base with other entries in
+its context. Several partitions can share one change while retaining
+their own guards. Consecutive guarantees of the same kind use one run
+of role IDs. A [suspended caller](../src/analysis/context.rs) uses the
+same encoding when it reduces storage. A return restores the caller's
+full set of guarantees.
+
+A [local transfer](../src/analysis/point_states/local.rs) uses the facts
+for its operands and their inline fields when the values are independent.
+The ordinary transfer rule checks the selected state. Consecutive steps
+can reuse the same dependency index until a dependency changes. The
+index includes every partition. A drop or replacement can retire a loan
+outside the selected slots if any path lacks a live marker or a holder.
+In that case cleanup keeps all possible loan facts. An access through
+a reference or an index uses the full state. A terminator takes the
+current working copy. The block
+history can reconstruct that state on a later visit. A jump forwards
+the state without scanning its facts. A branch reads one condition per
+partition. The solver accounts for additional copies, joins and cleanup
+of an exhausted cursor. [Analysis measurements](../tests/analysis_measurements.rs)
 check deterministic results and [limit tests](../tests/resource_limits.rs)
 exercise both explicit budgets and the defaults.
 
@@ -405,6 +481,13 @@ to the caller's coordinates. If several starts are possible, a move or
 drop records each possible vacancy. A write can restore an element only
 at a definite position. If the set exceeds its limit, the checker treats
 the start as unknown.
+
+An exclusive parent can delegate two separate fields of an indexed
+record. For example, a function can take `&rows[i].text[..]` and
+`&mut rows[i].selection` together. The checker compares the field paths
+even when the indices can coincide. A prefix overlaps every field below
+it. The proof stops at a stored reference. The parent stays suspended
+while its child grants are active.
 
 A slice needs a stable source address even when the slice is empty.
 An empty slice grants no access to elements. Its address requirement

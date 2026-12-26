@@ -1,0 +1,15 @@
+manifest_version = 1
+
+[package]
+name = "gui_carousel"
+kind = "project"
+
+[dependencies.view]
+path = "../../packages/view"
+
+[project]
+default = "gallery"
+
+[project.entries]
+gallery = "main.lang"
+effects = "effects.lang"

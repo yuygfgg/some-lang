@@ -55,6 +55,39 @@ export fn rename(src: &[u8], dst: &[u8]) -> Result<void, io::IoError> {
     status(unsafe { c::some_fs_rename(src, dst) })
 }
 
+// The file owns the descriptor. The replacement owns the temporary name
+// until commit moves that name to the destination.
+struct Replacement { raw: c::Replacement; }
+drop(temp: &mut Replacement) { unsafe { c::some_fs_release((*temp).raw); } }
+
+fn replace(path: &[u8], data: &[u8], expected: Option<&[u8]>) -> Result<bool, io::IoError> {
+    let (checked, before) = match (expected) {
+        Option::Some(bytes) => (true, bytes),
+        Option::None => (false, ""),
+    };
+    let stage = unsafe { c::some_fs_stage(path, checked) };
+    status(stage.status)?;
+    if (stage.status != 0) { return Result::Ok(false); }
+    let temp = Replacement { raw: stage.handle };
+    let file = io::acquire(|slot: io::FdSlot| with (fd = stage.fd) unsafe { io::some_fd_store(slot, fd); })?;
+    io::write_all(io::descriptor(&file), data)?;
+    status(unsafe { c::some_fs_set_permissions(temp.raw, io::raw_fd(&file)) })?;
+    io::sync_all(&file)?;
+    io::close(move file)?;
+    let code = unsafe { c::some_fs_commit(temp.raw, before) };
+    status(code)?;
+    Result::Ok(code == 0)
+}
+
+export fn write_atomic(path: &[u8], data: &[u8]) -> Result<void, io::IoError> {
+    let _ = replace(path, data, Option::None)?;
+    Result::Ok(())
+}
+
+export fn write_atomic_if_unchanged(path: &[u8], expected: &[u8], data: &[u8]) -> Result<bool, io::IoError> {
+    replace(path, data, Option::Some(expected))
+}
+
 export fn copy(src: &[u8], dst: &[u8], buffer: &mut [u8]) -> Result<usize, io::IoError> {
     if (len(&*buffer) == 0) { return Result::Err(io::IoError::EmptyBuffer); }
     let source = io::open_read(src)?;

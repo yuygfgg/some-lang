@@ -1,0 +1,15 @@
+manifest_version = 1
+
+[package]
+name = "gui_lists_tests"
+kind = "project"
+
+[dependencies.view]
+path = "../../packages/view"
+
+[project]
+default = "headless"
+
+[project.entries]
+model = "tests/model.lang"
+headless = "tests/headless.lang"

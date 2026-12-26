@@ -9,6 +9,62 @@ use some_lang::diagnostic::DiagnosticCode;
 use some_lang::driver::check_main;
 
 #[test]
+fn scalar_cleanup_preserves_the_full_transfer_of_reborrowed_literal_loans() {
+    use some_lang::analysis::{transfer_operation, CheckedStep};
+    use some_lang::driver::analyze_main;
+    use some_lang::ids::ProgramPoint;
+    use some_lang::mir::{CleanupReason, OperationKind};
+
+    for action in ["", "n = 2;", "if (n > 0) { let pair = (n, true); }"] {
+        let compiled = compile(
+            "drop_with_reborrow.lang",
+            &format!(
+                r#"
+            fn consume(text: &[u8], @n: i64) -> void {{ {action} }}
+            fn forward(text: &[u8]) -> void {{ consume(&text[..], 1); }}
+            fn main() -> void {{ forward("ab"); }}
+            "#
+            ),
+        );
+        let id = program::body_id(&compiled, "consume");
+        let body = compiled.bodies.iter().find(|b| b.id == id).unwrap();
+        let report = analyze_main(&compiled, &AnalysisLimits::default()).unwrap();
+        let shape = &report.bodies_prepared.get(id).unwrap().shape;
+        let (_, context) = report
+            .analysis
+            .contexts
+            .iter()
+            .find(|(_, data)| data.key().body == id)
+            .unwrap();
+
+        // The reborrow outlives a return, a replacement or a scope exit.
+        let point = *context
+            .nodes
+            .keys()
+            .find(|&&p| {
+                matches!(
+                    body.operation_at(p).map(|op| &op.kind),
+                    Some(
+                        OperationKind::Drop {
+                            reason: CleanupReason::Return,
+                            ..
+                        } | OperationKind::Store { .. }
+                            | OperationKind::Cleanup { .. }
+                    )
+                )
+            })
+            .unwrap();
+        let CheckedStep::Continue { successor, .. } =
+            transfer_operation(shape, body, point, &context.nodes[&point])
+        else {
+            panic!("expected normal cleanup");
+        };
+        let next = ProgramPoint::new(point.block, point.operation + 1);
+        assert_eq!(context.nodes[&next], successor);
+    }
+}
+
+#[test]
 fn owned_arguments_preserve_active_variant_fields_and_callable_storage() {
     accepts(
         "owned_argument.lang",
@@ -695,4 +751,134 @@ fn container_moves_keep_a_proven_common_variant_without_payload_facts() {
         }
     "#;
     assert_eq!(program::run("uniform_enum.lang", source), b"------x");
+}
+
+#[test]
+fn an_indexed_field_grant_can_replace_an_owned_record() {
+    let source = r#"
+import /mem as mem;
+struct Editor { pos: usize; value: Array<u8>; }
+struct State { editor: Editor; }
+struct Row { state: State; }
+struct Tree { nodes: Array<Row>; }
+fn initial(n: u8) -> State { State { editor: Editor { pos: 1, value: [n] } } }
+fn reset(e: &mut Editor) -> void { (*e).pos = 0; }
+fn swap(rows: &mut [Row], i: usize) -> State {
+    let @state = mem::replace(&mut rows[i].state, initial(8));
+    reset(&mut state.editor);
+    move state
+}
+fn select(t: &mut Tree, i: usize) -> State { swap(&mut (*t).nodes[..], i) }
+fn main() -> void {
+    let @rows = array::<Row>();
+    push(&mut rows, Row { state: initial(3) });
+    push(&mut rows, Row { state: initial(7) });
+    let @tree = Tree { nodes: move rows };
+    let s = select(&mut tree, 1);
+    if (s.editor.value[0] != 7 || s.editor.pos != 0
+        || tree.nodes[0].state.editor.value[0] != 3 || tree.nodes[1].state.editor.value[0] != 8) { abort(); }
+}
+"#;
+    assert_eq!(program::run("member_swap.lang", source), b"");
+    let dangling = source
+        .replace(
+            "let s = select",
+            "let old = &tree.nodes[1].state; let s = select",
+        )
+        .replace("s.editor.pos != 0", "(*old).editor.pos != 1");
+    rejects("borrowed_member_swap.lang", &dangling);
+}
+
+#[test]
+fn borrowed_rows_can_reborrow_an_optional_owned_widget() {
+    for (widget, call) in [
+        ("Box<i64>", "bump(&mut **widget)"),
+        ("Box<dyn bump>", "bump(&mut **widget)"),
+    ] {
+        let source = format!(
+            r#"
+interface<T> fn bump(t: &mut T) -> i64;
+impl bump(t: &mut i64) {{ *t += 1; *t }}
+struct State {{ widget: Option<{widget}>; }}
+struct Row {{ state: State; }}
+fn row(n: i64) -> Row {{ Row {{ state: State {{ widget: Option::Some(boxed(n)) }} }} }}
+fn press(r: &mut Row) -> i64 {{
+    match (&mut (*r).state.widget) {{
+        Option::Some(widget) => {call},
+        Option::None => 0,
+    }}
+}}
+fn main() -> void {{
+    let @rows = [row(7), row(9)];
+    for (i in 0..len(&rows[..])) {{
+        if (press(&mut rows[i]) != 8 + 2 * (i as i64)) {{ abort(); }}
+    }}
+}}
+"#
+        );
+        assert_eq!(program::run("borrowed_widget.lang", &source), b"");
+        let conflict = source.replace(
+            "if (press(&mut rows[i])",
+            "let held = &rows[i]; let n = press(&mut rows[i]); drop held; if (n",
+        );
+        rejects("borrowed_widget_conflict.lang", &conflict);
+    }
+}
+
+#[test]
+fn clearing_an_array_does_not_move_an_unrelated_enum_payload() {
+    let source = r#"
+struct Data { xs: Array<i64>; item: Option<i64>; }
+fn modify(d: &mut Data) -> void { clear(&mut (*d).xs); }
+fn relay(d: &mut Data) -> void { modify(d); }
+fn inspect(d: &Data) -> void { if (len(&(*d).xs[..]) != 0) { abort(); } }
+fn run(d: &mut Data) -> void { relay(d); inspect(&*d); }
+fn main() -> void {
+    let @d = Data { xs: [1], item: Option::None };
+    run(&mut d);
+}
+"#;
+    for item in ["Option::None", "Option::Some(7)"] {
+        assert_eq!(
+            program::run("forward_clear.lang", &source.replace("Option::None", item)),
+            b""
+        );
+    }
+    let missing = source.replace(
+        "clear(&mut (*d).xs);",
+        "clear(&mut (*d).xs); let x = move (*d).xs;",
+    );
+    rejects("vacant_array.lang", &missing);
+}
+
+#[test]
+fn generic_replacement_preserves_the_tag_of_an_optional_callback() {
+    let source = r#"
+import /mem as mem;
+struct Job { run: Option<fn() -> i64>; }
+fn make(id: &i64) -> Job {
+    if (*id == 0) { return Job { run: Option::None }; }
+    Job { run: Option::Some(|| with (n = boxed(*id)) { *n += 1; *n }) }
+}
+fn call(job: &mut Job) -> i64 {
+    match (mem::take(&mut (*job).run)) {
+        Option::Some(@f) => f(),
+        Option::None => 0,
+    }
+}
+fn main() -> void {
+    let one = 1;
+    let @job = make(&one);
+    if (call(&mut job) != 2 || call(&mut job) != 0) { abort(); }
+}
+"#;
+    assert_eq!(program::run("take_callback.lang", source), b"");
+    let empty = source
+        .replace("let one = 1;", "let one = 0;")
+        .replace("!= 2", "!= 0");
+    assert_eq!(program::run("take_empty.lang", &empty), b"");
+    let twice = source
+        .replace("{ *n += 1; *n }", "unbox(move n)")
+        .replace("=> f(),", "=> f() + f(),");
+    rejects("take_twice.lang", &twice);
 }

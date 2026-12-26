@@ -1,0 +1,21 @@
+manifest_version = 1
+
+[package]
+name = "gui_integration"
+kind = "project"
+
+[dependencies.view]
+path = "../../../packages/view"
+[dependencies.view_qt_driver]
+path = "../../../packages/view/qt/tests"
+
+[project.entries]
+smoke = "smoke.lang"
+forms = "forms.lang"
+bidi = "bidi.lang"
+multiline = "multiline.lang"
+showcase = "showcase.lang"
+interaction = "interaction.lang"
+jobs = "jobs.lang"
+subscription = "subscription.lang"
+windows = "windows.lang"

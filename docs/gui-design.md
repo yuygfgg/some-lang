@@ -1,45 +1,51 @@
 # Native GUI design for some-lang
 
-**Design record · 2026-12-25**
+**Design record · 2026-12-25 · Implementation notes · 2026-12-26**
 
-Build a native desktop GUI library for macOS and Linux. Applications describe
-the UI with ordinary some-lang values. The library retains interaction state
-and draws the controls. A platform backend owns the windows. The same
-application and widget code should run on both systems without a web view.
+The [view library](../packages/view/README.md) runs on macOS and Linux.
+Applications describe the UI with ordinary some-lang values. The library
+retains interaction state and draws the controls. A platform backend owns
+the windows. Both systems run the same application and widget code.
 
 Use [Iced 0.14](https://docs.rs/iced/0.14.0/iced/) as the reference for
 application code. Use its message flow, widget composition and separation
 of application state from interaction state. Keep the some-lang ownership
 rules and the existing main-thread contract.
 
-| Iced | some-lang proposal | Responsibility |
+| Iced | some-lang API | Responsibility |
 | --- | --- | --- |
 | `Element<'a, Message>` | `View<M>` | Describe a widget tree that can produce messages of type `M`. |
 | Widget to element conversion | `.into_view()` | Consume a configured widget and keep its message type. |
 | `view` and `update` | Ordinary functions | Borrow the model to build views. Consume a message to change the model. |
 | `Element::map` | `.map(from_child)` | Convert a child message at dispatch. |
-| `Task<Message>` | `gui::Task<M>` | Describe work for the GUI runtime to start. |
-| `Subscription<Message>` | `gui::Subscription<M>` | Describe the event sources the application currently needs. |
+| `Task<Message>` | `Command<M>` | Describe work for the GUI runtime to start. |
+| `Subscription<Message>` | `Subscription<M>` | Describe the event sources the application currently needs. |
 | Widget state tree | Mounted nodes | Retain interaction state across builds and route input to live controls. |
 
-The GUI packages do not exist yet. The examples in this document sketch
-the API. The [prototype results](#prototype-results) describe separate
-experiments.
-The [GUI core proposal](gui-core.md) applies the design to a toolbar,
-a carousel and a player. The first backend uses Qt 6 Core and Gui through
-a C++ shim. Tests can run against a pure some-lang backend.
+Start with [Counter or Swatches](../examples/gui/README.md). The
+[GUI core](gui-core.md) describes the interaction and rendering rules.
+[Qt](../packages/view/qt/README.md) hosts a native window.
+[Headless](../packages/view/headless/README.md) runs the same application
+with scripted events. Both backends serve one main window and additional
+[keyed windows](../packages/view/README.md#windows) on one event loop.
+
+The examples below use `import view;`. They show excerpts from the linked
+programs. The language requires qualified enum cases such as
+`layout::Length::Fill` and `layout::Align::Center`. Use `Command<M>` for a
+description of work. The built-in `Task<T>` owns a running child.
 
 [Composition](#compose-views) · [State](#state-and-identity) ·
 [Work and subscriptions](#messages-and-background-work) ·
 [Threads](#threads-and-lifetimes) · [Backend](#platform-boundary) ·
-[Implementation order](#implementation-order) · [Open decisions](#open-decisions)
+[Verification](#verification) · [Decisions](#implementation-decisions)
 
 ## Compose views
 
-The example shows a file picker inside a larger application. The picker
-defines its own messages. Each button carries a stable file ID. A named
-function maps the selected message to the parent. The parent decides
-how to open the file.
+The [executable example](../packages/view/tests/picker.lang) shows a file picker
+inside a larger application. Import `view` and `/string` for the excerpt
+below. The string module provides `.as_bytes()`. The picker defines its
+own messages. Each button carries a stable file ID. A named function maps
+the selected message to the parent. The parent decides how to open the file.
 
 Configure each widget on its concrete builder. For example, both
 `.on_press(msg)` and `.style(primary)` return `Button<M>`. Either can come
@@ -47,52 +53,31 @@ first. Call `.into_view()` when an array, slot, generator or return type
 requires `View<M>`. A component such as `picker` already returns a view.
 
 ```text
-import /string;
-
-struct File { id: i64; name: String; }
-struct Model { files: Array<File>; opened: Option<i64>; }
-enum PickerMsg { Open(i64) }
-enum Msg { Picker(PickerMsg), Close }
-
-fn boot() -> Model {
-    Model { files: initial_files(), opened: Option::None }
-}
-
 gen file_rows(files: &[File]) -> View<PickerMsg> {
     for (file in files) {
         let id = (*file).id;
         yield row([
-            text((*file).name.as_bytes()).width(Fill).into_view(),
-            button("Open").on_press(PickerMsg::Open(id)).into_view(),
-        ]).spacing(8).key(id).into_view();
+            text((*file).name.as_bytes()).width(layout::Length::Fill).into_view(),
+            button("Open").on_press(PickerMsg::Open(boxed(id))).width(80).height(40).into_view(),
+        ]).key(id).width(layout::Length::Fill).into_view();
     }
 }
 
 fn picker(files: &[File]) -> View<PickerMsg> {
     if (len(files) == 0) { return text("No files").into_view(); }
-    let rows = column(file_rows(files)).spacing(6).into_view();
-    scrollable(move rows).into_view()
+    let rows = column(file_rows(files)).width(layout::Length::Fill).into_view();
+    scrollable(move rows).width(layout::Length::Fill).height(80).into_view()
 }
 
 fn from_picker(msg: PickerMsg) -> Msg { Msg::Picker(move msg) }
+```
 
-fn view(m: &Model) -> View<Msg> {
-    column([
-        picker(&(*m).files[..]).map(from_picker),
-        button("Close file").on_press(Msg::Close).into_view(),
-    ]).spacing(12).padding(16).into_view()
-}
+The parent uses `picker(&(*m).files[..]).map(from_picker)` in a child array.
+The test moves a boxed ID through the map. It opens the same file again
+after the parent moves the row. Run it from the repository root.
 
-fn update(m: &mut Model, msg: Msg) -> void {
-    match (move msg) {
-        Msg::Picker(PickerMsg::Open(id)) => { (*m).opened = Option::Some(id); },
-        Msg::Close => { (*m).opened = Option::None; },
-    }
-}
-
-fn main() -> void {
-    gui::application(boot, update, view).run();
-}
+```sh
+python3 tools/test-gui.py --only view/tests/picker --native
 ```
 
 - `row` and `column` accept an `Array<View<M>>` or a finite generator
@@ -105,7 +90,7 @@ fn main() -> void {
 - All siblings produce the same message type. A [message map](https://github.com/iced-rs/iced/blob/0.14.0/core/src/element.rs#L189-L200)
   changes `View<A>` to `View<B>` with a function of type `fn(A) -> B`.
   Invoke it only when an event produces an `A`. A map adds no layout box.
-  Use a named function to construct the parent variant. Import `/iter`
+  Use a function or closure to construct the parent variant. Import `/iter`
   under an alias if its `.map` selector would also be in scope.
 - A slot is an ordinary parameter of type `View<M>`. Move it into the
   parent's child array. A `fragment` groups children for matching while
@@ -125,12 +110,12 @@ Keep the temporary description, mounted tree and drawing commands separate.
 | Data | Owner | Lifetime |
 | --- | --- | --- |
 | Application model | UI task | Application or document lifetime |
-| `View<M>` | UI task | One build and reconciliation pass. Text can borrow model storage or own a temporary string. |
-| Mounted nodes | UI task | Until removal or replacement. Nodes retain interaction state, style declarations and resolved values. |
+| `View<M>` | UI task | One build and reconciliation pass. A label copies UTF-8 bytes or takes an owned string. |
+| Mounted nodes | UI task | Until removal or replacement. Nodes retain interaction state and resolved styles. |
 | Child application state | Parent model | As long as the parent keeps it, including while a tab is hidden |
 | Active subscriptions | GUI runtime | While the application requests the same source identity |
-| Scene | UI task, then backend | Until the backend consumes or replaces the submitted frame |
-| Windows, fonts, images and text layouts | Backend | Until the last dependent command or frame releases the resource |
+| Scene | UI task, then backend | Until the backend finishes or replaces the frame after presentation |
+| Windows, fonts, images and text layouts | Backend | Window lifetime. The renderer can evict cached resources earlier |
 
 ### One update
 
@@ -139,7 +124,7 @@ The mounted tree holds the live controls. Clicking Open in the picker
 follows this path.
 
 1. The UI task routes a platform event using the displayed frame and focus.
-2. The button produces `PickerMsg::Open(id)`. The map wraps it in `Msg::Picker`.
+2. The button transfers the boxed ID in `PickerMsg::Open`. The map wraps it in `Msg::Picker`.
 3. `update` takes exclusive access to the model and consumes the message.
 4. The runtime submits any returned work and reconciles subscriptions.
 5. `view` borrows the updated model and constructs the next description.
@@ -151,9 +136,10 @@ follows this path.
 11. The UI task prepares hit regions and accessibility bounds.
 12. The UI task submits the scene and its matching input and accessibility snapshots.
 
-The mounted tree must own everything it keeps across updates. During
-reconciliation, move owned values into nodes and copy borrowed text when
-it changes. Never save a reference into the model in a persistent handler.
+The mounted tree must own everything it keeps across updates. Text
+builders copy borrowed text during the build. Reconciliation moves owned
+values into nodes. Never save a reference into the model in a persistent
+handler.
 
 ### Local updates
 
@@ -167,8 +153,10 @@ Follow Iced's [widget tree](https://github.com/iced-rs/iced/blob/0.14.0/core/src
 for interaction state. A widget can update its own hover, focus, scroll
 offset or animation progress and request the necessary passes. A
 [carousel](gui-core.md#interactive-carousel) can advance without an
-application message. If the application needs to save the current page,
-let the model supply the selected key and receive changes as messages.
+application message. Use [`selected_carousel`](../packages/view/builders.md#selected_carousel)
+when the model owns the selected page key. The timer and swipe gestures
+then send requests to the model. A page can keep its own data, such as a
+bookmark, under the same key.
 
 A parent build refreshes widget inputs. Reuse compatible mounted state.
 Do not run a second application loop for a child. After an application
@@ -193,12 +181,40 @@ A fragment provides a logical parent for matching. Layout visits its
 children in place. A column applies its spacing directly between rows
 across a fragment boundary.
 
-A candidate implementation uses a node pool with index and generation
-pairs. An application key identifies a sibling across builds. A pool handle
-identifies one live instance and lets the runtime reject stale references.
-On removal, cancel pointer capture and widget timers. Release widget
-subscriptions. Reject late deliveries to the retired handle, even if
-another widget now has the same key.
+The [reconciler](../packages/view/core/tree.lang) assigns a positive,
+monotonically increasing `u64` handle to each new node. Zero denotes no
+target. A key identifies a sibling across builds. A handle identifies one
+mounted instance. A removed instance never lends its handle to a new node.
+A custom control also identifies its state type with a resource tag.
+
+The [surface](../packages/view/core/surface.lang) validates the whole match before
+moving state. It cancels a removed capture while the old widget still has
+its data and bounds. Removed timers disappear with their nodes. Input that
+names a retired handle cannot activate a replacement.
+
+### Document editing
+
+Use [`text_input`](../packages/view/builders.md#text_input) for a single
+line. It sends a proposed value to the application. Use
+[`text_editor`](../packages/view/builders.md#text_editor) for a document.
+The model owns a [buffer](../packages/view/document.md#buffer-struct).
+Its ID identifies the document on a mounted control. Changing the ID
+retires the previous control. A view holds a handle to the same document.
+The UI task releases its claim before delivering an edit notification.
+
+An editor measures the visible paragraphs and the caret paragraph. A
+height index maps the scroll offset to the first visible paragraph.
+Soft breaks preserve byte offsets. A temporary layout replaces the
+selected range during input method composition. The committed selection
+stays available to accessibility clients. A frame can send one replacement
+relative to the last displayed document. The backend reconstructs the
+committed value before it publishes the new frame.
+
+[Margins](../examples/gui_editor/README.md) keeps file I/O in background
+jobs. A save gets an owned snapshot. The application marks that version
+as saved only after the file replacement succeeds. A close request can
+show a [dialog](../packages/view/builders.md#dialog) and leave the event
+loop running.
 
 ### Messages and background work
 
@@ -206,49 +222,48 @@ An [Iced button](https://github.com/iced-rs/iced/blob/0.14.0/widget/src/button.r
 can clone its bound message. The some-lang binding owns one `M`. Move it
 on activation and renew the binding before accepting another activation,
 even if the model did not change. This supports move-only messages. A
-text input instead calls a named function with the new value to create
-a fresh message. Long-lived bindings must own their inputs.
+text input calls a function or closure with each new value. The
+[paragraph editor](../examples/gui_editor/editor.lang) captures the
+paragraph ID so that a delayed edit cannot change another paragraph.
+Long-lived bindings must own their inputs.
 
-For an update that starts work, return a [task description](https://docs.rs/iced/0.14.0/iced/struct.Task.html).
-An update returning `void` requests no work. This separate example
-refreshes a file list and listens for changes while the list is visible.
+A synchronous update returns `void`. An update that starts work returns a
+[`Command<M>`](../packages/view/work.md#command). The UI task starts the
+job after the update releases the model. The worker maps the owned result
+to a message. Include a request ID when overlapping requests can complete
+out of order. Use a message variant for each error the application handles.
+
+The [worker test](../examples/gui/tests/jobs.lang) starts a job from a
+button. The [subscription test](../examples/gui/tests/subscription.lang)
+keeps two independent readers and a timer across builds. Both tests use
+a real window.
 
 ```text
-fn update(m: &mut Model, msg: Msg) -> gui::Task<Msg> {
-    match (move msg) {
-        Msg::Refresh => gui::perform(load_files, files_loaded),
-        Msg::Loaded(files) => {
-            (*m).files = move files;
-            gui::none()
-        },
-    }
-}
-
-fn subscription(m: &Model) -> gui::Subscription<Msg> {
-    if ((*m).watching) { return watch_directory((*m).directory_id); }
-    gui::no_subscription()
-}
-
-fn main() -> void {
-    gui::application(boot, update, view).subscription(subscription).run();
+fn events(n: &i64) -> Subscription<i64> {
+    if (*n >= 3) { return no_subscription(); }
+    watch(7, |cancel| with (seq = 0) {
+        if (wait_cancelled(cancel, 10)) { return Option::None; }
+        seq += 1;
+        Option::Some(seq)
+    })
 }
 ```
 
-- **One request.** The runtime starts `load_files` after `update` releases
-  the model. Map its owned result to a message with `files_loaded`.
-  Include an error variant for fallible operations. For overlapping
-  searches, include the request ID in the result and reject stale results.
-- **Continuous input.** Evaluate [subscriptions](https://docs.rs/iced/0.14.0/iced/struct.Subscription.html)
-  at startup and after updates. Retain unchanged sources. Start new ones.
-  Cancel removed sources and reject their late events. Include the directory
-  ID in a watcher's identity. A rebuild alone must not restart the watcher.
-- **Task ownership.** A `gui::Task<M>` describes work. The [runtime task
-  handle](semantics.md#611-task-operations) for a spawned child must stay
-  within its spawning activation until joined. The UI loop can own a
-  `TaskGroup` and enroll jobs with `spawn_in`. Deliver results through the
-  message queue. Request cancellation before joining the group at shutdown.
-  A [task scope](../std/task/README.md#scope) waits for its children.
-  Waiting inside `update` would prevent the UI task from handling input.
+- The [runner](../packages/view/core/application.lang) calls the subscription
+  function at startup and after updates. Use `.subscription(f)` for one source.
+  Use [`.subscriptions(f)`](../packages/view/README.md#subscriptions) for
+  an array. Each active source has a unique ID. Widget timers are independent.
+- [`every`](../packages/view/work.md#every) keeps its deadline while the ID
+  and period stay the same. A late tick skips missed intervals.
+- [`watch`](../packages/view/work.md#watch) retains a reader by ID. A reader
+  can have one unconsumed message. A replacement signals cancellation and
+  rejects late results from the retired generation. Change the ID to restart
+  a completed reader.
+- The UI task owns a `TaskGroup`. It enrolls jobs with `spawn_in`. On exit,
+  it closes the inbox, signals cancellation and joins the group. Each
+  blocking job must observe cancellation or finish on its own. A
+  [task scope](../std/task/README.md#scope) inside `update` would make the
+  UI wait for that work.
 
 ## Threads and lifetimes
 
@@ -270,7 +285,7 @@ make progress while the root runs a native event loop. The count excludes
 the main thread. Applications use a regular `fn main() -> void`. They need
 no host entry override, GUI manifest flag, `Executor` or `spawn_on` API.
 
-### Proposed GUI execution model
+### GUI execution model
 
 ```text
 Process main thread                  Worker pool
@@ -283,8 +298,8 @@ Root task                            One UI task
                                        Background tasks
 ```
 
-The root starts the UI task before entering the native loop. The UI task
-waits for platform readiness before requesting its first window. It
+The root starts the UI task before entering the native loop. The root
+opens the window. The UI task waits for readiness before calling `boot`. It
 serializes access to the model and mounted tree and parks between events.
 The root stays inside the platform loop until shutdown.
 Construct thread-bound objects on the thread that uses and destroys them.
@@ -302,7 +317,7 @@ idle component needs no thread, event loop or periodic wakeup of its own.
 Keep platform events, application messages and backend commands distinct.
 For example, the backend reports a pointer release with window coordinates.
 The UI task performs hit testing. The picker maps its message to
-`Msg::Picker(PickerMsg::Open(9))`. The backend receives drawing commands
+`Msg::Picker(PickerMsg::Open(boxed(9)))`. The backend receives drawing commands
 for the next frame. Only the application interprets the file ID.
 
 - **Platform to UI.** Queue owned events. Check the queue and register a
@@ -329,30 +344,27 @@ for the next frame. Only the application interprets the file ID.
 
 ## Platform boundary
 
-The package names are provisional. Keep dependencies one-way. The
-application can select controls and media support independently.
+An application declares one local dependency on [`view`](../packages/view/README.md#dependency-and-imports).
+The [root manifest](../packages/view/some.toml) exports the core, controls
+and scripted backend. It also registers the platform protocol and the
+three Qt components. Each native component owns its CMake target. The
+entry's imports determine which targets the compiler builds.
 
-```text
-Application
-    +-- view-controls --+
-    +-- view-media -----+
-    +-------------------+--> view ----+
-    +-- view-qt ----------------------+--> view-platform
-    +-- view-headless ----------------+
-```
+| Module | Uses | Responsibility |
+| --- | --- | --- |
+| [`view/platform`](../packages/view/platform/README.md) | None | Event and scene records, text requests, backend interface |
+| [`view`](../packages/view/README.md) | `view/platform` | Builders, message mapping, task ownership, state, carousel, layout, styles, input and semantics |
+| [`view/effects`](../packages/view/effects.md) | `view/platform` | Kernel sampling, mask grids and effect recording |
+| [`view/controls`](../packages/view/controls/README.md) | `view`, `view/platform` | Palette, themes, form controls, virtual lists, scrollbars and timeline |
+| [`view/headless`](../packages/view/headless/README.md) | `view/platform` | Scripted events, clock, approximate text metrics and scene inspection |
+| [`view/qt`](../packages/view/qt/README.md) | `view/platform` | Qt window services, text, editing, input, accessibility and CPU rendering |
+| [`view/qt/dialogs`](../packages/view/qt/dialogs/README.md) | `view/qt`, `view/platform` | Native file and directory choosers |
+| [`view/qt/media`](../packages/view/qt/media/README.md) | `view/qt`, `view/platform` | Optional playback session, Qt Multimedia adapter and video frames |
 
-The application selects one backend. Tests can select the pure some-lang
-headless backend without loading Qt. Qt's offscreen plugin exercises the
-real Qt backend and has separate integration tests in the plan.
-
-| Package | Responsibility |
-| --- | --- |
-| `view` | View construction, message mapping, tasks, subscriptions, widget state, layout, styles and accessibility |
-| `view-controls` | Reusable controls, default themes and component styles. A carousel can host arbitrary views. |
-| `view-media` | Optional playback sessions, player controls and video content. A separate adapter connects the media engine. |
-| `view-platform` | Shared IDs, logical geometry, system appearance, input events, window commands, text requests and drawing operations |
-| `view-qt` | some-lang bindings and a C++ shim for Qt window services, text, input and presentation |
-| `view-headless` | Deterministic input, clock and text metrics for tests. Capture the tree, geometry and scene without a display server. |
+Keep the [platform protocol](../packages/view/platform/some.toml) independent
+of the core. Qt implements this protocol without importing the application
+runtime. Controls use the public widget interface. The core does not
+import the controls or a backend.
 
 Keep Qt types, native pointers and platform key codes behind the backend
 boundary. Use opaque resource IDs in scenes. Use the existing
@@ -363,46 +375,53 @@ remain independent of the selected backend.
 Use [C structs and typed borrows](syntax.md#c-structs-and-typed-borrows)
 for shared geometry and drawing commands. Define each record once in
 some-lang. The C++ shim uses the generated typedefs from `some_lang_ffi.h`.
-A batch such as `&[DrawRect]` supplies a pointer and a rectangle count.
-The shim converts each rectangle to Qt values. A queued frame must own
+A batch such as `&[Draw]` supplies a pointer and a command count.
+The shim converts the records to Qt values. A queued frame must own
 the data it needs after the call.
 
-### First backend
+### Qt desktop backend
 
 Qt 6 Core and Gui provide window integration, input and text layout through
 one [cross-platform API](https://doc.qt.io/qt-6/qtgui-index.html). This
 keeps widget behavior in some-lang and avoids separate font and input
 stacks for each desktop. Use public APIs and let Qt select its
 [platform plugin](https://doc.qt.io/qt-6/qpa.html). macOS uses Cocoa.
-Linux needs separate Wayland and X11 tests. Keep platform-specific fixes
+Linux uses Wayland or XCB. Keep platform-specific fixes
 inside the backend. Share its source and CMake targets across both systems.
 
-| Service | Initial implementation |
+| Service | Qt implementation |
 | --- | --- |
-| Application, windows and wakeups | `QGuiApplication`, `QWindow` and [`QCoreApplication::postEvent`](https://doc.qt.io/qt-6/qcoreapplication.html#postEvent) |
-| CPU drawing and presentation | `QPainter` on [`QBackingStore`](https://doc.qt.io/qt-6/qbackingstore.html) |
+| Application, windows and wakeups | `QGuiApplication`, `QWindow` and queued `QMetaObject::invokeMethod` calls |
+| CPU drawing and presentation | `QPainter` on an independent `QImage`, followed by a copy to [`QBackingStore`](https://doc.qt.io/qt-6/qbackingstore.html) and a flush |
 | Images and paths | `QImage` and `QPainterPath` |
 | Fonts and shaping | `QFontDatabase`, `QFont` and [`QTextLayout`](https://doc.qt.io/qt-6/qtextlayout.html) |
-| System appearance | [`QStyleHints`](https://doc.qt.io/qt-6/qstylehints.html#colorScheme-prop) and [`QPalette`](https://doc.qt.io/qt-6/qpalette.html) |
+| System appearance | [`QPalette`](https://doc.qt.io/qt-6/qpalette.html) and `QEvent::ApplicationPaletteChange` |
 | Text input | `QInputMethod` and [`QInputMethodEvent`](https://doc.qt.io/qt-6/qinputmethodevent.html) |
-| Clipboard and accessibility | `QClipboard` and [`QAccessibleInterface`](https://doc.qt.io/qt-6/qaccessibleinterface.html) |
+| Clipboard and accessibility | `QClipboard`, the macOS Edit menu and [`QAccessibleInterface`](https://doc.qt.io/qt-6/qaccessibleinterface.html) |
 
-One top-level window can display many some-lang controls. The first backend
-needs neither Qt Widgets nor QML. SDL3 with Skia and AccessKit remains an
-alternative if Qt deployment or rendering costs justify another backend.
+A run starts with one main window. Each additional window shares the
+application model and owns a separate mounted tree. The UI task routes
+events by a native lifetime handle and gives the application the declared
+window key. Closing an additional window leaves the main window active.
+An accepted main window close ends the run. See [Scoreboard](../examples/gui/score.lang)
+and the [window manager](../packages/view/core/desktop.lang).
 
-Report system preferences and colors as owned values. Read the effective
-palette on a palette change event. The color scheme signal can arrive
-while the old palette is still active. Each window can follow the system
-or supply its own theme. The UI task applies the theme to some-lang nodes.
+Desktop applications use Qt Core and Gui. They need neither Qt Widgets
+nor QML. Qt's offscreen plugin exercises the window and raster paths
+without a desktop window.
+
+Qt compares the window background with the window text in the current
+palette. It reports a dark appearance when the background is darker.
+The UI task selects a built-in theme on startup and on palette changes.
+An application can override the theme or set `.reduced_motion(true)`.
+Cocoa also reports the system Reduce Motion setting at startup and when it changes.
 
 ### Optional media adapter
 
-Build the first [player](gui-core.md#media-as-a-component) with a separate
-Qt Multimedia target. A controls-only application can still use Qt Core
-and Gui alone. Keep playback commands, codecs and device selection in
-the media packages. A carousel, chart or editor uses the same local
-update mechanism without loading a media engine.
+The [player](gui-core.md#media-as-a-component) imports `view/qt/media`
+to select the Qt Multimedia target. The [timeline](../packages/view/controls/timeline.md)
+uses the public widget interface and can also run in a scripted test.
+The media adapter owns playback commands, codecs and device selection.
 
 The session owner controls playback across view builds. The Qt adapter
 owns [`QMediaPlayer`](https://doc.qt.io/qt-6/qmediaplayer.html), `QAudioOutput`
@@ -412,25 +431,29 @@ asynchronously. Tag notifications with the source binding that produced
 them. Reject late notifications after a source change. Coalesce position
 updates within a binding. Preserve errors and end events in order.
 
-Removing a video view releases its subscription to the stream. Other
-views can still display that stream. A session owned by the application
-can continue playing audio. A component that owns its session closes it
-on removal. Keep native audio callbacks in the adapter and use the existing
-[delivery rules](#delivery-and-shutdown) for UI notifications.
+The application owns a [session](../packages/view/qt/media/README.md#session).
+Removing one video view keeps the session available to other views. It
+can continue to play audio. Closing or dropping the session releases the
+stream. An accepted source change assigns a new ID. Filter notifications
+with `media::notice` before updating the model.
 
 ### Layout, scenes and text
 
 Pass constraints down the tree and return measured sizes to the parent.
 Start with rows, columns, gaps, padding, alignment and size constraints.
-Add stacking, grids, scrolling and baseline alignment as controls need them.
+Stacks and scroll views share this layout. Rows support first-line
+baseline alignment. A [custom rule](../packages/view/custom_layout.md)
+can arrange child views. The palette computes its own keyed tile regions.
 Use logical units throughout layout and hit testing. Convert to device
 pixels at the backend boundary.
 
 A scene contains operations such as filling a rectangle, drawing a text
 layout, pushing a clip and restoring a transform. The backend executes
-these operations. Schedule an update on invalidation or animation with
-[`QWindow::requestUpdate`](https://doc.qt.io/qt-6/qwindow.html#requestUpdate).
-An idle window needs no periodic frame loop.
+these operations. After an idle interval, the window can paint a submitted
+scene as soon as the GUI thread receives it. During continuous updates,
+[`QWindow::requestUpdate`](https://doc.qt.io/qt-6/qwindow.html#requestUpdate)
+paces subsequent frames and animations. A refresh with no pending work
+ends the sequence. An idle window needs no periodic frame loop.
 
 Use the same text layout for measurement, painting, hit testing and caret
 placement. Cache results and batch misses to avoid a round trip to the
@@ -440,6 +463,9 @@ Honor valid cursor boundaries. Keep input method preedit text separate
 from committed edits. Report the caret rectangle for candidate placement.
 
 ## Prototype results
+
+These observations predate the integrated packages. See
+[verification](#verification) for the current tests.
 
 - The separate Rust `view-rs` prototype tested composition, slots, control
   flow, duplicate keys, reorder and layout-transparent fragments with a
@@ -470,40 +496,103 @@ from committed edits. Report the caret rectangle for candidate placement.
   integration, real input method sessions or screen reader behavior.
   The temporary programs are outside this repository.
 
-## Implementation order
+## Verification
 
-1. **Headless core.** Build the [file picker](#compose-views). Test empty
-   lists, insertion, removal, reorder, duplicate keys and reuse of compatible
-   nodes. Check that consuming the description releases model borrows.
-2. **Local updates and styles.** Mount two carousels. Advance one with a
-   test clock. Verify independent state, input routing and cleanup. Change
-   a local theme with a popup open. Check focus and measured text.
-3. **Native counter.** Open a window, draw text and a button, route a
-   click to `update` and present the new value. Verify resizing, scaling
-   and shutdown with one pool worker in both execution modes.
-4. **Linux check.** Run the same counter on Wayland and X11. Verify the
-   platform plugins, fonts, input, clipboard and fractional scaling before
-   expanding the widget set.
-5. **Editing.** Test keyboard navigation, selection, Chinese composition,
-   candidate placement, emoji, bidirectional text and accessibility.
-6. **Scale.** Exercise virtual lists, tables and a document editor. Measure
-   compile time, memory, frame cost and editor latency. A virtual list must
-   access the visible range without enumerating all preceding rows.
+Build the compiler first. Run the commands from the repository root.
+The [test runner](../tools/test-gui.py) reads each project manifest.
+The default mode uses the interpreter. `--native` adds both `-O0` and `-O2`.
 
-Keep the compiler and editor in the test plan. With source transformations
-disabled, check completion, hover, signature help and navigation in nested
-views. Check that the compiler rejects a button style on a text widget,
-a button builder in an array of views, escaping borrows and incompatible messages.
-Reduce compiler failures to regression tests before changing the public API.
+```sh
+cargo build --locked --release --bin some-lang
+python3 tools/test-gui.py --native
+python3 tools/test-gui.py --qt --native --only qt
+python3 tools/test-gui.py --media --native --only media
+```
+
+The first suite needs no display server. The Qt suite uses a private
+offscreen platform. The media suite needs a desktop, FFmpeg and a
+[playback plugin](../packages/view/qt/media/README.md).
+
+| Behavior | Reproduction |
+| --- | --- |
+| Shared state, independent focus, retired windows and close confirmation | [Headless windows](../packages/view/tests/windows.lang), [Qt windows](../examples/gui/tests/windows.lang) |
+| Select options and adjust a value with the pointer or keyboard | [Reading Room](../examples/gui/README.md#try-the-form-controls), [form tests](../packages/view/tests/forms.lang) |
+| Reveal keyboard focus and route scrolling on both axes | [Focus](../packages/view/tests/focus.lang), [nested scroll views](../packages/view/tests/scroll_axes.lang) |
+| Model ownership, key reuse, reorder and duplicate rejection | [Picker](../packages/view/tests/picker.lang), [tree](../packages/view/tests/tree.lang) |
+| Independent deadlines, page removal and stale presses | [Carousels](../packages/view/tests/carousel.lang), [model selection](../packages/view/tests/selected_carousel.lang), [frames](../packages/view/tests/frame.lang), [input](../packages/view/tests/input.lang) |
+| Popup focus, clipping and theme changes | [Popover](../packages/view/tests/popover.lang), [Swatches](../examples/gui/tests/showcase.lang) |
+| Custom layout, local resizing and keyed activation | [Containers](../packages/view/tests/custom_layout.lang), [regions](../packages/view/tests/regions.lang) |
+| Baseline alignment, grid sizing, inherited spacing and motion | [First lines](../packages/view/tests/baseline.lang), [grid](../packages/view/tests/grid.lang), [themes](../packages/view/tests/appearance.lang) |
+| Curves, transformed clips and filtered layers | [Path encoding](../packages/view/platform/tests/vector.lang), [raster checks](../packages/view/qt/renderer_tests/pixels.cpp) |
+| Dragging a timeline in a carousel | [Gesture ownership](../packages/view/tests/gestures.lang) |
+| Single-line composition, selection, clipboard and semantic actions | [Editor](../packages/view/tests/editor.lang), [platform tests](../packages/view/qt/tests/README.md) |
+| Scroll to row 80000 without constructing previous rows | [Archive](../examples/gui_lists/README.md), [range tests](../packages/view/controls/tests/virtual_list.lang) |
+| Select across hard breaks, reflow, edit and undo | [Viewport tests](../packages/view/tests/page.lang), [Qt editor](../examples/gui/tests/multiline.lang) |
+| Drop, find, save and cancel a close | [Notebook test](../examples/gui_editor/tests/notebook.lang), [file conflict](../examples/gui_editor/tests/files.lang) |
+| Edit, reorder, undo and scroll through 10,000 paragraphs in the outline | [Margins](../examples/gui_editor/README.md#test), [scroll probe](../examples/gui_editor/README.md#measure-continuous-scrolling) |
+| Message type errors, illegal selectors, consumed captures and escaping borrows | [Compiler tests](../tests/gui_language.rs) |
+| Completion, hover, signatures and navigation with transformations disabled | [Language server tests](../tools/lsp/src/tests/view.rs) |
+
+The [window test report](../packages/view/qt/tests/README.md#linux-results-on-2026-12-26)
+identifies the parts that ran in the Wayland and X11 guests. The Linux
+runs used a compiler on macOS. The Qt tests inject events and query Qt
+interfaces. Separate [X11 desktop checks](../packages/view/qt/tests/README.md#desktop-clients)
+use an external AT-SPI client, the IBus candidate panel and the Orca
+screen reader with the unmodified examples.
+
+### Language checks
+
+The application examples use the ordinary compiler. The following tests
+separate language behavior from the window and drawing libraries.
+
+| Construct | Check |
+| --- | --- |
+| Builder modifiers before and after a callback | [Type inference](../tests/interface_expression_inference.rs) uses both the receiver and the expected result to infer the callback type. Argument evaluation keeps source order. |
+| A generator that borrows the model | [Generator fixtures](../tests/fixtures/generator_callables/README.md) exercise returned labels, optional groups and message maps. |
+| Dispatch through an indexed widget | [Dynamic interfaces](../tests/interface_dynamic.rs) cover owned boxes and repeated reborrows of a mutable receiver. |
+| One owned message through a chain of maps | [View maps](../packages/view/tests/maps.lang) send two boxed IDs through 32 conversions each. Neither action can send its ID twice. |
+| A stored handler that captures a record | [Closure tests](../tests/analysis_closure_shapes.rs) check array mutation, consumption, repair and the lifetimes of exclusive loans. |
+| An index into rows borrowed from a slice | [Nested arrays](../tests/native_nested_arrays.rs) check field initialization and the lender of a returned reference. |
+| Cleanup of a captured event | [Destructor checks](../tests/destructor_analysis.rs) separate an owned event from another capture that borrows a log. |
+
+Keep the [analysis limits](../src/analysis/limits.rs) separate from the
+[interpreter instruction budget](cli.md). A finite test depth describes
+that test only. The checker also accounts for the number of possible
+callees, the structure of each capture and the facts that must survive
+a call. Raising the interpreter budget cannot fix an incomplete analysis.
+
+## Implementation decisions
+
+- [Builders](../packages/view/builders.md) flatten child descriptions in
+  preorder. A subtree length defines each range. Common layout and style
+  data live inline. Widget state, painters and typed message bindings have
+  separate owners.
+- [`application`](../packages/view/README.md#application) takes three functions.
+  Call `.run(&backend)` to drop the model on the UI task. Call
+  `.run_model(&backend)` to transfer the final model to the caller.
+- The [platform protocol](../packages/view/platform/README.md) uses typed
+  C records, a UTF-8 byte pool and a separate array of numeric effect
+  samples. Qt accepts one in-flight frame per window. The
+  window reports presentation after a backing store flush. This event
+  commits matching geometry for input. It does not measure display latency.
+- The [event queue](../packages/view/qt/README.md#event-loop) coalesces
+  adjacent replaceable events. Wheel updates must agree on the displayed
+  frame, position, modifiers, phase and direction of both axes. The queue
+  adds the deltas. A reversal, click or frame boundary ends the group.
+  Ordered events retain FIFO order. The Qt
+  limit is 4096 entries and 8 MiB of input text. An overflow reports an
+  error to the application.
+- The UI task batches text measurements. The Qt renderer owns reusable
+  text layouts and image data. It executes the scene on the CPU.
+- A [focus request](../packages/view/builders.md#request_focus) takes effect
+  after presentation. Each window keeps its own keyboard queue during a
+  focus change. A closing window discards that queue. Pointer events use
+  the geometry under the pointer in the displayed frame.
 
 ## Open decisions
 
-- Choose the package names and the signature of the library call in `main`.
-- Verify message maps across nested containers and renewal after removal
-  or reorder.
-- Compare the cost of one box per widget with inline storage for common
-  widget kinds. Keep persistent state separate from the view description.
-- Define subscription identity, cancellation and completion during shutdown.
-- Define the event and scene encodings, queue limits and frame replacement rules.
-- Choose the text measurement protocol and resource cache lifetime.
-- Measure deployment size and CPU rendering cost before adding a GPU backend.
+Use the [CPU measurements](gui-core.md#cpu-drawing-measurements) as a
+baseline for any GPU backend. Physical input and display latency still
+depend on the target device. The X11 input method and screen reader results
+apply to the tested desktop. They do not establish the same behavior on
+Wayland or macOS.

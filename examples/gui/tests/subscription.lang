@@ -1,0 +1,66 @@
+import view;
+import view/qt as qt;
+import view/qt/driver as driver;
+import /unwrap;
+
+struct Model { first: i64; second: i64; clock: bool; }
+enum Msg { First(i64), Second(i64), Tick }
+
+fn boot() -> Model { Model { first: 0, second: 0, clock: false } }
+
+fn events(m: &Model) -> Array<Subscription<Msg>> {
+    let @sources = array::<Subscription<Msg>>();
+    if (!(*m).clock) { push(&mut sources, every(5, 12, |ms| Msg::Tick)); }
+    if ((*m).first < 2) {
+        push(&mut sources, watch(7, |cancel| with (seq = 0) {
+            if (wait_cancelled(cancel, 10)) { return Option::None; }
+            seq += 1;
+            Option::Some(Msg::First(seq))
+        }));
+    }
+    if ((*m).second < 4) {
+        push(&mut sources, watch(9, |cancel| with (seq = 0) {
+            if (wait_cancelled(cancel, 16)) { return Option::None; }
+            seq += 1;
+            Option::Some(Msg::Second(seq))
+        }));
+    }
+    move sources
+}
+
+fn update(m: &mut Model, msg: Msg) -> void {
+    match (msg) {
+        Msg::First(n) => {
+            if (n != (*m).first + 1 || n > 2) { abort(); }
+            (*m).first = n;
+        },
+        Msg::Second(n) => {
+            if (n != (*m).second + 1 || n > 4) { abort(); }
+            (*m).second = n;
+        },
+        Msg::Tick => {
+            if ((*m).clock) { abort(); }
+            (*m).clock = true;
+        },
+    }
+}
+
+fn done(m: &Model) -> bool { (*m).clock && (*m).first == 2 && (*m).second == 4 }
+
+fn observe(m: &Model, e: &platform::Event) -> Option<Msg> {
+    if ((*e).input.kind == 16 && done(m) && driver::has_label("Complete")) {
+        if (!driver::close()) { abort(); }
+    }
+    Option::None
+}
+
+fn screen(m: &Model) -> View<Msg> {
+    text(if (done(m)) { "Complete" } else { "Waiting" }).into_view()
+}
+
+fn main() -> void {
+    let b = qt::backend();
+    let final_model = application(boot, update, screen).subscriptions(events)
+        .size(250, 80).on_event(observe).run_model(&b).unwrap();
+    if (!done(&final_model)) { abort(); }
+}

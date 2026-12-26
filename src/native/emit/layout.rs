@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 // Keep the discriminants synchronized with sl_kind in rt.h.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
+#[repr(u8)]
 pub(super) enum Kind {
     Scalar,
     Ref,
@@ -62,6 +62,9 @@ pub(super) struct Layout {
     pub count: u32,
     pub hook: Option<Value>,
     pub managed: bool,
+    // A reference still participates in dependency ordering even when
+    // the program needs no dynamic loan accounting.
+    trivial: bool,
     pub leaves: u64,
 }
 
@@ -75,6 +78,7 @@ impl Layout {
             count: 0,
             hook: None,
             managed,
+            trivial: !managed && !matches!(kind, Kind::Ref | Kind::Slice),
             leaves: 1,
         }
     }
@@ -141,6 +145,7 @@ impl Module<'_> {
                         .ok_or("inline array size overflow")?;
                     let mut layout = Layout::new(Kind::Inline, size, child.align, child.managed)
                         .elements(element, count);
+                    layout.trivial = child.trivial;
                     layout.leaves = child
                         .leaves
                         .checked_mul(length)
@@ -289,6 +294,7 @@ impl Module<'_> {
         for ty in fields {
             let child = self.layout(ty)?;
             layout.managed |= child.managed;
+            layout.trivial &= child.trivial;
             layout.align = layout.align.max(child.align);
             offset = align(offset, child.align)?;
             let flag = if tag == 0 && layout.hook.is_some() {
@@ -341,7 +347,8 @@ impl Module<'_> {
         let table = ir.constant_table(&mut fields);
         let value = ir.constant_struct(&mut [
             ir.i64(layout.size),
-            ir.i32(layout.kind as usize),
+            ir.byte(layout.kind as u8),
+            ir.byte(u8::from(layout.trivial)),
             ir.i32(count as usize),
             table,
             layout.hook.unwrap_or_else(|| ir.null()),

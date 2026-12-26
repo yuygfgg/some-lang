@@ -1,0 +1,9 @@
+import view;
+import view/qt as qt;
+import ./gallery as gallery;
+import /unwrap;
+
+fn main() -> void {
+    let window = qt::backend();
+    gallery::app().on_event(gallery::observe).run(&window).unwrap();
+}

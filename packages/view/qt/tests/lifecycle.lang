@@ -1,0 +1,489 @@
+import /bytes as bytes;
+import /fmt/raw as out;
+import /math as math;
+import /wait as w;
+import view/platform as p;
+import view/qt as qt;
+import ./driver as driver;
+import ./fixture;
+
+extern "C" fn some_qt_test_offscreen() -> bool no_park no_affinity;
+extern "C" fn some_qt_test_document(phase: i32) -> bool no_affinity;
+extern "C" fn some_qt_test_ime_focus() -> bool no_affinity;
+extern "C" fn some_qt_test_drops(enabled: bool) -> bool no_affinity;
+extern "C" fn some_qt_test_input_devices() -> bool no_affinity;
+extern "C" fn some_qt_test_starts() -> i32 no_park no_affinity;
+extern "C" fn some_qt_test_screen(scaled: bool) -> bool no_affinity;
+extern "C" fn some_qt_test_raster() -> bool no_affinity;
+extern "C" fn some_qt_test_edits() -> bool no_affinity;
+extern "C" fn some_qt_test_replace_pair() -> bool no_affinity;
+extern "C" fn some_qt_test_disabled() -> bool no_affinity;
+extern "C" fn some_qt_test_update(exposed: bool) -> bool no_affinity;
+extern "C" fn some_qt_test_pause_refresh(pause: bool) -> bool no_affinity;
+extern "C" fn some_qt_test_bidi(anchor: f64) -> bool no_affinity;
+extern "C" fn some_qt_test_notifications(start: bool) -> bool no_affinity;
+extern "C" fn some_qt_test_controls(disabled: bool) -> bool no_affinity;
+extern "C" fn some_qt_test_wheel_batch() -> bool no_affinity;
+
+fn add_controls(s: &mut p::Scene, disabled: bool) -> void {
+    let @item = (*s).nodes[1];
+    item.id = 101;
+    item.rect.y = 116.0;
+    item.role = 4;
+    item.flags = if (disabled) { 50 } else { 48 };
+    push(&mut (*s).nodes, item);
+    item.id = 102;
+    item.rect.y = 154.0;
+    item.role = 5;
+    item.flags = if (disabled) { 2 } else { 0 };
+    item.range = p::ValueRange { minimum: -5.0, maximum: 10.0,
+        current: if (disabled) { 8.0 } else { 2.5 }, step: 0.5 };
+    push(&mut (*s).nodes, item);
+    item.id = 103;
+    item.role = 9;
+    item.rect.y = 192.0;
+    item.flags = 0;
+    push(&mut (*s).nodes, item);
+    item.range = p::no_range();
+    item.rect.x = 158.0;
+    item.flags = if (disabled) { 6 } else { 0 };
+    for (i in 0..3) {
+        item.id = 104 + (i as u64);
+        item.role = 6 + (i as i32);
+        item.rect.y = 116.0 + 38.0 * (i as f64);
+        push(&mut (*s).nodes, item);
+    }
+}
+
+fn invalid_ranges(b: &qt::Qt, s: &mut p::Scene) -> void {
+    let item = (*s).nodes[3];
+    (*s).nodes[3].role = 2;
+    if (p::submit(b, &*s)) { abort(); }
+    (*s).nodes[3].role = 5;
+    (*s).nodes[3].range.step = 0.0;
+    if (p::submit(b, &*s)) { abort(); }
+    (*s).nodes[3].range.step = math::infinity();
+    if (p::submit(b, &*s)) { abort(); }
+    (*s).nodes[3].range.step = 0.5;
+    (*s).nodes[3].range.current = math::nan();
+    if (p::submit(b, &*s)) { abort(); }
+    (*s).nodes[3].range.current = -6.0;
+    if (p::submit(b, &*s)) { abort(); }
+    (*s).nodes[3] = item;
+}
+
+fn actions(b: &qt::Qt, frame: u64, disabled: bool) -> void {
+    if (!unsafe { some_qt_test_controls(disabled) }) { abort(); }
+    if (!disabled) {
+        let requests: [(u64, i32, f64); 10] = [
+            (101, 1, 0.0), (101, 0, 0.0), (102, 1, 0.0), (102, 3, 0.0),
+            (102, 4, 0.0), (102, 2, 7.5), (102, 2, 10.0),
+            (104, 0, 0.0), (105, 0, 0.0), (106, 0, 0.0),
+        ];
+        for ((target, key, value) in move requests) {
+            let e = expect(b, 17, frame);
+            if (e.input.target != target || e.input.key != key || e.input.x != value) { abort(); }
+        }
+    }
+    // Only the original enabled button can send the final action.
+    let sentinel = expect(b, 17, frame);
+    if (sentinel.input.target != frame + 60 || sentinel.input.key != 0) { abort(); }
+}
+
+export fn controls(b: &qt::Qt, frame: u64) -> void {
+    let @s = scene(frame);
+    s.nodes[0].anchor = s.nodes[0].cursor;
+    add_controls(&mut s, false);
+    invalid_ranges(b, &mut s);
+    if (!p::submit(b, &s)) { abort(); }
+    let _ = expect(b, 16, frame);
+    actions(b, frame, false);
+    if (!unsafe { some_qt_test_replace_pair() }) { abort(); }
+    let pair = expect(b, 9, frame);
+    if (pair.input.start != 1 || pair.input.length != 4 ||
+        !bytes::equal(&pair.bytes[..], "+")) { abort(); }
+    let @disabled = scene(frame + 1);
+    add_controls(&mut disabled, true);
+    disabled.nodes[0].flags = 10;
+    disabled.nodes[0].cursor = disabled.nodes[0].anchor;
+    disabled.nodes[0].rect.x += 4.0;
+    disabled.nodes[0].offset = len(&disabled.bytes[..]);
+    disabled.nodes[0].length = 8;
+    bytes::append(&mut disabled.bytes, "Disabled");
+    if (!p::submit(b, &disabled)) { abort(); }
+    let _ = expect(b, 16, frame + 1);
+    actions(b, frame + 1, true);
+    if (!unsafe { some_qt_test_disabled() }) { abort(); }
+}
+
+fn bidi_geometry(b: &qt::Qt, frame: u64) -> u64 {
+    let @s = scene(frame);
+    let offset = len(&s.bytes[..]);
+    let value: [u8; 8] = [65, 215, 144, 215, 145, 215, 146, 66];
+    bytes::append(&mut s.bytes, &value[..]);
+    s.nodes[0].value_offset = offset;
+    s.nodes[0].value_length = len(&value[..]);
+    s.nodes[0].anchor = 3;
+    s.nodes[0].cursor = 5;
+    s.commands[2].offset = offset;
+    s.commands[2].length = len(&value[..]);
+    let run = s.commands[2];
+    let request = p::TextRequest { width: run.rect.w, size: run.size, flags: run.flags,
+        offset: offset, length: run.length, cursor: s.nodes[0].anchor, x: 0.0, y: 0.0 };
+    let @point = [p::metrics()];
+    if (!p::measure(b, &[request], &s.bytes[..], &mut point[..])) { abort(); }
+    let anchor = run.rect.x + point[0].caret_x;
+    if (!p::submit(b, &s)) { abort(); }
+    let shown = expect(b, 16, frame);
+    if (!unsafe { some_qt_test_bidi(anchor) }) {
+        out::write_bytes("Incorrect bidirectional text geometry.\n");
+        abort();
+    }
+    shown.input.time_ms
+}
+
+fn idle_update(b: &qt::Qt, exposed: bool) -> void {
+    // A synchronous update drains earlier requests on the window thread.
+    if (!unsafe { some_qt_test_update(exposed) }) { abort(); }
+    while (true) {
+        match (p::poll(b)) {
+            Option::Some(e) => {
+                let kind = e.input.kind;
+                if (kind == 12 || kind == 13 || kind == 14 || kind == 16) { abort(); }
+            },
+            Option::None => { return; },
+        }
+    }
+}
+
+fn pacing(b: &qt::Qt) -> u64 {
+    // Complete an idle refresh. Block the next one while the worker
+    // submits two scenes through the ordinary backend queue.
+    idle_update(b, true);
+    if (!unsafe { some_qt_test_pause_refresh(true) }) { abort(); }
+    let first = scene(9);
+    if (!p::submit(b, &first)) { abort(); }
+    // A synchronous round trip waits until the window has the scene.
+    if (!unsafe { some_qt_test_update(true) }) { abort(); }
+    match (p::poll(b)) {
+        Option::Some(e) => { if (e.input.kind != 16 || e.input.frame != 9) { abort(); } },
+        Option::None => abort(),
+    }
+    let second = scene(10);
+    if (!p::submit(b, &second)) { abort(); }
+    idle_update(b, true);
+    if (!unsafe { some_qt_test_pause_refresh(false) }) { abort(); }
+    if (!unsafe { some_qt_test_update(true) }) { abort(); }
+    expect(b, 16, 10).input.time_ms
+}
+
+fn visibility_clock(b: &qt::Qt) -> void {
+    set_visible(false);
+    p::request(b, 0);
+    p::request(b, 0);
+    idle_update(b, false);
+    set_visible(true);
+    let _ = expect(b, 12, 1);
+    idle_update(b, true);
+}
+
+fn queued(b: &qt::Qt, kind: i32) -> p::Input {
+    match (p::poll(b)) {
+        Option::Some(e) => {
+            if (e.input.kind != kind || e.input.frame != 1) { abort(); }
+            e.input
+        },
+        Option::None => abort(),
+    }
+}
+
+fn desktop_input(b: &qt::Qt) -> void {
+    if (!unsafe { some_qt_test_input_devices() }) { abort(); }
+    let _ = expect(b, 3, 1);
+    for (key in 1..3) {
+        let down = queued(b, 23);
+        let up = queued(b, 24);
+        if (down.key != key || up.key != key || down.x != 35.0 || down.y != 80.0) { abort(); }
+    }
+    let keys: [(i32, u32, &[u8]); 5] = [(65, 1, "A"), (81, 6, "@"), (83, 2, ""),
+        (1001, 0, ""), (1024, 0, "")];
+    for ((code, mods, text) in move keys) {
+        let down = queued(b, 7);
+        if (down.key != code || (down.mods & 15) != mods) { abort(); }
+        if (len(text) != 0) {
+            let commit = next_event(b);
+            if (commit.input.kind != 9 || commit.input.key != 0 ||
+                !bytes::equal(&commit.bytes[..], text)) { abort(); }
+        }
+        if (queued(b, 8).key != code) { abort(); }
+    }
+    if (qt::accept_file_drops(99, true) || !unsafe { some_qt_test_drops(false) }) { abort(); }
+    if (!qt::accept_file_drops(0, true) || !unsafe { some_qt_test_drops(true) }) { abort(); }
+    for (i in 0..2) {
+        let e = next_event(b);
+        if (e.input.kind != 25 || e.input.start != i || e.input.length != 2 ||
+            e.input.x != 32.0 || e.input.y != 48.0 || (e.input.mods & 1) == 0) { abort(); }
+        if (i == 0 && !bytes::equal(&e.bytes[..], "/tmp/file 1")) { abort(); }
+        if (i == 1 && !bytes::equal(&e.bytes[..], &[47, 116, 109, 112, 47, 43, 195, 169])) { abort(); }
+    }
+    if (!qt::accept_file_drops(0, false) || !unsafe { some_qt_test_drops(false) }) { abort(); }
+}
+
+export fn wheel_batch(b: &qt::Qt) -> void {
+    if (!unsafe { some_qt_test_wheel_batch() }) { abort(); }
+    // Include reversals, axis changes, zero motion, phase boundaries and
+    // a wheel without phases. All 64 updates must contribute to 192.
+    let expected: [(f64, f64); 14] = [
+        (0.0, 1.0), (0.0, 2.0), (0.0, 192.0), (0.0, -11.0), (4.0, -9.0),
+        (-1.0, -4.0), (0.0, -4.0), (0.0, 0.0), (0.0, 0.0), (0.0, 8.0),
+        (0.0, 9.0), (0.0, 10.0), (0.0, 11.0), (0.0, 25.0),
+    ];
+    // Window managers can post events before the first wheel. The batch
+    // itself runs in one call on the window thread and must stay contiguous.
+    let @last: u64 = 0;
+    for (i in 0..len(&expected[..])) {
+        let (dx, dy) = expected[i];
+        let e = if (i == 0) { expect(b, 6, 1).input } else { queued(b, 6) };
+        if (e.x != 30.0 || e.y != 60.0 || e.dx != dx || e.dy != dy || e.time_ms < last) { abort(); }
+        last = e.time_ms;
+    }
+    let moved = queued(b, 6);
+    let shifted = queued(b, 6);
+    if (moved.x != 31.0 || moved.dy != 14.0 || (moved.mods & 1) != 0 ||
+        shifted.x != 31.0 || shifted.dy != 15.0 || (shifted.mods & 1) == 0) { abort(); }
+    let _ = queued(b, 7);
+    if (queued(b, 6).dy != 16.0) { abort(); }
+    let _ = queued(b, 8);
+}
+
+fn editor_event(b: &qt::Qt, kind: i32) -> p::Event {
+    let e = next_event(b);
+    if (e.input.kind != kind || e.input.frame != 3) { abort(); }
+    move e
+}
+
+fn edit_sequence(b: &qt::Qt) -> void {
+    if (!unsafe { some_qt_test_edits() }) { abort(); }
+    // Neither a non-text paste nor a separator-only paste may delete the selection.
+    let paste = expect(b, 9, 3);
+    if (paste.input.target != 72 || !bytes::equal(&paste.bytes[..], "onetwo")) { abort(); }
+    let first = editor_event(b, 9);
+    if (first.input.target != 72 || !bytes::equal(&first.bytes[..], "B")) { abort(); }
+    let selected = editor_event(b, 20);
+    if (selected.input.key != 1 || selected.input.target != 72 ||
+        selected.input.start != 2 || selected.input.length != 1) { abort(); }
+    let live = editor_event(b, 10);
+    if (live.input.start != 1 || !bytes::equal(&live.bytes[..], "uv")) { abort(); }
+    if (first.input.time_ms > selected.input.time_ms || selected.input.time_ms > live.input.time_ms) { abort(); }
+    let cleared = editor_event(b, 10);
+    if (len(&cleared.bytes[..]) != 0) { abort(); }
+    let _ = editor_event(b, 11);
+
+    let spanning = editor_event(b, 9);
+    if (spanning.input.start != 0 || spanning.input.length != 6 ||
+        !bytes::equal(&spanning.bytes[..], "Z")) { abort(); }
+    let _ = editor_event(b, 10);
+    let separate = editor_event(b, 9);
+    if (separate.input.start != 0 || separate.input.length != 5 ||
+        !bytes::equal(&separate.bytes[..], "+A")) { abort(); }
+    let caret = editor_event(b, 20);
+    if (caret.input.key != 1 || caret.input.target != 72 ||
+        caret.input.start != 1 || caret.input.length != 0) { abort(); }
+    let _ = editor_event(b, 10);
+}
+
+fn present(b: &qt::Qt, frame: u64, scale: f64) -> u64 {
+    let s = scene(frame);
+    if (!p::submit(b, &s)) { abort(); }
+    let e = expect(b, 16, frame);
+    if (e.input.scale != scale || !unsafe { some_qt_test_raster() }) { abort(); }
+    e.input.time_ms
+}
+
+fn change_screen(b: &qt::Qt, frame: u64, scaled: bool) -> u64 {
+    if (!unsafe { some_qt_test_screen(scaled) }) { abort(); }
+    let scale = if (scaled) { 1.5 } else { 1.0 };
+    while (true) {
+        let resized = expect(b, 2, frame - 1);
+        if (resized.input.scale == scale) { break; }
+    }
+    present(b, frame, scale)
+}
+
+fn paragraphs(phase: i32, frame: u64) -> p::Scene {
+    let @s = p::scene(frame);
+    let @value = bytes::copy("top\nA");
+    if (phase == 0) { bytes::append(&mut value, &[240, 159, 154, 128]); }
+    else { bytes::append(&mut value, &[195, 169]); }
+    let second = len(&value[..]) + 1;
+    bytes::append(&mut value, "\nSecond\nend");
+    if (phase == 0) { bytes::append(&mut s.bytes, &value[..]); }
+    else if (phase == 1) { bytes::append(&mut s.bytes, &[195, 169]); }
+    let flags: u32 = if (phase == 0) { 73 } else if (phase == 1) { 201 } else { 193 };
+    let node = p::Semantic { id: 72, role: 3, flags: flags, rect: p::rect(16.0, 20.0, 256.0, 80.0),
+        caret: p::rect(35.0, 60.0, 1.0, 20.0), offset: 0, length: 0, value_offset: 0,
+        value_length: len(&s.bytes[..]), anchor: 5, cursor: second + 2, range: p::no_range(),
+        replace_start: if (phase == 1) { 5 } else { 0 }, replace_length: if (phase == 1) { 4 } else { 0 } };
+    push(&mut s.nodes, node);
+    let rows: [(usize, usize, f64); 2] = [(4, second - 1, 20.0), (second, second + 6, 60.0)];
+    for ((start, end, y) in move rows) {
+        let @run = p::draw(3, p::rect(16.0, y, 256.0, 40.0), 0xff112233);
+        run.size = 17.0;
+        run.resource = node.id;
+        run.text_start = start;
+        run.offset = len(&s.bytes[..]);
+        run.length = end - start;
+        bytes::append(&mut s.bytes, &value[start..end]);
+        push(&mut s.commands, run);
+    }
+    move s
+}
+
+fn document_input(b: &qt::Qt, frame: u64) -> void {
+    let cut = expect(b, 9, frame);
+    if (cut.input.key != 15 || cut.input.start != 5 || cut.input.length != 7) { abort(); }
+    let paste = expect(b, 9, frame);
+    if (paste.input.key != 16 || !bytes::equal(&paste.bytes[..], "a\nb\nc")) { abort(); }
+    let commit = expect(b, 9, frame);
+    if (commit.input.key != 0 || !bytes::equal(&commit.bytes[..], "x\ny")) { abort(); }
+    let selected = expect(b, 20, frame);
+    if (selected.input.key != 1 || selected.input.start != 8 || selected.input.length != 2) { abort(); }
+    let preedit = expect(b, 10, frame);
+    if (preedit.input.start != 2 || !bytes::equal(&preedit.bytes[..], "u\nv")) { abort(); }
+    let clear = next_event(b);
+    if (clear.input.kind != 10 || clear.input.target != 72 || len(&clear.bytes[..]) != 0) { abort(); }
+    for (count in 1..4) {
+        if (expect(b, 4, frame).input.key != count) { abort(); }
+        let _ = expect(b, 5, frame);
+    }
+}
+
+fn document(b: &qt::Qt) -> u64 {
+    let @last: u64 = 0;
+    for (phase in 0..3) {
+        let frame = 11 + (phase as u64);
+        let s = paragraphs(phase, frame);
+        if (!p::submit(b, &s)) { abort(); }
+        last = expect(b, 16, frame).input.time_ms;
+        if (!unsafe { some_qt_test_document(phase) }) {
+            out::write_bytes("Incorrect multiline text or character geometry.\n");
+            abort();
+        }
+        if (phase == 0) { document_input(b, frame); }
+        let event = next_event(b);
+        if (event.input.kind != 17 || event.input.key != 5 || event.input.target != 72 ||
+            event.input.start != 0 || event.input.length != 2) { abort(); }
+        if (phase == 1) {
+            let codes: [i32; 11] = [17, 18, 19, 20, 23, 24, 25, 26, 70, 79, 83];
+            for (code in move codes) {
+                let mods: u32 = if (code >= 65) { 2 } else { 0 };
+                if (!driver::key(code, mods) || expect(b, 7, frame).input.key != code) { abort(); }
+                let _ = expect(b, 8, frame);
+            }
+        }
+    }
+    last
+}
+
+// Both windows give their focused field the same semantic ID. Qt must
+// accept a commit only in the window that owns the system input method.
+fn window_focus(b: &qt::Qt) -> void {
+    if (!p::open_window(b, 1, 91, "Second editor", p::window_spec(320, 240))) { abort(); }
+    let ready = expect(b, 1, 0);
+    if (ready.input.window != 1) { abort(); }
+    let other = scene(1);
+    if (!p::submit_to(b, 1, &other)) { abort(); }
+    let shown = expect(b, 16, 1);
+    if (shown.input.window != 1 || !unsafe { some_qt_test_ime_focus() }) { abort(); }
+    while (true) {
+        let e = next_event(b);
+        if (e.input.kind == 9) {
+            if (e.input.target != 72 || !bytes::equal(&e.bytes[..], "active")) { abort(); }
+            let clear = next_event(b);
+            if (clear.input.kind != 10 || clear.input.window != e.input.window) { abort(); }
+            break;
+        }
+        if (e.input.kind == 13 || e.input.kind == 14) { abort(); }
+    }
+    if (!p::close_window(b, 1)) { abort(); }
+}
+
+fn query_until_closed(b: &qt::Qt, started: w::Event) -> void {
+    let request = p::TextRequest { width: 200.0, size: 16.0, flags: 0, offset: 0,
+        length: 1, cursor: 1, x: 0.0, y: 0.0 };
+    let @out = [p::metrics()];
+    w::signal(&started);
+    for (i in 0..8) {
+        if (!p::measure(b, &[request], "x", &mut out[..])) { return; }
+        if (out[0].w <= 0.0) { abort(); }
+    }
+}
+
+fn run(b: &qt::Qt, first: bool) -> void {
+    let ready = next_event(b);
+    if (ready.input.kind != 1 || ready.input.frame != 0) { abort(); }
+    let @last = present(b, 1, 1.0);
+    let @frame: u64 = 1;
+    if (first) {
+        visibility_clock(b);
+        wheel_batch(b);
+        desktop_input(b);
+        let _ = change_screen(b, 2, true);
+        let _ = change_screen(b, 3, false);
+        edit_sequence(b);
+        if (!unsafe { some_qt_test_notifications(true) }) { abort(); }
+        controls(b, 4);
+        let _ = bidi_geometry(b, 6);
+        if (!unsafe { some_qt_test_notifications(false) }) { abort(); }
+        let _ = change_screen(b, 7, true);
+        let _ = bidi_geometry(b, 8);
+        let _ = pacing(b);
+        window_focus(b);
+        last = document(b);
+        frame = 13;
+    }
+    for (n in 0..4) {
+        let wake = w::event();
+        p::arm(b, &wake);
+        p::request(b, 9000);
+        p::request(b, 2);
+        w::wait(&wake);
+        let tick = expect(b, 12, frame);
+        if (tick.input.time_ms < last + 2) { abort(); }
+        last = tick.input.time_ms;
+    }
+    // Leave a timer pending and race a second worker's synchronous query
+    // against the shutdown handshake. The root must release both callers.
+    p::request(b, 60000);
+    if (!driver::close()) { abort(); }
+    let _ = expect(b, 13, frame);
+    let ready_to_finish = w::event();
+    let started = w::event();
+    p::arm(b, &ready_to_finish);
+    let child = spawn(|| with (q = b, wake = clone(&started)) query_until_closed(q, move wake));
+    w::wait(&started);
+    p::finish(b);
+    w::wait(&ready_to_finish);
+    join(move child);
+}
+
+export fn exercise() -> void {
+    if (!unsafe { some_qt_test_offscreen() }) { abort(); }
+    let unused = qt::backend();
+    let stopped = w::event();
+    p::arm(&unused, &stopped);
+    p::finish(&unused);
+    w::wait(&stopped);
+    p::serve(&unused, "Already stopped", 100, 100);
+    if (unsafe { some_qt_test_starts() } != 0) {
+        out::write_bytes("A stopped backend recreated the application.\n");
+        abort();
+    }
+    for (i in 0..8) {
+        let b = qt::backend();
+        let child = spawn(|| with (q = &b, first = i == 0) run(q, first));
+        p::serve(&b, "Offscreen lifecycle", 320, 240);
+        join(move child);
+    }
+    if (unsafe { some_qt_test_starts() } != 8) { abort(); }
+}

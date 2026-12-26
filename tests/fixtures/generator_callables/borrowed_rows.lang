@@ -1,0 +1,27 @@
+import /string;
+
+struct File { name: String; }
+struct Model { files: Array<File>; }
+
+fn boot() -> Model { Model { files: [File { name: new() }] } }
+
+gen rows(files: &[File]) -> &[u8] {
+    for (file in files) { yield (*file).name.as_bytes(); }
+}
+
+fn view(model: &Model) -> void {
+    let @items = rows(&(*model).files[..]);
+    let @count = 0;
+    for (name in &mut items) {
+        if (len(name) != 0) { abort(); }
+        count += 1;
+    }
+    if (count != 1) { abort(); }
+}
+
+fn run<S>(@init: fn() -> S, @build: fn(&S) -> void) -> void {
+    let model = init();
+    build(&model);
+}
+
+fn main() -> void { run(boot, view); }

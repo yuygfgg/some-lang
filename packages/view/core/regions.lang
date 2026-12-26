@@ -1,0 +1,99 @@
+import /bytes as bytes;
+import /collections as c;
+import ./layout as l;
+import ./widget as w;
+import ./tree as t;
+import view/platform as p;
+
+// A group belongs to one mounted control. The snapshot owns the names and
+// rectangles even if the next build changes the control's data or order.
+export struct Item { id: u64; area: w::Region; }
+export struct Group { owner: u64; items: Array<Item>; }
+
+export fn prepare(owner: u64, areas: Array<w::Region>, previous: &[Group],
+    next: &mut u64) -> Result<Group, t::BuildError> {
+    let @prior = c::map::<i64, u64>();
+    for (group in previous) {
+        if ((*group).owner == owner) {
+            for (item in &(*group).items[..]) {
+                let _ = c::map_insert(&mut prior, (*item).area.key, (*item).id);
+            }
+            break;
+        }
+    }
+    let @seen = c::set::<i64>();
+    let @items = array::<Item>();
+    for (area in move areas) {
+        if (!c::set_insert(&mut seen, area.key)) {
+            return Result::Err(t::BuildError::DuplicateKey(area.key));
+        }
+        let id = match (c::map_get(&prior, area.key)) {
+            Option::Some(existing) => *existing,
+            _ => {
+                if (*next == 0xffffffffffffffff) { return Result::Err(t::BuildError::Exhausted); }
+                let id = *next;
+                *next += 1;
+                id
+            },
+        };
+        push(&mut items, Item { id: id, area: move area });
+    }
+    Result::Ok(Group { owner: owner, items: move items })
+}
+
+export fn anchor(groups: &[Group], owner: u64, key: i64, fallback: p::Rect) -> p::Rect {
+    for (group in groups) {
+        if ((*group).owner != owner) { continue; }
+        for (item in &(*group).items[..]) {
+            if ((*item).area.key == key) { return (*item).area.bounds; }
+        }
+    }
+    fallback
+}
+
+// An empty group has no targets. Without a group the control accepts the
+// whole box. The caller has already checked the control and its clip chain.
+export fn hit(groups: &[Group], owner: u64, x: f64, y: f64) -> (bool, Option<i64>) {
+    for (group in groups) {
+        if ((*group).owner != owner) { continue; }
+        let @n = len(&(*group).items[..]);
+        while (n > 0) {
+            n -= 1;
+            let area = &(*group).items[n].area;
+            if (l::contains((*area).bounds, (*area).radius, x, y)) {
+                return (true, Option::Some((*area).key));
+            }
+        }
+        return (false, Option::None);
+    }
+    (true, Option::None)
+}
+
+export fn resolve(groups: &[Group], target: u64) -> (u64, Option<i64>) {
+    for (group in groups) {
+        for (item in &(*group).items[..]) {
+            if ((*item).id == target && len(&(*item).area.label[..]) != 0) {
+                return ((*group).owner, Option::Some((*item).area.key));
+            }
+        }
+    }
+    (target, Option::None)
+}
+
+export fn describe(groups: &[Group], owner: u64, clip: p::Rect, out: &mut p::Scene) -> void {
+    for (group in groups) {
+        if ((*group).owner != owner) { continue; }
+        for (item in &(*group).items[..]) {
+            let r = l::intersect((*item).area.bounds, clip);
+            let name = &(*item).area.label[..];
+            if (r.w <= 0.0 || r.h <= 0.0 || len(name) == 0) { continue; }
+            let offset = len(&(*out).bytes[..]);
+            bytes::append(&mut (*out).bytes, name);
+            push(&mut (*out).nodes, p::Semantic { id: (*item).id, role: 2, flags: 0,
+                rect: r, caret: r, offset: offset, length: len(name), value_offset: 0,
+                value_length: 0, anchor: 0, cursor: 0, range: p::no_range(),
+                replace_start: 0, replace_length: 0 });
+        }
+        break;
+    }
+}

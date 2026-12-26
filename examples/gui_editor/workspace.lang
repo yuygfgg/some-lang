@@ -1,0 +1,131 @@
+import /bytes as bytes;
+import /num as num;
+import /string as str;
+import /sync;
+import /unwrap;
+import view;
+import view/controls/themes as themes;
+import ./notebook as book;
+import ./brand as brand;
+
+struct Detail { undo: bool; redo: bool; lines: usize; bytes: usize; }
+
+fn details(d: &document::Document) -> Detail {
+    Detail { undo: document::can_undo(d), redo: document::can_redo(d),
+        lines: document::count(d), bytes: document::length(d) }
+}
+
+fn quiet(name: &[u8], msg: book::Msg, enabled: bool) -> View<book::Msg> {
+    let b: Button<book::Msg> = button(name).style(themes::quiet).padding([6, 9]).height(34);
+    if (enabled) { (move b).on_press(move msg).into_view() } else { (move b).into_view() }
+}
+
+fn spacer() -> View<book::Msg> { text("").width(layout::Length::Fill).into_view() }
+
+fn tools(m: &book::Model, detail: Detail) -> View<book::Msg> {
+    let enabled = book::ready(m);
+    let w = (*m).width;
+    let @buttons = array::<View<book::Msg>>();
+    if (w >= 770.0) {
+        push(&mut buttons, canvas(brand::mark).width(40).height(40).rounded(11).fill(brand::colors().accent).into_view());
+        push(&mut buttons, text("Margins").size(21).bold().padding([0, 7]).width(112).into_view());
+    }
+    // Each command keeps its identity when a resize moves the buttons.
+    if (w >= 390.0) { push(&mut buttons, quiet("New", book::Msg::Request(book::Next::New), enabled).key(1)); }
+    push(&mut buttons, quiet("Open", book::Msg::Request(book::Next::Open), enabled).key(2));
+    let save: Button<book::Msg> = button("Save").height(34).width(68).key(3);
+    if (enabled) { push(&mut buttons, (move save).on_press(book::Msg::Save(false)).into_view()); }
+    else { push(&mut buttons, (move save).into_view()); }
+    if (w >= 480.0) { push(&mut buttons, quiet("Save As", book::Msg::Save(true), enabled).key(4)); }
+    push(&mut buttons, spacer());
+    if (w >= 560.0) {
+        push(&mut buttons, quiet("Undo", book::Msg::Undo, enabled && detail.undo).key(5));
+        push(&mut buttons, quiet("Redo", book::Msg::Redo, enabled && detail.redo).key(6));
+    }
+    if (w >= 640.0) {
+        let wrap = if ((*m).wrap) { "Unwrap" } else { "Wrap" };
+        push(&mut buttons, quiet(wrap, book::Msg::Wrap, enabled).key(7));
+    }
+    push(&mut buttons, quiet("Find", book::Msg::Search(true), enabled).key(8));
+    row(move buttons).spacing(4).align_y(layout::Align::Center)
+        .height(42).width(layout::Length::Fill).into_view()
+}
+
+fn typed(value: str::String) -> book::Msg { book::Msg::Query(move value) }
+
+fn search_bar(m: &book::Model) -> View<book::Msg> {
+    row([
+        text_input("Find in document", &(*m).query[..]).on_input(typed)
+            .on_submit(book::Msg::Find).request_focus((*m).focus).height(38).into_view(),
+        quiet("Next", book::Msg::Find, len(&(*m).query[..]) != 0),
+        quiet("Done", book::Msg::Search(false), true),
+    ]).height(38).width(layout::Length::Fill).spacing(6).align_y(layout::Align::Center).into_view()
+}
+
+fn stats(detail: Detail) -> Array<u8> {
+    let @info = num::format_radix(detail.lines, 10).unwrap();
+    let bytes = num::format_radix(detail.bytes, 10).unwrap();
+    bytes::append(&mut info, if (detail.lines == 1) { " line   /   " } else { " lines   /   " });
+    bytes::append(&mut info, &bytes[..]);
+    bytes::append(&mut info, " bytes   /   UTF-8");
+    move info
+}
+
+fn footer(m: &book::Model, detail: Detail) -> View<book::Msg> {
+    let @row_items = array::<View<book::Msg>>();
+    let @name = book::name(m);
+    if (book::modified(m)) { bytes::append(&mut name, "   *"); }
+    let status = &(*m).status[..];
+    let value = if (len(status) == 0) { &name[..] } else { status };
+    push(&mut row_items, text(value).size(13).width(layout::Length::Fill).into_view());
+    if ((*m).width > 530.0 && len(status) == 0) {
+        let count = stats(detail);
+        push(&mut row_items, text(&count[..]).size(13).into_view());
+    }
+    row(move row_items).height(22).width(layout::Length::Fill)
+        .align_y(layout::Align::Center).padding([0, 4]).into_view()
+}
+
+fn confirmation(reason: book::Prompt) -> View<book::Msg> {
+    let (title, detail, retry) = match (reason) {
+        book::Prompt::Unsaved => ("Save changes?", "Discarding removes all unsaved edits.", false),
+        book::Prompt::Conflict => ("File changed on disk", "Save your edits under a different name to keep both versions.", true),
+        book::Prompt::WriteFailed => ("Cannot save this file", "Choose another location to save your edits.", true),
+    };
+    let @actions = [quiet("Cancel", book::Msg::Cancel, true).request_focus(1), spacer()];
+    if (!retry) { push(&mut actions, quiet("Discard", book::Msg::Discard, true)); }
+    let label = if (retry) { "Save As" } else { "Save" };
+    push(&mut actions, button(label).on_press(book::Msg::Save(retry)).height(34).into_view());
+    column([
+        text(title).size(20).bold().into_view(),
+        text(detail).size(14).wrap().into_view(),
+        row(move actions).align_y(layout::Align::Center).spacing(5).width(layout::Length::Fill).into_view(),
+    ]).spacing(18).padding(22).width(368).style(themes::card).into_view()
+}
+
+export fn screen(m: &book::Model) -> View<book::Msg> {
+    let detail = (*m).buffer.data.try_with(details).unwrap();
+    let compact = (*m).width < 580.0;
+    let @items = [tools(m, detail)];
+    if ((*m).searching) { push(&mut items, search_bar(m)); }
+    let @body = text_editor("Document", &(*m).buffer).on_edit(book::Msg::Changed)
+        .word_wrap((*m).wrap).key(1).size(17).padding(if (compact) { 14 } else { 28 });
+    if (!book::ready(m)) { body = (move body).read_only(); }
+    if (!(*m).searching) { body = (move body).request_focus((*m).focus); }
+    push(&mut items, (move body).into_view());
+    push(&mut items, footer(m, detail));
+    let panel = column(move items).padding(if (compact) { 10 } else { 18 }).spacing(10)
+        .width(layout::Length::Fill).height(layout::Length::Fill).into_view();
+    match (book::prompt(m)) {
+        Option::Some(reason) => dialog(move panel, confirmation(reason), book::Msg::Cancel),
+        Option::None => stack([move panel]).into_view(),
+    }
+}
+
+export fn app() -> Application<book::Model, book::Msg, Command<book::Msg>> {
+    let @theme = brand::colors();
+    theme.focus = 0xff629997;
+    application(book::boot, book::update, screen).window_theme(theme)
+        .title("Margins").window_title(book::caption).size(920, 680).min_size(390, 280)
+        .on_event(book::observe).on_close(book::close).exit_when(book::done)
+}

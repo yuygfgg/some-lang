@@ -1,0 +1,73 @@
+import view;
+import view/effects as fx;
+import view/controls/themes as themes;
+import view/headless as h;
+import /unwrap;
+import /bytes as bytes;
+
+struct Model { colors: Array<u32>; clicks: i64; }
+enum Msg { Shuffle }
+
+fn boot() -> Model { Model { colors: [0xff000000, 0xffbbbbaa], clicks: 0 } }
+fn update(m: &mut Model, msg: Msg) -> void {
+    (*m).clicks += 1;
+}
+
+gen swatch_rows(colors: &[u32]) -> View<Msg> {
+    for (c in colors) { yield text("Swatch").fill(*c).height(210).into_view(); }
+}
+
+fn toolbar() -> View<Msg> {
+    row([
+        text("Swatches").size(20).width(layout::Length::Fill).into_view(),
+        button("Shuffle").on_press(Msg::Shuffle)
+            .width(104).height(36).style(toolbar_primary).into_view(),
+    ]).spacing(12).padding([0, 14]).align_y(layout::Align::Center)
+        .width(layout::Length::Fill).height(layout::Length::Fill).into_view()
+}
+
+fn screen(m: &Model) -> View<Msg> {
+    let palette = column(swatch_rows(&(*m).colors[..])).into_view();
+    stack([
+        scrollable(move palette).height(layout::Length::Fill).into_view(),
+        container(toolbar()).height(64).width(layout::Length::Fill)
+            .style(themes::glass).block_input().backdrop_filter(fx::gaussian(7.0))
+            .inset_top(24).inset_horizontal(20).into_view(),
+    ]).into_view()
+}
+
+fn toolbar_primary(t: &Theme, status: ButtonStatus) -> Paint {
+    let fill = match (status) {
+        ButtonStatus::Active => (*t).accent,
+        ButtonStatus::Hovered => (*t).hover_accent,
+        ButtonStatus::Pressed => (*t).down_accent,
+        ButtonStatus::Disabled => (*t).muted,
+    };
+    paint().background(fill).color((*t).on_accent)
+        .radius(11).focus_ring((*t).focus)
+}
+
+fn main() -> void {
+    let v = toolbar();
+    if (v.root.span != 3 || v.root.settings.box.padding.left != 14.0) { abort(); }
+    let backend = h::backend([h::pointer(4, 400.0, 54.0), h::pointer(5, 400.0, 54.0)]);
+    let m = application(boot, update, screen).size(480, 320).run_model(&backend).unwrap();
+    if (m.clicks != 1) { abort(); }
+    let scene = h::last_scene(&backend);
+    if (len(&scene.effects[..]) == 0 || scene.effects[0].radius != 21.0
+        || scene.samples[scene.effects[0].offset] != 1.0) { abort(); }
+    let @found = 0;
+    for (n in &scene.nodes[..]) {
+        let label = &scene.bytes[(*n).offset..(*n).offset + (*n).length];
+        let r = (*n).rect;
+        if (bytes::equal(label, "Shuffle")) {
+            if (r.x != 342.0 || r.y != 38.0 || r.w != 104.0 || r.h != 36.0) { abort(); }
+            found += 1;
+        }
+        if (bytes::equal(label, "Swatches")) {
+            if (r.w != 296.0 || r.x != 34.0) { abort(); }
+            found += 1;
+        }
+    }
+    if (found != 2) { abort(); }
+}

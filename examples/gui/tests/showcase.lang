@@ -1,0 +1,45 @@
+import view;
+import view/qt as qt;
+import view/qt/driver as driver;
+import ../library as app;
+import /random as random;
+import /string as str;
+import /unwrap;
+
+fn boot() -> app::Library {
+    let @m = app::boot();
+    m.random = random::seed(203);
+    move m
+}
+
+fn advance(stage: &mut i64, m: &app::Library, e: platform::Input) -> void {
+    if (e.kind != 16) { return; }
+    if (*stage == 0 && driver::has_button("Shuffle")) {
+        if (!driver::capture("palette.png")) { abort(); }
+        if (!driver::pointer(4, 256.0, 225.0) || !driver::pointer(5, 256.0, 225.0)) { abort(); }
+    } else if (*stage == 1 && (*m).selected == 2 && driver::has_label("#5574E7")) {
+        if (!driver::capture("selected.png") || !driver::click("View")) { abort(); }
+    } else if (*stage == 2 && (*m).menu && driver::has_button("Dark theme")) {
+        if (!driver::capture("menu.png") || !driver::click("Dark theme")) { abort(); }
+    } else if (*stage == 3 && (*m).dark && driver::has_button("Shuffle")) {
+        if (!driver::capture("dark.png") || !driver::click("Shuffle")) { abort(); }
+    } else if (*stage == 4 && (*m).changes == 1) {
+        if (!driver::wheel(254.0, 305.0, 360)) { abort(); }
+    } else if (*stage == 5 && !driver::has_label("Studio palette")) {
+        if (!driver::capture("scroll.png") || !driver::resize(424, 572)) { abort(); }
+    } else if (*stage == 6 && (*m).width < 450.0 && !driver::has_label("Selected color")) {
+        if (!driver::capture("compact.png") || !driver::close()) { abort(); }
+    } else { return; }
+    *stage += 1;
+}
+
+fn main() -> void {
+    let backend = qt::backend();
+    let m = application(boot, app::update, app::screen)
+        .on_event(|m, e| with (stage = 0) {
+            advance(&mut stage, m, (*e).input);
+            app::observe(m, e)
+        }).title("Palette test").size(920, 630).run_model(&backend).unwrap();
+    if (m.selected != 2 || !m.dark || m.changes != 1 || m.width != 424.0 || m.menu) { abort(); }
+    if (!str::equal(str::as_bytes(&m.names[1]), "Lapis")) { abort(); }
+}

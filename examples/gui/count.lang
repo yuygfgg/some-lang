@@ -1,0 +1,34 @@
+import view;
+import /string as str;
+import /fmt/digits as decimal;
+import /unwrap;
+
+export enum Msg { Increment, Decrement, Reset }
+
+export fn boot() -> i64 { 0 }
+
+export fn update(n: &mut i64, msg: Msg) -> void {
+    match (msg) {
+        Msg::Increment => { *n += 1; },
+        Msg::Decrement => { *n -= 1; },
+        Msg::Reset => { *n = 0; },
+    }
+}
+
+export fn digits(n: i64) -> str::String {
+    let @buffer: [u8; 20] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    let start = decimal::signed(n, &mut buffer[..]);
+    str::from(&buffer[start..]).unwrap()
+}
+
+export fn screen(n: &i64) -> View<Msg> {
+    column([
+        text("COUNTER").size(13).bold().foreground(0xff727e96).into_view(),
+        text_owned(digits(*n)).size(56).bold().into_view(),
+        row([
+            button("-").on_press(Msg::Decrement).style(secondary).width(56).height(44).into_view(),
+            button("Reset").on_press(Msg::Reset).style(secondary).width(94).height(44).into_view(),
+            button("+").on_press(Msg::Increment).width(56).height(44).into_view(),
+        ]).spacing(10).into_view(),
+    ]).align_x(layout::Align::Center).align_y(layout::Align::Center).spacing(18).into_view()
+}

@@ -1,0 +1,29 @@
+import view;
+import view/headless as h;
+import /unwrap;
+
+fn update(m: &mut bool, impossible: bool) -> void { abort() }
+fn screen(group: &bool) -> View<bool> {
+    if (!*group) { return text("Ready").into_view(); }
+    row([
+        text("Small").size(12).into_view(),
+        text("Large").size(24).into_view(),
+    ]).align_y(layout::Align::Baseline).spacing(8).into_view()
+}
+
+fn main() -> void {
+    // A container can merge several empty binding arrays. No action exists
+    // in either tree. Pointer input must not call the update function.
+    for (group in [false, true]) {
+        let b = h::backend([h::pointer(4, 20.0, 20.0), h::pointer(5, 20.0, 20.0)]);
+        let boot = || with (value = group) value;
+        if (application(move boot, update, screen).size(160, 48).run_model(&b).unwrap() != group) {
+            abort();
+        }
+        let scene = h::last_scene(&b);
+        if (len(&scene.nodes[..]) != (if (group) { 2 } else { 1 }) || scene.nodes[0].role != 1) {
+            abort();
+        }
+        if (group && scene.nodes[0].rect.y - scene.nodes[1].rect.y != 12.0) { abort(); }
+    }
+}

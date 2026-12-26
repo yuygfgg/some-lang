@@ -260,3 +260,24 @@ fn closures_and_generator_frames_keep_the_construction_type_arguments() {
     let checked = check_main(program, &AnalysisLimits::default()).unwrap();
     native::expect(&checked, &[true], 0, b"7P9");
 }
+
+#[test]
+fn generators_borrow_fields_from_a_specialized_caller() {
+    check_yielded_callable(include_str!(
+        "fixtures/generator_callables/borrowed_rows.lang"
+    ));
+}
+
+#[test]
+fn nested_maps_dispatch_each_reordered_action_once_per_build() {
+    check_yielded_callable(include_str!(
+        "fixtures/generator_callables/nested_maps.lang"
+    ));
+}
+
+#[test]
+fn optional_groups_preserve_nested_member_captures() {
+    check_yielded_callable(include_str!(
+        "fixtures/generator_callables/optional_group.lang"
+    ));
+}

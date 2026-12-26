@@ -6,17 +6,9 @@ use super::*;
 use crate::analysis::shape::{MemberStep, OwnershipConvention};
 use crate::analysis::thread;
 
-/// On an empty sequence every member has initialized captures and no
-/// member inhabits a variant payload. An insertion can weaken either
-/// guarantee. At a control-flow join both paths must still establish it.
-pub(in crate::analysis) fn empty_summary(shape: &ContextShape, must: &mut MustSet, array: SlotId) {
-    fn initialize(shape: &ContextShape, must: &mut MustSet, owner: SlotId) {
-        for &field in shape.env_field_slots(owner) {
-            must.insert(MustFact::full(field));
-            must.remove(&MustFact::vacant(field));
-            initialize(shape, must, field);
-        }
-    }
+/// Start a new family with no inhabited variant payloads. Each incoming
+/// member removes the exclusions that its active fields contradict.
+pub(super) fn exclude_payloads(shape: &ContextShape, must: &mut MustSet, array: SlotId) {
     if let Some(fields) = shape.element_summaries(array) {
         for (path, &member) in fields {
             if path
@@ -25,6 +17,25 @@ pub(in crate::analysis) fn empty_summary(shape: &ContextShape, must: &mut MustSe
             {
                 must.insert(MustFact::InactivePayload(member));
             }
+        }
+    }
+}
+
+/// On an empty sequence every member has initialized captures and no
+/// member inhabits a variant payload. An insertion can weaken either
+/// guarantee. At a control-flow join both paths must still establish it.
+pub(in crate::analysis) fn empty_summary(shape: &ContextShape, must: &mut MustSet, array: SlotId) {
+    fn initialize(shape: &ContextShape, must: &mut MustSet, owner: SlotId) {
+        for &field in shape.env_field_slots(owner) {
+            must.insert(MustFact::full(field));
+            must.insert(MustFact::CaptureReady(field));
+            must.remove(&MustFact::vacant(field));
+            initialize(shape, must, field);
+        }
+    }
+    if let Some(fields) = shape.element_summaries(array) {
+        exclude_payloads(shape, must, array);
+        for &member in fields.values() {
             initialize(shape, must, member);
         }
     } else {
@@ -118,6 +129,172 @@ pub(super) fn weaken_indexed_fields(
     }
 }
 
+/// Keep the possible lenders separate at a call. Every candidate enters a
+/// new call context. Larger families keep their conservative summary.
+const MAX_CHOICES: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::analysis) struct MemberGrant {
+    loan: LoanRoleId,
+    target: SlotId,
+    parent: Option<LoanRoleId>,
+}
+
+impl MemberGrant {
+    pub(in crate::analysis) fn select(self, may: &mut MaySet) {
+        may.retain(|fact| match *fact {
+            MayFact::Targets(loan, _) if loan == self.loan => false,
+            MayFact::Parent(loan, parent) if loan == self.loan => {
+                self.parent.is_none_or(|selected| selected == parent)
+            }
+            _ => true,
+        });
+        may.insert(MayFact::targets(self.loan, self.target));
+    }
+}
+
+fn sole_holder(may: &MaySet, loan: LoanRoleId) -> Option<SlotId> {
+    let mut holders = may.iter().filter_map(|fact| match *fact {
+        MayFact::HeldBy(id, slot, _) if id == loan => Some(slot),
+        _ => None,
+    });
+    let holder = holders.next()?;
+    holders.next().is_none().then_some(holder)
+}
+
+fn unique_grant(may: &MaySet, holder: SlotId) -> Option<LoanRoleId> {
+    let grants = loans_held_by(may, holder);
+    let loan = *grants.first().filter(|_| grants.len() == 1)?;
+    (sole_holder(may, loan)? == holder).then_some(loan)
+}
+
+/// The parent grant still pins the sequence. A known index can identify
+/// one element's fields without changing the parent's target or storage.
+pub(super) fn indexed_grant(
+    shape: &ContextShape,
+    body: &TypedBody,
+    may: &MaySet,
+    must: &MustSet,
+    holder: SlotId,
+) -> Option<(LoanRoleId, SlotId, Option<SlotId>)> {
+    let loan = unique_grant(may, holder)?;
+    let (site, source) = local_borrow_site(shape, body, loan)?;
+    let OperationKind::Borrow { destination, .. } = body.operation_at(site)?.kind else {
+        return None;
+    };
+    if slot_for_place(shape, body, destination)? != holder {
+        return None;
+    }
+    let place = body.place(source)?;
+    if !matches!(place.projections.last(), Some(Projection::Index(_))) {
+        return None;
+    }
+    let array = element_family_base(shape, body, may, must, source)?;
+    if loan_targets(may, &[loan]) != BTreeSet::from([array]) {
+        return None;
+    }
+    let index = shape.element_place(source)?.index;
+    let item = indexed_child(shape, body, may, must, array, source, index);
+    Some((loan, array, item))
+}
+
+/// A helper can return a reborrow inside a temporary record or enum. If
+/// several elements share the same tag, the returned role has all their
+/// parents. Each parent must belong to the same fixed array and select
+/// exactly one distinct possible target.
+fn returned_grants(shape: &ContextShape, may: &MaySet, field: SlotId) -> Option<Vec<MemberGrant>> {
+    let loan = unique_grant(may, field)?;
+    let mut targets = loan_targets(may, &[loan]);
+    let mode = shape.loan_mode(loan)?;
+    if !(2..=MAX_CHOICES).contains(&targets.len()) {
+        return None;
+    }
+    let mut grants = Vec::with_capacity(targets.len());
+    let mut source = None;
+    for parent in parent_loans(may, loan) {
+        let source_mode = shape.loan_mode(parent)?;
+        if (mode == RefMode::Exclusive && source_mode != RefMode::Exclusive)
+            || !may.contains(&MayFact::live_loan(parent))
+        {
+            return None;
+        }
+        let holder = sole_holder(may, parent)?;
+        let array = shape.field_base(holder)?;
+        let index = outer_element_index(shape, array, holder)?;
+        if index >= shape.fixed_array_length(array)? || *source.get_or_insert(array) != array {
+            return None;
+        }
+        let owners = loan_targets(may, &[parent]);
+        let target = *owners.first().filter(|_| owners.len() == 1)?;
+        if !targets.remove(&target) {
+            return None;
+        }
+        grants.push(MemberGrant {
+            loan,
+            target,
+            parent: Some(parent),
+        });
+    }
+    targets.is_empty().then_some(grants)
+}
+
+pub(in crate::analysis) fn argument_members(
+    shape: &ContextShape,
+    body: &TypedBody,
+    base: &BaseState,
+    slot: SlotId,
+    convention: crate::mir::ArgumentConvention,
+) -> Option<Vec<MemberGrant>> {
+    let (may, must) = (base.may()?, base.must()?);
+    if convention == crate::mir::ArgumentConvention::Value {
+        return shape
+            .field_children(slot)
+            .iter()
+            .filter(|&&field| {
+                !shape.is_element_slot(field)
+                    && shape.slot_convention(field) == Some(OwnershipConvention::Reference)
+            })
+            .find_map(|&field| returned_grants(shape, may, field));
+    }
+    let mode = convention.reference_mode()?;
+    let (loan, array, item) = indexed_grant(shape, body, may, must, slot)?;
+    if shape.loan_mode(loan)? != mode {
+        return None;
+    }
+    let members = item
+        .as_ref()
+        .map(std::slice::from_ref)
+        .unwrap_or_else(|| shape.field_children(array));
+    // A prepared prefix alone cannot exclude an element in the tail.
+    if item.is_none()
+        && (members.len() > MAX_CHOICES || shape.fixed_array_length(array)? != members.len() as u64)
+    {
+        return None;
+    }
+    // Plain elements already use the ordinary disjoint-member transfer.
+    let first = *members.first()?;
+    if !shape
+        .field_descendants(first)
+        .into_iter()
+        .any(|field| shape.slot_convention(field) == Some(OwnershipConvention::Reference))
+        || !members.iter().all(|&member| {
+            shape.is_element_slot(member) && must.contains(&MustFact::field_full(member))
+        })
+    {
+        return None;
+    }
+    Some(
+        members
+            .iter()
+            .map(|&target| MemberGrant {
+                loan,
+                target,
+                parent: None,
+            })
+            .collect(),
+    )
+}
+
 /// The field after an index, or after the dereference of a borrowed
 /// member. The same path identifies a weak write and a subsequent read.
 pub(super) fn member_projection(
@@ -146,20 +323,177 @@ fn grant_source(
     local_borrow_source(shape, body, *loans.first()?)
 }
 
-/// A reference to a field can be stored in a temporary before assignment.
-/// A unique local grant still identifies the field in the original member.
+/// Preserve the entire path after the first erased index. A helper can
+/// append indices to a field selected in its caller.
 pub(super) fn write_projection(
     shape: &ContextShape,
     body: &TypedBody,
     may: &MaySet,
     id: PlaceId,
+    array: SlotId,
 ) -> Vec<MemberStep> {
-    let original = body
-        .place(id)
-        .filter(|p| p.projections == [Projection::Dereference])
-        .and_then(|p| shape.direct_local_slot(p.base))
-        .and_then(|holder| grant_source(shape, body, may, holder));
-    member_projection(shape, body, original.unwrap_or(id)).unwrap_or_default()
+    let through_grant = || {
+        let place = body.place(id)?;
+        let suffix = place.projections.strip_prefix(&[Projection::Dereference])?;
+        let holder = shape.direct_local_slot(place.base)?;
+        if let Some(mut path) = granted_path(shape, may, holder, array) {
+            for step in suffix {
+                path.push(MemberStep::from_projection(step)?);
+            }
+            return Some(path);
+        }
+        if !suffix.is_empty() {
+            return None;
+        }
+        let origin = grant_source(shape, body, may, holder)?;
+        member_projection(shape, body, origin)
+    };
+    member_write_path(shape, body, id, array)
+        .or_else(through_grant)
+        .or_else(|| member_projection(shape, body, id))
+        .unwrap_or_default()
+}
+
+/// An array argument can point at a field in a family. Record the
+/// complete path while the original grant is still available.
+pub(super) fn member_grant(shape: &ContextShape, holder: SlotId, array: SlotId) -> bool {
+    !shape.array_paths(array).is_empty()
+        && shape
+            .array_referents
+            .get(&holder)
+            .is_some_and(|referent| Some(referent.ty) != shape.array_type(array))
+}
+
+/// A join can retain several grants or several paths of one grant.
+/// Use a path only if every alternative names the same lender layout.
+fn recorded_path<'a>(
+    shape: &'a ContextShape,
+    may: &MaySet,
+    holder: SlotId,
+    array: SlotId,
+) -> Option<&'a [MemberStep]> {
+    let loans = loans_held_by(may, holder);
+    let loan = *loans.first().filter(|_| loans.len() == 1)?;
+    let mut paths = may
+        .range(MayFact::MemberPath(loan, None)..)
+        .map_while(|fact| match *fact {
+            MayFact::MemberPath(id, path) if id == loan => Some(path),
+            _ => None,
+        });
+    let (ty, index) = paths.next()??;
+    if paths.next().is_some() || shape.array_layout_type(array) != Some(ty) {
+        return None;
+    }
+    Some(shape.array_paths(array).get(index as usize)?)
+}
+
+pub(super) fn unresolved_grant(
+    shape: &ContextShape,
+    may: &MaySet,
+    holder: SlotId,
+    array: SlotId,
+) -> bool {
+    member_grant(shape, holder, array) && recorded_path(shape, may, holder, array).is_none()
+}
+
+/// Follow an unambiguous grant chain to its index. Each intervening
+/// field reborrow contributes a suffix to the original selector.
+fn granted_path(
+    shape: &ContextShape,
+    may: &MaySet,
+    holder: SlotId,
+    array: SlotId,
+) -> Option<Vec<MemberStep>> {
+    if member_grant(shape, holder, array) {
+        return recorded_path(shape, may, holder, array).map(<[_]>::to_vec);
+    }
+    let loans = loans_held_by(may, holder);
+    let loan = *loans.first().filter(|_| loans.len() == 1)?;
+    let mut steps = Vec::new();
+    for id in grant_chain(may, loan, array) {
+        let Some(member) = shape.indexed_reborrows.get(&id) else {
+            continue;
+        };
+        steps.extend(member.path.iter().rev().copied());
+        if !member.through_member {
+            steps.reverse();
+            return Some(steps);
+        }
+    }
+    None
+}
+
+/// Find the index into this particular array. A known row can bring the
+/// inner table into scope. An unknown row leaves both selectors in the
+/// outer summary. A cursor can supply the row through an earlier grant.
+pub(super) fn selected_path(
+    shape: &ContextShape,
+    body: &TypedBody,
+    may: &MaySet,
+    must: &MustSet,
+    id: PlaceId,
+    array: SlotId,
+) -> Option<Vec<MemberStep>> {
+    let place = body.place(id)?;
+    let append = |mut prefix: Vec<MemberStep>, suffix: &[Projection]| {
+        for step in suffix {
+            prefix.push(MemberStep::from_projection(step)?);
+        }
+        Some(prefix)
+    };
+    for (position, step) in place.projections.iter().enumerate().rev() {
+        if !matches!(step, Projection::Index(_) | Projection::IndexCursor(_)) {
+            continue;
+        }
+        let Some((root, holder)) = indexed_family(shape, body, may, must, place, position) else {
+            continue;
+        };
+        if root != array {
+            continue;
+        }
+        if let Some(h) = holder.filter(|&h| member_grant(shape, h, array)) {
+            let prefix = granted_path(shape, may, h, array)?;
+            return append(prefix, &place.projections[position..]);
+        }
+        return append(Vec::new(), &place.projections[position + 1..]);
+    }
+    // A reference produced by iteration already selects an array element.
+    let [Projection::Dereference, rest @ ..] = place.projections.as_slice() else {
+        return None;
+    };
+    let holder = shape.direct_local_slot(place.base)?;
+    append(granted_path(shape, may, holder, array)?, rest)
+}
+
+/// Dispatch through the selected field only when every reachable state
+/// agrees on its path. An empty list reports an unresolved implementation.
+pub(in crate::analysis) fn indexed_callables(
+    shape: &ContextShape,
+    body: &TypedBody,
+    input: &AbstractState,
+    id: PlaceId,
+    array: SlotId,
+) -> Option<Vec<SlotId>> {
+    if !array_slot(shape, array) {
+        return None;
+    }
+    let mut paths = input.iter().filter_map(|(_, base)| match base {
+        BaseState::Reachable { may, must } => {
+            Some(selected_path(shape, body, may, must, id, array))
+        }
+        _ => None,
+    });
+    let path = paths.next()?;
+    if !paths.all(|other| other == path) {
+        return Some(Vec::new());
+    }
+    let path = path?;
+    if path.is_empty() {
+        return None;
+    }
+    let mut slots = Vec::new();
+    shape.visit_array_members(array, &path, &mut |s| slots.push(s));
+    Some(slots)
 }
 
 /// An append through a borrowed member can pin the enclosing array.
@@ -168,20 +502,17 @@ pub(super) fn projected_append(
     shape: &ContextShape,
     body: &TypedBody,
     may: &MaySet,
-    must: &MustSet,
     reference: &ReferenceArgument,
     array: SlotId,
 ) -> Vec<MemberStep> {
-    if shape.element_summaries(array).is_none() {
+    if shape.element_summaries(array).is_none() && shape.array_paths(array).is_empty() {
         return Vec::new();
     }
     let path = reference.slot.and_then(|holder| {
-        let id = grant_source(shape, body, may, holder)?;
-        let source = body.place(id)?;
-        if resolve_place_path_slot(shape, may, must, source) == Some(array) {
-            return None;
-        }
-        member_projection(shape, body, id)
+        granted_path(shape, may, holder, array).or_else(|| {
+            let id = grant_source(shape, body, may, holder)?;
+            Some(write_projection(shape, body, may, id, array))
+        })
     });
     match path {
         Some(mut steps) if !steps.is_empty() => {
@@ -190,6 +521,42 @@ pub(super) fn projected_append(
         }
         _ => Vec::new(),
     }
+}
+
+/// A write at an unknown index can reach any prepared element.
+/// Each candidate keeps both its original callback and the incoming
+/// implementation. No single write can restore all their captures.
+pub(super) fn weak_callback_update(
+    shape: &ContextShape,
+    may: &mut MaySet,
+    must: &mut MustSet,
+    incoming: SlotId,
+    array: SlotId,
+    path: &[MemberStep],
+) {
+    let elements = shape.field_children(array);
+    if elements.is_empty() || shape.array_paths(array).is_empty() {
+        return;
+    }
+    let has_callback = may.iter().any(|fact| match *fact {
+        MayFact::Implementation(slot, _) => shape.is_in_storage_subtree(slot, incoming),
+        _ => false,
+    });
+    if !has_callback {
+        return;
+    }
+    let mut updated = must.clone();
+    for &element in elements {
+        shape.visit_member_sources(element, path, &mut |target| {
+            if !shape.is_owned_array_slot(target) && shape.field_children(target).is_empty() {
+                copy_holder_facts(may, incoming, target);
+                transfer_env_fields(shape, incoming, target, may, &mut updated, false);
+            } else {
+                copy_element_holders(shape, may, &mut updated, &[incoming], &[], target);
+            }
+        });
+    }
+    must.retain(|fact| updated.contains(fact));
 }
 
 /// Insert one owned value at a prepared index or into an erased family.
@@ -204,6 +571,9 @@ pub(super) fn install_array_member(
     path: &[MemberStep],
 ) {
     let package = element.unwrap_or(array);
+    if element.is_none() {
+        weak_callback_update(shape, may, must, item, array, path);
+    }
     if let Some(slot) = element {
         transfer_subtree_holder_facts(shape, may, must, item, slot);
         move_field_tree(shape, may, must, item, slot);
@@ -314,6 +684,7 @@ pub(super) fn transfer_erased_holders(
             thread::retained_shared_loan(shape, source, slot, destination, prior)
         });
         if slot != source && shape.is_field_slot(slot) {
+            set_array_emptiness(shape, must, slot, |_| false);
             install_field_vacant(must, slot);
         }
     }
@@ -346,6 +717,81 @@ pub(super) fn copy_family_value_facts(
         })
         .collect();
     may.extend(selected);
+}
+
+/// A dynamic subscript cannot reach a prepared member before the view.
+/// Prepared positions are ordered, but they need not be contiguous.
+pub(super) fn members_from(shape: &ContextShape, array: SlotId, start: u64) -> &[SlotId] {
+    let children = shape.field_children(array);
+    if start == 0 {
+        return children;
+    }
+    let first = children.partition_point(|&child| {
+        shape
+            .element_slot_index(child)
+            .is_some_and(|(_, i)| i < start)
+    });
+    &children[first..]
+}
+
+/// The outer subscript can be unknown even when the inner one is fixed.
+/// Follow the suffix in each row instead of copying the row as its item.
+pub(super) fn copy_nested_holders(
+    shape: &ContextShape,
+    body: &TypedBody,
+    may: &mut MaySet,
+    must: &mut MustSet,
+    place: &crate::mir::Place,
+    destination: SlotId,
+) -> bool {
+    let index =
+        |step: &Projection| matches!(step, Projection::Index(_) | Projection::IndexCursor(_));
+    let path = &place.projections;
+    let Some(first) = path.iter().position(index) else {
+        return false;
+    };
+    let tail = &path[first + 1..];
+    if !tail.iter().any(index)
+        || tail
+            .iter()
+            .any(|p| !index(p) && structural_step(p).is_none())
+    {
+        return false;
+    }
+    let Some((array, holder)) = indexed_family(shape, body, may, must, place, first) else {
+        return false;
+    };
+    let lower = holder
+        .and_then(|slot| shape.view_offset(slot, may))
+        .unwrap_or(0);
+    let mut candidates = vec![array];
+    for (position, step) in path.iter().enumerate().skip(first) {
+        let mut next = Vec::new();
+        for slot in candidates {
+            if let Some(field) = project_at(shape, may, place, slot, holder, position) {
+                next.push(field);
+                continue;
+            }
+            if !index(step) {
+                continue;
+            }
+            if shape.element_summaries(slot).is_some() {
+                let suffix: Vec<_> = path[position + 1..]
+                    .iter()
+                    .map(|p| structural_step(p).map_or(MemberStep::Each, MemberStep::Field))
+                    .collect();
+                copy_projection(shape, may, must, slot, destination, &suffix, false);
+                continue;
+            }
+            let start = if position == first { lower } else { 0 };
+            next.extend_from_slice(members_from(shape, slot, start));
+        }
+        candidates = next;
+    }
+    copy_family_value_facts(shape, may, array, destination);
+    copy_family_env_fields(shape, may, must, array, destination);
+    copy_element_holders(shape, may, must, &candidates, &[], destination);
+    true
 }
 
 /// An indexed reference keeps the loans held by the chosen element. An
@@ -384,10 +830,14 @@ pub(super) fn copy_element_holders(
         if shape.is_owned_array_slot(to) && shape.field_children(to).is_empty() {
             let summaries: BTreeMap<_, _> =
                 erased_holder_pairs(shape, from, to).into_iter().collect();
+            // An erased array of functions keeps its positional captures
+            // on the array itself. A replaced cell can carry a vacancy
+            // that the original array did not have.
+            let positional = shape.positional_captures(to);
             for child in member_descendants(shape, from) {
                 let target = summaries.get(&child).copied().unwrap_or(to);
                 copy_holder_facts(may, child, target);
-                if target != to {
+                if target != to || positional {
                     transfer_env_fields(shape, child, target, may, must, false);
                 }
             }
@@ -424,9 +874,10 @@ pub(super) fn copy_selected_member(
     let selected: Vec<_> = may
         .iter()
         .filter_map(|&fact| match fact {
-            MayFact::HeldBy(..) | MayFact::Outstanding(..) | MayFact::CapturedField(..) => {
-                holder_fact_at(fact, array, destination, |_| None)
-            }
+            MayFact::HeldBy(..)
+            | MayFact::ViewOffset(..)
+            | MayFact::Outstanding(..)
+            | MayFact::CapturedField(..) => holder_fact_at(fact, array, destination, |_| None),
             _ => None,
         })
         .collect();
@@ -474,6 +925,18 @@ pub(super) fn copy_projected_member(
     destination: SlotId,
     path: &[MemberStep],
 ) {
+    copy_projection(shape, may, must, array, destination, path, true);
+}
+
+fn copy_projection(
+    shape: &ContextShape,
+    may: &mut MaySet,
+    must: &mut MustSet,
+    array: SlotId,
+    destination: SlotId,
+    path: &[MemberStep],
+    definite: bool,
+) {
     let Some(fields) = shape.element_summaries(array) else {
         return;
     };
@@ -492,13 +955,18 @@ pub(super) fn copy_projected_member(
     let residual = loans_held_by(may, array);
     for (field, summary) in shape.projected_summary_pairs(destination, shape, array, path) {
         if must.contains(&MustFact::InactivePayload(summary)) {
-            must.insert(MustFact::InactivePayload(field));
+            // Another possible row can still contain this payload.
+            if definite {
+                must.insert(MustFact::InactivePayload(field));
+            }
             continue;
         }
         copy_holder_facts(may, summary, field);
         transfer_env_fields(shape, summary, field, may, must, false);
         if reference(summary) {
-            may.extend(residual.iter().map(|&loan| MayFact::held_by(loan, field)));
+            for &loan in &residual {
+                inherit_grant(shape, may, array, field, loan);
+            }
         }
     }
 }
@@ -513,7 +981,15 @@ pub(super) fn copy_family_env_fields(
     root: SlotId,
     destination: SlotId,
 ) {
+    // A family of records uses the same storage for its member summaries.
+    // copy_projected_member and copy_element_holders already routed each
+    // resource to its field. Only a callable has positional captures.
+    if !shape.positional_captures(destination) {
+        return;
+    }
     for source in std::iter::once(root).chain(shape.field_descendants(root)) {
-        transfer_env_fields(shape, source, destination, may, must, false);
+        if shape.element_summaries(source).is_none() {
+            transfer_env_fields(shape, source, destination, may, must, false);
+        }
     }
 }

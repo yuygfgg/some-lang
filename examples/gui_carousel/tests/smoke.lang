@@ -1,0 +1,90 @@
+import /fmt/raw as out;
+import /unwrap;
+import view;
+import view/qt as qt;
+import view/qt/driver as driver;
+import ../gallery as g;
+
+fn initial() -> g::Gallery {
+    let @model = g::boot();
+    model.period = 1800;
+    model
+}
+
+fn swipe(left: bool, e: platform::Input) -> void {
+    let start = if (left) { e.width*0.7 } else { e.width*0.3 };
+    let end = e.width - start;
+    let y = e.height*0.5;
+    if (!driver::pointer(4, start, y) || !driver::pointer(3, end, y)
+        || !driver::pointer(5, end, y)) { abort(); }
+}
+
+fn snapshot(name: &[u8]) -> void {
+    if (!driver::capture(name)) { abort(); }
+    out::write_bytes(name);
+    out::write_bytes("\n");
+}
+
+fn click(name: &[u8]) -> void {
+    if (!driver::click(name)) { abort(); }
+}
+
+// Compare only the landscape. A bookmark or page number can change while
+// the selected print stays in place.
+fn changed(e: platform::Input) -> bool {
+    let w = (e.width / 3.0) as i32;
+    let h = (e.height / 3.0) as i32;
+    driver::changed(w, h, w, h)
+}
+
+fn advance(step: &mut i64, since: &mut u64, m: &g::Gallery, e: platform::Input) -> void {
+    if (e.kind != 16) { return; }
+    if (*step == -1 && driver::has_label("Alpine Dusk") && driver::has_label("01 / 03")) {
+        snapshot("alpine.png");
+        click("Pause");
+    } else if (*step == 0 && !(*m).playing && driver::has_button("Play")) {
+        click("Save");
+    } else if (*step == 1 && (*m).saved[0] && driver::has_button("Saved")) {
+        click("Reverse order");
+    } else if (*step == 2 && (*m).reversed && driver::has_label("03 / 03")) {
+        if (changed(e) || !driver::has_label("Alpine Dusk") || !driver::has_button("Saved")) { abort(); }
+        snapshot("reordered.png");
+        *since = e.time_ms;
+        swipe(true, e);
+    } else if (*step == 3 && e.time_ms >= *since + 260 && driver::has_label("Copper Mesa")) {
+        click("Reduce motion");
+    } else if (*step == 4 && (*m).reduced && driver::has_button("Use slides")) {
+        if (!changed(e)) { abort(); }
+        snapshot("desert.png");
+        swipe(false, e);
+    } else if (*step == 5 && driver::has_label("Alpine Dusk") && driver::has_button("Saved")) {
+        click("Play");
+    } else if (*step == 6 && (*m).playing && driver::has_label("Copper Mesa")) {
+        click("Pause");
+    } else if (*step == 7 && !(*m).playing && driver::has_button("Play")) {
+        swipe(true, e);
+    } else if (*step == 8 && driver::has_label("Beacon Bay")) {
+        if (!changed(e)) { abort(); }
+        snapshot("coast.png");
+        if (!driver::resize(432, 620)) { abort(); }
+    } else if (*step == 9 && (*m).narrow && !driver::has_label("Drag left or right to browse")) {
+        if (!driver::has_label("Beacon Bay")) { abort(); }
+        snapshot("narrow.png");
+        click("Use slides");
+    } else if (*step == 10 && !(*m).reduced && driver::has_button("Reduce motion")) {
+        if (!driver::close()) { abort(); }
+    } else { return; }
+    *step += 1;
+}
+
+fn main() -> void {
+    let backend = qt::backend();
+    let result = application(initial, g::update, g::screen)
+        .size(896, 646).title("Fieldnotes test").window_theme(g::colors())
+        .on_event(|m, event| with (step = -1, since = 0 as u64) {
+            advance(&mut step, &mut since, m, (*event).input);
+            g::observe(m, event)
+        }).run_model(&backend).unwrap();
+    if (!result.narrow || result.playing || result.reduced || !result.reversed ||
+        !result.saved[0] || result.saved[1] || result.saved[2]) { abort(); }
+}

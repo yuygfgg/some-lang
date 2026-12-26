@@ -1,0 +1,17 @@
+manifest_version = 1
+
+[package]
+name = "gui_examples"
+kind = "project"
+
+[project]
+default = "swatches"
+
+[dependencies.view]
+path = "../../packages/view"
+
+[project.entries]
+counter = "counter.lang"
+forms = "forms.lang"
+swatches = "swatches.lang"
+scoreboard = "scoreboard.lang"

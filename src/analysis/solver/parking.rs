@@ -25,11 +25,8 @@ impl ProgramAnalysis {
 impl ProgramSolver<'_> {
     pub(super) fn summarize_parking(&mut self) {
         let mut targets = BTreeMap::<(ContextId, CallSiteId), BTreeSet<ContextId>>::new();
-        for (_, call) in self.waiters.iter() {
-            targets
-                .entry((call.caller, call.call_site))
-                .or_default()
-                .insert(call.callee);
+        for (caller, site, callee) in self.waiters.calls() {
+            targets.entry((caller, site)).or_default().insert(callee);
         }
 
         let mut callers = BTreeMap::<ContextId, BTreeSet<ContextId>>::new();

@@ -1,0 +1,203 @@
+import /bytes as bytes;
+import /env as env;
+import /fmt/raw as out;
+import view;
+import view/qt/media as media;
+import view/qt as qt;
+import view/qt/driver as driver;
+import ../model as m;
+import ../screen as ui;
+
+enum Stage { Start, Picker, Rejected, Pause, Drag, Rewind, Hide, Compact, Done }
+struct Test {
+    player: m::Player;
+    stage: Stage;
+    movie: bool;
+    frame: bool;
+    confirmed: i64;
+    stable: bool;
+}
+enum Msg { Action(m::Msg), Rejected(m::Msg), Advance(Stage), Stable, FirstFrame, Position(i64, i64) }
+
+fn boot() -> Test {
+    let args = env::args();
+    if (len(&args[..]) == 0) {
+        match (env::var("QT_QPA_PLATFORM")) {
+            Result::Ok(Option::Some(value)) => {
+                if (!bytes::equal(&value[..], "offscreen")) { abort(); }
+            },
+            _ => abort(),
+        }
+    }
+    Test { player: m::boot(), stage: Stage::Start, movie: len(&args[..]) > 0,
+        frame: false, confirmed: 0, stable: false }
+}
+
+// Exercise cancellation without opening a desktop panel during playback.
+fn cancel_picker(p: &mut m::Player) -> void {
+    let stream = media::stream(&(*p).session);
+    let position = (*p).position;
+    (*p).picker = Option::Some((123, m::Source::Video));
+    let @event = platform::event(22);
+    event.input.target = 123;
+    event.input.key = 2;
+    match (m::observe(&*p, &event)) {
+        Option::Some(action) => m::update(&mut *p, move action),
+        _ => abort(),
+    }
+    match ((*p).picker) { Option::None => {}, _ => abort(), }
+    match ((*p).mode) { m::Mode::Paused => {}, _ => abort(), }
+    if (media::stream(&(*p).session) != stream || (*p).position != position) { abort(); }
+}
+
+fn update(t: &mut Test, msg: Msg) -> void {
+    match (move msg) {
+        Msg::Action(action) => m::update(&mut (*t).player, move action),
+        Msg::Rejected(action) => {
+            m::update(&mut (*t).player, move action);
+            match ((*t).player.picker) { Option::None => {}, _ => abort(), }
+            if (len(&(*t).player.error[..]) == 0) { abort(); }
+            (*t).stage = Stage::Rejected;
+        },
+        Msg::Advance(stage) => {
+            match (stage) { Stage::Drag => cancel_picker(&mut (*t).player), _ => {}, }
+            (*t).stage = stage;
+            (*t).stable = false;
+            (*t).confirmed = -1;
+        },
+        Msg::Stable => { (*t).stable = true; },
+        Msg::FirstFrame => { (*t).frame = true; },
+        Msg::Position(time, duration) => {
+            (*t).confirmed = time;
+            m::update(&mut (*t).player, m::Msg::Playback(media::Status::Position, time, duration));
+        },
+    }
+}
+
+fn screen(t: &Test) -> View<Msg> {
+    ui::screen(&(*t).player).map(|action| Msg::Action(move action))
+}
+
+fn snapshot(name: &[u8]) -> void {
+    if (!driver::capture(name)) { abort(); }
+    out::write_bytes(name);
+    out::write_bytes("\n");
+}
+
+fn ready(t: &Test, input: platform::Input) -> bool {
+    let p = &(*t).player;
+    let paused = match ((*p).mode) { m::Mode::Paused => true, _ => false, };
+    match ((*t).stage) {
+        Stage::Start => !(*t).movie || ((*t).frame && (*t).confirmed > 0 && (*p).duration > 0),
+        Stage::Picker => false,
+        Stage::Rejected => true,
+        Stage::Pause => paused,
+        Stage::Drag => paused && (*t).confirmed * 2 > (*p).duration,
+        Stage::Rewind => paused && (*t).confirmed == 0,
+        Stage::Hide => !(*p).subtitles,
+        Stage::Compact => input.width == 420.0 && (*p).width == 420,
+        Stage::Done => false,
+    }
+}
+
+fn resize() -> Stage {
+    if (!driver::resize(420, 460)) { abort(); }
+    Stage::Compact
+}
+
+fn presented(t: &Test, input: platform::Input) -> Option<Msg> {
+    if (!(*t).player.muted || ((*t).movie && len(&(*t).player.error[..]) > 0)) {
+        out::write_bytes(&(*t).player.error[..]);
+        abort();
+    }
+    if (!ready(t, input)) { return Option::None; }
+    // The model can change while the previous frame is in flight. Request
+    // one fresh presentation before checking its pixels or sending input.
+    if (!(*t).stable) { return Option::Some(Msg::Stable); }
+    let next = match ((*t).stage) {
+        Stage::Start => {
+            if ((*t).movie) {
+                if (!driver::has_button("Open file") || !driver::has_button("Subtitles")) { abort(); }
+                snapshot("playing.png");
+                if (!driver::click("Pause")) { abort(); }
+                Stage::Pause
+            } else {
+                if (len(&(*t).player.error[..]) != 0) { abort(); }
+                snapshot("chooser.png");
+                if (!driver::click("Open video")) { abort(); }
+                Stage::Picker
+            }
+        },
+        Stage::Picker => abort(),
+        Stage::Rejected => {
+            if (!driver::has_label(&(*t).player.error[..]) || !driver::has_button("Open video")) { abort(); }
+            resize()
+        },
+        Stage::Pause => {
+            snapshot("paused.png");
+            let y = input.height - 52.0;
+            if (!driver::pointer(4, 240.0, y) || !driver::pointer(3, 510.0, y)
+                || !driver::pointer(5, 510.0, y)) { abort(); }
+            Stage::Drag
+        },
+        Stage::Drag => {
+            // Position can arrive before the decoder supplies a new frame.
+            if (!driver::changed(0, 80, 960, 220)) { return Option::Some(Msg::Stable); }
+            snapshot("seek.png");
+            if (!driver::key(9, 0)) { abort(); }
+            Stage::Rewind
+        },
+        Stage::Rewind => {
+            if (!driver::changed(0, 80, 960, 220)) { return Option::Some(Msg::Stable); }
+            snapshot("rewind.png");
+            if (!driver::click("CC")) { abort(); }
+            Stage::Hide
+        },
+        Stage::Hide => resize(),
+        Stage::Compact => {
+            if ((*t).movie) { snapshot("compact-player.png"); }
+            else { snapshot("compact-form.png"); }
+            if (!driver::close()) { abort(); }
+            Stage::Done
+        },
+        Stage::Done => abort(),
+    };
+    Option::Some(Msg::Advance(next))
+}
+
+fn observe(t: &Test, event: &platform::Event) -> Option<Msg> {
+    match (media::notice(&(*t).player.session, event)) {
+        Option::Some(n) => match (n.status) {
+            media::Status::FirstFrame => { return Option::Some(Msg::FirstFrame); },
+            media::Status::Position => { return Option::Some(Msg::Position(n.position_ms, n.duration_ms)); },
+            media::Status::Ended => {
+                out::write_bytes("Media ended before the player test completed.\n");
+                abort();
+            },
+            _ => {},
+        },
+        _ => {},
+    }
+    match (m::observe(&(*t).player, event)) {
+        Option::Some(msg) => {
+            if ((*event).input.kind == 22) {
+                if ((*t).movie || (*event).input.key != 3) { abort(); }
+                return Option::Some(Msg::Rejected(move msg));
+            }
+            return Option::Some(Msg::Action(move msg));
+        },
+        _ => {},
+    }
+    if ((*event).input.kind == 16) { return presented(t, (*event).input); }
+    Option::None
+}
+
+fn main() -> void {
+    let backend = qt::backend();
+    let result = application(boot, update, screen).title("Player test").size(960, 540)
+        .window_theme(ui::colors()).on_event(observe).run_model(&backend);
+    match (move result) {
+        Result::Ok(t) => match (t.stage) { Stage::Done => {}, _ => abort(), },
+        _ => abort(),
+    }
+}

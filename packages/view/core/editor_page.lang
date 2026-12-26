@@ -1,0 +1,452 @@
+import /bytes as bytes;
+import /mem as mem;
+import view/platform as p;
+import ./document as doc;
+import ./widget as w;
+
+// A page owns the viewport and the visible runs. The model keeps the
+// document, its selection and its history even when the page unmounts.
+export struct Format { width: f64; size: f64; flags: u32; }
+
+// At most one submission awaits acknowledgement. Keep its hit geometry
+// and the preceding geometry until the window adopts the submission.
+export struct HitLine { start: usize; top: f64; composed: bool; }
+export struct HitMap {
+    number: u64;
+    revision: u64;
+    area: p::Rect;
+    thumb: p::Rect;
+    origin: f64;
+    format: Format;
+    lines: Array<HitLine>;
+    composition: doc::Change;
+    preview: Array<u8>;
+}
+
+fn empty_hits() -> HitMap {
+    let zero = p::rect(0.0, 0.0, 0.0, 0.0);
+    HitMap { number: 0, revision: 0, area: zero, thumb: zero, origin: 0.0,
+        format: Format { width: 0.0, size: 0.0, flags: 0 }, lines: array(),
+        composition: unchanged(), preview: array() }
+}
+
+export struct Run {
+    start: usize;
+    offset: usize;
+    length: usize;
+    y: f64;
+    height: f64;
+    width: f64;
+    first: usize;
+    marked: usize;
+    composition: bool;
+    newline: bool;
+    end_caret: p::Rect;
+}
+
+export struct Page {
+    node: usize;
+    buffer: doc::Buffer;
+    area: p::Rect;
+    format: Format;
+    x: f64;
+    y: f64;
+    total: f64;
+    measured_y: f64;
+    previewing: bool;
+    widest: f64;
+    preferred: f64;
+    upstream: bool;
+    reveal: bool;
+    scroll_to: Option<usize>;
+    drag: Option<f64>;
+    preedit: Array<u8>;
+    composition_cursor: usize;
+    caret: p::Rect;
+    selection: doc::Selection;
+    flags: u32;
+    sent: u64;
+    revision: u64;
+    pending_revision: u64;
+    pending: doc::Change;
+    previous: HitMap;
+    latest: HitMap;
+    change: doc::Change;
+    payload: Array<u8>;
+    bytes: Array<u8>;
+    runs: Array<Run>;
+}
+
+fn unchanged() -> doc::Change { doc::Change { start: 0, removed: 0, inserted: 0 } }
+
+export fn page(buffer: doc::Buffer) -> Page {
+    let zero = p::rect(0.0, 0.0, 0.0, 0.0);
+    Page { node: 0, buffer: move buffer, area: zero, format: Format { width: 0.0, size: 0.0, flags: 0 },
+        x: 0.0, y: 0.0, total: 0.0, measured_y: 0.0, previewing: false,
+        widest: 0.0, preferred: -1.0, upstream: false, reveal: true,
+        scroll_to: Option::None, drag: Option::None, preedit: array(), composition_cursor: 0,
+        caret: zero, selection: doc::Selection { anchor: 0, cursor: 0 }, flags: 0, sent: 0, revision: 0,
+        pending_revision: 0, pending: unchanged(), change: unchanged(),
+        previous: empty_hits(), latest: empty_hits(),
+        payload: array(), bytes: array(), runs: array() }
+}
+
+export fn min(a: f64, b: f64) -> f64 { if (a < b) { a } else { b } }
+export fn max(a: f64, b: f64) -> f64 { if (a > b) { a } else { b } }
+export fn clamp(value: f64, limit: f64) -> f64 { max(0.0, min(value, limit)) }
+
+export fn ordered(s: doc::Selection) -> (usize, usize) {
+    if (s.cursor < s.anchor) { (s.cursor, s.anchor) } else { (s.anchor, s.cursor) }
+}
+
+export fn request(style: Format, length: usize, cursor: usize, upstream: bool) -> p::TextRequest {
+    let flags = if (upstream) { style.flags | 256 } else { style.flags };
+    p::TextRequest { width: style.width, size: style.size, flags: flags,
+        offset: 0, length: length, cursor: cursor, x: 0.0, y: 0.0 }
+}
+
+export fn query<B: p::Display>(backend: &B, r: p::TextRequest, text: &[u8]) -> Result<p::Metrics, void> {
+    let @out = [p::metrics()];
+    if (!p::measure(backend, &[r], text, &mut out[..])) { return Result::Err(()); }
+    Result::Ok(out[0])
+}
+
+// During composition, a single temporary paragraph replaces the selected
+// range on screen. Its height never enters the committed paragraph index.
+struct Preview {
+    first: usize;
+    after: usize;
+    text: Array<u8>;
+    cursor: usize;
+    height: f64;
+    shift: f64;
+}
+
+fn preview(d: &doc::Document, v: &Page) -> Preview {
+    let n = doc::count(d);
+    let preedit = &(*v).preedit[..];
+    if (len(preedit) == 0) {
+        return Preview { first: n, after: n, text: array(), cursor: 0, height: 0.0, shift: 0.0 };
+    }
+    let (first, last) = ordered(doc::selection(d));
+    let a = doc::locate(d, first);
+    let b = doc::locate(d, last);
+    let left = first - doc::start(d, a);
+    let right = last - doc::start(d, b);
+    let text = compose(doc::paragraph(d, a), left, preedit, doc::paragraph(d, b), right);
+    Preview { first: a, after: b + 1, text: move text,
+        cursor: left + (*v).composition_cursor, height: 0.0, shift: 0.0 }
+}
+
+fn compose(head: &[u8], left: usize, preedit: &[u8], tail: &[u8], right: usize) -> Array<u8> {
+    let @text = bytes::copy(&head[..left]);
+    bytes::append(&mut text, preedit);
+    bytes::append(&mut text, &tail[right..]);
+    move text
+}
+
+fn top(d: &doc::Document, composed: &Preview, i: usize) -> f64 {
+    let shift = if (i >= (*composed).after) { (*composed).shift } else { 0.0 };
+    doc::top(d, i) + shift
+}
+
+fn row_at(d: &doc::Document, composed: &Preview, y: f64) -> usize {
+    let start = doc::top(d, (*composed).first);
+    if (y < start) { return doc::at_y(d, y); }
+    if (y < start + (*composed).height) { return (*composed).first; }
+    doc::at_y(d, y - (*composed).shift)
+}
+
+fn reveal(offset: f64, extent: f64, start: f64, height: f64) -> f64 {
+    if (start < offset) { start } else { max(offset, start + min(extent, height) - extent) }
+}
+
+fn locate_caret<B: p::Display>(backend: &B, d: &mut doc::Document, v: &mut Page,
+    composed: &mut Preview, pos: usize, follow: bool) -> Result<void, void> {
+    let composing = (*composed).first < doc::count(&*d);
+    let i = if (composing) { (*composed).first } else { doc::locate(&*d, pos) };
+    let metrics = if (composing) {
+        let text = &(*composed).text[..];
+        let r = request((*v).format, len(text), (*composed).cursor, false);
+        let m = query(backend, r, text)?;
+        (*composed).height = m.h;
+        (*composed).shift = m.h - (doc::top(&*d, (*composed).after) - doc::top(&*d, i));
+        m
+    } else {
+        let text = doc::paragraph(&*d, i);
+        let r = request((*v).format, len(text), pos - doc::start(&*d, i), (*v).upstream);
+        let m = query(backend, r, text)?;
+        doc::set_height(&mut *d, i, m.h);
+        m
+    };
+    let y = doc::top(&*d, i) + metrics.caret_y;
+    (*v).widest = max((*v).widest, metrics.w);
+    (*v).caret = p::rect(metrics.caret_x, y, 1.0, metrics.caret_h);
+    if (follow) {
+        (*v).y = reveal((*v).y, (*v).area.h, y, metrics.caret_h);
+        (*v).x = reveal((*v).x, (*v).area.w, metrics.caret_x, 1.0);
+    }
+    Result::Ok(())
+}
+
+fn local(offset: usize, start: usize, length: usize) -> usize {
+    if (offset <= start) { 0 } else if (offset - start > length) { length } else { offset - start }
+}
+
+struct Lines { bytes: Array<u8>; runs: Array<Run>; }
+
+fn append_run(lines: &mut Lines, d: &doc::Document, v: &Page, i: usize, text: &[u8], composition: bool) -> p::TextRequest {
+    let start = doc::start(d, i);
+    let (first, last) = ordered((*v).selection);
+    let a = local(first, start, len(text));
+    let b = local(last, start, len(text));
+    let length = if (composition) { len(&(*v).preedit[..]) } else { b - a };
+    let newline = !composition && first <= start + len(text) && last > start + len(text);
+    let @r = request((*v).format, len(text), if (newline) { len(text) } else { 0 }, false);
+    r.offset = len(&(*lines).bytes[..]);
+    bytes::append(&mut (*lines).bytes, text);
+    push(&mut (*lines).runs, Run { start: start, offset: r.offset, length: r.length,
+        y: 0.0, height: 0.0, width: 0.0, first: a, marked: length, composition: composition,
+        newline: newline, end_caret: p::rect(0.0, 0.0, 0.0, 0.0) });
+    r
+}
+
+// Measure one batch per estimated viewport. If an estimate was too high,
+// append just enough rows to cover the newly exposed space.
+fn visible<B: p::Display>(backend: &B, d: &mut doc::Document, v: &mut Page, composed: &Preview) -> Result<void, void> {
+    let @lines = Lines { bytes: array(), runs: array() };
+    let n = doc::count(&*d);
+    let limit = (*v).y + (*v).area.h;
+    let @i = row_at(&*d, composed, (*v).y);
+    let @y = top(&*d, composed, i);
+    while (i < n && y < limit) {
+        let @requests = array::<p::TextRequest>();
+        let @out = array::<p::Metrics>();
+        let first = len(&lines.runs[..]);
+        let @estimate = y;
+        let @row = i;
+        while (i < n && estimate < limit) {
+            if (i == (*composed).first) {
+                push(&mut requests, append_run(&mut lines, &*d, &*v, i, &(*composed).text[..], true));
+                estimate += (*composed).height;
+                i = (*composed).after;
+            } else {
+                push(&mut requests, append_run(&mut lines, &*d, &*v, i, doc::paragraph(&*d, i), false));
+                estimate += doc::height(&*d, i);
+                i += 1;
+            }
+            push(&mut out, p::metrics());
+        }
+        if (!p::measure(backend, &requests[..], &lines.bytes[..], &mut out[..])) { return Result::Err(()); }
+        for (j in 0..len(&out[..])) {
+            let m = out[j];
+            if (row == (*composed).first) { row = (*composed).after; }
+            else { doc::set_height(&mut *d, row, m.h); row += 1; }
+            lines.runs[first+j].y = y;
+            lines.runs[first+j].width = m.w;
+            lines.runs[first+j].height = m.h;
+            if (lines.runs[first+j].newline) {
+                lines.runs[first+j].end_caret = p::rect(m.caret_x, m.caret_y, 3.0, m.caret_h);
+            }
+            (*v).widest = max((*v).widest, m.w);
+            y += m.h;
+        }
+    }
+    (*v).bytes = move lines.bytes;
+    (*v).runs = move lines.runs;
+    (*v).total = top(&*d, composed, n);
+    Result::Ok(())
+}
+
+// Fold consecutive edits into one replacement relative to the last
+// submitted text. Only the untouched prefix and suffix stay outside it.
+export fn changed(v: &mut Page, revision: u64, edit: doc::Change) -> void {
+    if (revision != (*v).pending_revision + 1) { return; }
+    if ((*v).pending_revision == (*v).revision) {
+        (*v).pending = edit;
+    } else {
+        let prev = (*v).pending;
+        let start = if (edit.start < prev.start) { edit.start } else { prev.start };
+        let old_end = prev.start + prev.inserted;
+        let end = edit.start + edit.removed;
+        let extra = prev.start - start + if (end > old_end) { end - old_end } else { 0 };
+        (*v).pending = doc::Change { start: start, removed: prev.removed + extra,
+            inserted: prev.inserted + extra - edit.removed + edit.inserted };
+    }
+    (*v).pending_revision = revision;
+}
+
+fn hit_map(v: &Page, number: u64, revision: u64) -> HitMap {
+    let @lines = array::<HitLine>();
+    let @preview = array::<u8>();
+    for (run in &(*v).runs[..]) {
+        push(&mut lines, HitLine { start: (*run).start, top: (*v).area.y + (*run).y - (*v).y,
+            composed: (*run).composition });
+        if ((*run).composition) {
+            preview = bytes::copy(&(*v).bytes[(*run).offset..(*run).offset + (*run).length]);
+        }
+    }
+    let (first, last) = ordered((*v).selection);
+    HitMap { number: number, revision: revision, area: (*v).area,
+        thumb: thumb(v), origin: (*v).area.x - (*v).x, format: (*v).format, lines: move lines,
+        composition: doc::Change { start: first, removed: last - first, inserted: len(&(*v).preedit[..]) },
+        preview: move preview }
+}
+
+// A remount, a hidden frame or missed edits from another view require a
+// fresh snapshot. A change made directly by the application can also be
+// the last step of an input burst.
+fn snapshot(d: &doc::Document, v: &mut Page, number: u64, active: bool, read_only: bool) -> void {
+    let revision = doc::revision(d);
+    let current = hit_map(&*v, number, revision);
+    (*v).previous = mem::replace(&mut (*v).latest, move current);
+    let previous = (*v).sent;
+    if (revision != (*v).pending_revision) { changed(&mut *v, revision, doc::last_change(d)); }
+    let patch = previous != 0 && previous + 1 == number && revision == (*v).pending_revision;
+    (*v).sent = if (active) { number } else { 0 };
+    (*v).flags = if (read_only) { 64 } else { 72 };
+    if (!read_only && doc::can_undo(d)) { (*v).flags |= 256; }
+    if (!read_only && doc::can_redo(d)) { (*v).flags |= 512; }
+    (*v).change = unchanged();
+    clear(&mut (*v).payload);
+    if (active && patch) {
+        (*v).flags |= 128;
+        if (revision != (*v).revision) {
+            let change = (*v).pending;
+            (*v).change = change;
+            (*v).payload = doc::slice(d, change.start, change.start + change.inserted);
+        }
+    } else if (active) {
+        (*v).payload = doc::slice(d, 0, doc::length(d));
+    }
+    (*v).revision = revision;
+    (*v).pending_revision = revision;
+}
+
+export fn prepare<B: p::Display>(backend: &B, d: &mut doc::Document, v: &mut Page,
+    area: p::Rect, size: f64, flags: u32, number: u64, active: bool) -> Result<void, void> {
+    let width = if ((flags & 16) != 0) { max(1.0, area.w - 1.0) } else { 0.0 };
+    let style = Format { width: width, size: size, flags: flags & 145 };
+    let previous = (*v).format;
+    let resize = previous.width != width || previous.size != size || previous.flags != style.flags;
+    let selection = doc::selection(&*d);
+    let changed = (*v).revision != doc::revision(&*d) || selection.cursor != (*v).selection.cursor;
+    let scroll_request = match ((*v).scroll_to) { Option::Some(_) => true, _ => false, };
+    let composing = len(&(*v).preedit[..]) != 0;
+    // Moving the window, repainting the focus ring or scrolling sideways
+    // changes the origin of the existing runs, not their glyph positions.
+    if (!resize && !changed && !scroll_request && !(*v).reveal && !composing && !(*v).previewing
+        && selection.anchor == (*v).selection.anchor && area.h == (*v).area.h
+        && area.w == (*v).area.w && (*v).y == (*v).measured_y) {
+        (*v).area = area;
+        snapshot(&*d, move v, number, active, (flags & 32) != 0);
+        return Result::Ok(());
+    }
+    if (resize || (*v).revision != doc::revision(&*d) || composing || (*v).previewing) {
+        // A deletion or cancelled preedit can remove the widest line.
+        (*v).widest = 0.0;
+    }
+    (*v).previewing = composing;
+    let old = doc::at_y(&*d, (*v).y);
+    let inset = (*v).y - doc::top(&*d, old);
+    doc::configure(&mut *d, width, size, style.flags, size * 1.25);
+    if (resize) {
+        (*v).y = doc::top(&*d, old) + inset;
+    }
+    let caret_visible = (*v).caret.y >= (*v).y && (*v).caret.y + (*v).caret.h <= (*v).y + (*v).area.h;
+    let reflow = (resize || area.h != (*v).area.h) && caret_visible;
+    (*v).area = area;
+    (*v).format = style;
+    (*v).selection = selection;
+    let @composed = preview(&*d, &*v);
+    let follow = (*v).reveal || changed || reflow;
+    locate_caret(backend, &mut *d, &mut *v, &mut composed, selection.cursor, follow)?;
+    match ((*v).scroll_to) {
+        Option::Some(pos) => {
+            let caret = (*v).caret;
+            if (pos <= doc::length(&*d)) { locate_caret(backend, &mut *d, &mut *v, &mut composed, pos, true)?; }
+            (*v).caret = caret;
+            (*v).scroll_to = Option::None;
+        },
+        _ => {},
+    }
+    (*v).reveal = false;
+    (*v).y = clamp((*v).y, top(&*d, &composed, doc::count(&*d)) - area.h);
+    // Recompute the absolute caret position when wrapping a paragraph
+    // above it changes the height index. Each extra pass covers new rows.
+    let cursor = if (composed.first < doc::count(&*d)) { composed.first } else { doc::locate(&*d, selection.cursor) };
+    let local_y = (*v).caret.y - doc::top(&*d, cursor);
+    while (true) {
+        visible(backend, &mut *d, &mut *v, &composed)?;
+        (*v).caret.y = doc::top(&*d, cursor) + local_y;
+        let @offset = (*v).y;
+        if (follow) { offset = reveal(offset, area.h, (*v).caret.y, (*v).caret.h); }
+        let next = clamp(offset, (*v).total - area.h);
+        if (next == (*v).y) { break; }
+        (*v).y = next;
+    }
+    (*v).x = clamp((*v).x, (*v).widest + 1.0 - area.w);
+    (*v).measured_y = (*v).y;
+    snapshot(&*d, move v, number, active, (flags & 32) != 0);
+    Result::Ok(())
+}
+
+export fn thumb(v: &Page) -> p::Rect {
+    let r = (*v).area;
+    if ((*v).total <= r.h) { return p::rect(0.0, 0.0, 0.0, 0.0); }
+    let h = min(r.h * 0.75, max(18.0, r.h * r.h / (*v).total));
+    let y = (*v).y * (r.h - h) / ((*v).total - r.h);
+    p::rect(r.x + r.w + 3.0, r.y + y, 5.0, h)
+}
+
+export fn scroll(v: &mut Page, dx: f64, dy: f64) -> f64 {
+    let old = (*v).y;
+    (*v).y = clamp(old + dy, (*v).total - (*v).area.h);
+    (*v).x = clamp((*v).x + dx, (*v).widest + 1.0 - (*v).area.w);
+    (*v).y - old
+}
+
+export fn draw(out: &mut p::Scene, id: u64, v: &Page, context: w::Drawing) -> p::Rect {
+    let area = (*v).area;
+    let color = context.paint.foreground;
+    let highlight = (context.theme.accent & 0xffffff) | 0x50000000;
+    let x = area.x - (*v).x;
+    let y = area.y - (*v).y;
+    let base = len(&(*out).bytes[..]);
+    bytes::append(&mut (*out).bytes, &(*v).bytes[..]);
+    push(&mut (*out).commands, p::draw(4, area, 0));
+    for (run in &(*v).runs[..]) {
+        let r = p::rect(x, y + (*run).y, if ((*v).format.width > 0.0) { (*v).format.width } else { max(1.0, (*run).width) }, (*run).height);
+        if ((*run).marked > 0) {
+            let @mark = p::draw(14, area, highlight);
+            mark.offset = (*run).first;
+            mark.length = (*run).marked;
+            if ((*run).composition) { mark.flags = 1; mark.color = color; }
+            push(&mut (*out).commands, mark);
+        }
+        let @cmd = p::draw(3, r, color);
+        cmd.resource = id;
+        cmd.size = (*v).format.size;
+        cmd.flags = (*v).format.flags;
+        cmd.offset = base + (*run).offset;
+        cmd.length = (*run).length;
+        cmd.text_start = (*run).start;
+        push(&mut (*out).commands, cmd);
+        if ((*run).newline) {
+            let @cell = (*run).end_caret;
+            cell.x = min(r.x + cell.x, area.x + area.w - cell.w);
+            cell.y += r.y;
+            push(&mut (*out).commands, p::draw(1, cell, highlight));
+        }
+    }
+    let caret = p::rect(x + (*v).caret.x, y + (*v).caret.y, 1.0, (*v).caret.h);
+    if (context.focused) { push(&mut (*out).commands, p::draw(1, caret, color)); }
+    push(&mut (*out).commands, p::draw(5, area, 0));
+    let track = thumb(v);
+    if (track.h > 0.0) {
+        let @bar = p::draw(1, track, (context.theme.secondary & 0xffffff) | 0x80000000);
+        bar.radius = 2.5;
+        push(&mut (*out).commands, bar);
+    }
+    caret
+}

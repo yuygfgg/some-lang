@@ -18,7 +18,9 @@ typedef struct {
 // arrays share the parent's flags. A nested destructor has its own header.
 struct sl_type {
     size_t size;
-    uint32_t kind, count;
+    uint8_t kind;
+    uint8_t trivial; // No loans, owned handles, or hooks in any inline component.
+    uint32_t count;
     const sl_field *fields;
     void (*hook)(void *);
 };

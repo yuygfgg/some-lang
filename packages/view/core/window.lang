@@ -1,0 +1,54 @@
+import /bytes as bytes;
+import ./builder as b;
+import view/platform as p;
+
+export enum WindowMode { Normal, Minimized, Maximized, Fullscreen }
+
+export fn window_state(event: &p::Event) -> Option<WindowMode> {
+    let e = (*event).input;
+    if (e.kind != 26) { return Option::None; }
+    match (e.key) {
+        1 => Option::Some(WindowMode::Normal),
+        2 => Option::Some(WindowMode::Minimized),
+        3 => Option::Some(WindowMode::Maximized),
+        4 => Option::Some(WindowMode::Fullscreen),
+        _ => Option::None,
+    }
+}
+
+export fn window_active(event: &p::Event) -> Option<bool> {
+    let e = (*event).input;
+    if (e.kind == 27) { Option::Some(e.key == 1) } else { Option::None }
+}
+
+// A build owns each additional window description just as it owns its
+// main view. Only the application key survives across builds.
+export struct Window<M> {
+    key: u64;
+    title: Array<u8>;
+    spec: p::WindowSpec;
+    state: WindowMode;
+    body: b::View<M>;
+}
+
+export fn window<M>(key: u64, title: &[u8], width: i32, height: i32, body: b::View<M>) -> Window<M> {
+    Window { key: key, title: bytes::copy(title), spec: p::window_spec(width, height),
+        state: WindowMode::Normal, body: move body }
+}
+
+export fn window_min_size<M>(@w: Window<M>, width: i32, height: i32) -> Window<M> = .min_size {
+    w.spec.min_width = width;
+    w.spec.min_height = height;
+    move w
+}
+
+export fn window_max_size<M>(@w: Window<M>, width: i32, height: i32) -> Window<M> = .max_size {
+    w.spec.max_width = width;
+    w.spec.max_height = height;
+    move w
+}
+
+export fn mode<M>(@w: Window<M>, state: WindowMode) -> Window<M> = .mode {
+    w.state = state;
+    move w
+}

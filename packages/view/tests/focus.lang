@@ -1,0 +1,38 @@
+import /unwrap;
+import view;
+import view/headless as h;
+
+enum Msg { Scroll(f64), Press(i64) }
+struct Model { offset: f64; pressed: i64; ticket: i64; }
+
+fn boot() -> Model { Model { offset: 0.0, pressed: 0, ticket: 0 } }
+
+fn update(m: &mut Model, msg: Msg) -> void {
+    match (msg) {
+        Msg::Scroll(y) => { (*m).offset = y; },
+        Msg::Press(id) => { (*m).pressed = id; (*m).ticket += 1; },
+    }
+}
+
+fn scroll(y: f64) -> Msg { Msg::Scroll(y) }
+
+fn screen(m: &Model) -> View<Msg> {
+    let body = column([
+        button("First").on_press(Msg::Press(1)).height(40).request_focus((*m).ticket).into_view(),
+        button("Disabled").height(40).into_view(),
+        button("Third").on_press(Msg::Press(3)).height(40).into_view(),
+        button("Last").on_press(Msg::Press(4)).height(40).into_view(),
+    ]).into_view();
+    scrollable(move body).on_scroll(scroll).offset_y((*m).offset)
+        .width(layout::Length::Fill).height(80).into_view()
+}
+
+fn main() -> void {
+    // A ticket focuses First once. The first Tab skips Disabled, reveals
+    // Third and reports the scroll. Activating Third renews the ticket.
+    let b = h::backend([h::key(7, 1, 0), h::key(7, 2, 0), h::key(8, 2, 0), h::key(7, 1, 1)]);
+    let m = application(boot, update, screen).size(220, 80).run_model(&b).unwrap();
+    if (m.pressed != 3 || m.ticket != 1 || m.offset != 80.0) { abort(); }
+    let scene = h::last_scene(&b);
+    if (len(&scene.nodes[..]) != 2 || (scene.nodes[1].flags & 1) == 0) { abort(); }
+}

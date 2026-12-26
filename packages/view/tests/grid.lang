@@ -1,0 +1,97 @@
+import /bytes as bytes;
+import /unwrap;
+import view;
+import view/controls as c;
+import view/headless as h;
+import view/platform as p;
+
+fn tile(name: &[u8], id: i64) -> View<i64> {
+    button(name).width(layout::Length::Fill).height(24).padding(0).rounded(0).on_press(id).into_view()
+}
+
+fn screen(model: &i64) -> View<i64> {
+    let first = c::grid(3, [
+        tile("A", 1),
+        fragment([
+            tile("B", 2).constraints(0.0, 0.0, 32.0, -1.0),
+            tile("C", 3).width(26).height(18),
+        ]).into_view(),
+        tile("D", 4),
+        column([]).width(200).height(140).inset_top(0).into_view(),
+    ]).spacing(4).width(164).padding([4, 6])
+        .align_x(layout::Align::Center).align_y(layout::Align::Center).into_view();
+
+    // A minimum overrides a smaller maximum. The grid must still reserve
+    // 90 units per column, even when its own width can show only part.
+    let clipped = c::grid(2, [
+        tile("Wide", 5).width(70),
+        tile("Next", 6).constraints(90.0, 0.0, 60.0, -1.0),
+    ]).spacing(4).width(130).height(26).clip().into_view();
+    let empty = c::grid::<i64>(3, []).spacing(22).into_view();
+    let short = c::grid(3, [tile("P", 1), tile("Q", 2)]).width(158).spacing(4).into_view();
+    let single = c::grid(0, [tile("X", 1), tile("Y", 7)]).width(50).spacing(4).into_view();
+    let wrapped = c::grid(2, [
+        text("abcdefghij").size(10).wrap().into_view(),
+        tile("E", 5).height(layout::Length::Fill),
+        tile("F", 9),
+    ]).width(64).spacing(4).into_view();
+    let natural = c::grid(3, [tile("I", 1).width(24), tile("J", 2).width(18)])
+        .spacing(2).fill(0xff123456).into_view();
+    let body = column([move first, move clipped, move empty, move short, move single,
+        move wrapped, move natural]).into_view();
+    stack([tile("Under", 8).height(layout::Length::Fill), move body]).into_view()
+}
+
+fn rect(scene: &p::Scene, name: &[u8], x: f64, y: f64, width: f64, height: f64) -> u64 {
+    for (item in &(*scene).nodes[..]) {
+        let offset = (*item).offset;
+        if (bytes::equal(&(*scene).bytes[offset..offset + (*item).length], name)) {
+            let r = (*item).rect;
+            if (r.x != x || r.y != y || r.w != width || r.h != height) { abort(); }
+            return (*item).id;
+        }
+    }
+    abort()
+}
+
+fn update(model: &mut i64, hit: i64) -> void { *model = *model * 10 + hit; }
+
+fn main() -> void {
+    let b = h::backend([
+        h::pointer(4, 12.0, 40.0), h::pointer(5, 12.0, 40.0),
+        // A gap and two empty cells pass events through to the background.
+        h::pointer(4, 56.0, 16.0), h::pointer(5, 56.0, 16.0),
+        h::pointer(4, 82.0, 40.0), h::pointer(5, 82.0, 40.0),
+        h::pointer(4, 135.0, 95.0), h::pointer(5, 135.0, 95.0),
+        // One point inside the visible part of Next and one beyond the clip.
+        h::pointer(4, 105.0, 68.0), h::pointer(5, 105.0, 68.0),
+        h::pointer(4, 143.0, 68.0), h::pointer(5, 143.0, 68.0),
+        h::pointer(4, 12.0, 146.0), h::pointer(5, 12.0, 146.0),
+        h::pointer(4, 10.0, 199.0), h::pointer(5, 10.0, 199.0),
+    ]);
+    let hits = application(|| 0, update, screen).size(200, 268).run_model(&b).unwrap();
+    if (hits != 48886879) { abort(); }
+    let scene = h::last_scene(&b);
+    let _ = rect(&scene, "A", 6.0, 4.0, 48.0, 24.0);
+    let _ = rect(&scene, "B", 66.0, 4.0, 32.0, 24.0);
+    let _ = rect(&scene, "C", 121.0, 7.0, 26.0, 18.0);
+    let d = rect(&scene, "D", 6.0, 32.0, 48.0, 24.0);
+    let _ = rect(&scene, "Next", 94.0, 60.0, 36.0, 24.0);
+    let _ = rect(&scene, "Q", 54.0, 86.0, 50.0, 24.0);
+    let _ = rect(&scene, "Y", 0.0, 138.0, 50.0, 24.0);
+    let _ = rect(&scene, "abcdefghij", 0.0, 162.0, 30.0, 25.0);
+    let _ = rect(&scene, "E", 34.0, 162.0, 30.0, 25.0);
+    let _ = rect(&scene, "F", 0.0, 191.0, 30.0, 24.0);
+    let @caption = false;
+    let @background = false;
+    for (cmd in &scene.commands[..]) {
+        let r = (*cmd).rect;
+        if ((*cmd).op == 3 && (*cmd).resource == d) {
+            caption = r.x == 6.0 && r.y == 32.0 && r.w == 48.0 && r.h == 24.0;
+        }
+        if ((*cmd).op == 1 && (*cmd).color == 0xff123456) {
+            background = r.y == 216.0 && r.w == 76.0 && r.h == 24.0;
+        }
+    }
+    if (!caption || !background) { abort(); }
+}

@@ -1,0 +1,85 @@
+import /algorithm as alg;
+import /fmt/raw as out;
+import /unwrap;
+import view;
+import view/qt as qt;
+import view/qt/driver as driver;
+import ../document as doc;
+import ../editor as editor;
+
+enum Stage { Jump, Focus, Select, Replace, Commit, Waiting, Done }
+struct Trial { stage: Stage; edits: usize; start: u64; samples: Array<u64>; }
+
+fn sample(index: usize) -> &[u8] {
+    if (index % 2 == 0) { "The first boat left at dawn." }
+    else { "The final boat left at dusk." }
+}
+
+fn report(values: &mut [u64]) -> void {
+    alg::sort_by(&mut values[..], |a, b| *a < *b);
+    out::write_bytes("40 edits, commit to backing store flush (ms): p50 ");
+    out::write_i64(values[19] as i64);
+    out::write_bytes(", p95 ");
+    out::write_i64(values[37] as i64);
+    out::write_bytes("\n");
+}
+
+// Keep at most one edit in flight. Time starts at the Qt commit event.
+// A presentation counts only when the field and preview contain that edit.
+fn advance(t: &mut Trial, m: &editor::Model, e: platform::Input) -> void {
+    if (e.kind == 9) {
+        match ((*t).stage) { Stage::Commit => {}, _ => abort(), }
+        (*t).start = e.time_ms;
+        (*t).stage = Stage::Waiting;
+    }
+    if (e.kind != 16) { return; }
+    match ((*t).stage) {
+        Stage::Jump => {
+            if (!driver::click("Last")) { abort(); }
+            (*t).stage = Stage::Focus;
+        },
+        Stage::Focus => {
+            if (!driver::has_label("Paragraph 10000")) { return; }
+            if (!driver::pointer(4, 520.0, 638.0) || !driver::pointer(5, 520.0, 638.0)) { abort(); }
+            (*t).stage = Stage::Select;
+        },
+        Stage::Select => {
+            if (!driver::editor(doc::text(&(*m).document, 9999), false)) { return; }
+            if (!driver::key(13, 0)) { abort(); }
+            (*t).stage = Stage::Replace;
+        },
+        Stage::Replace => {
+            if (!driver::editor(doc::text(&(*m).document, 9999), true)) { return; }
+            if (!driver::commit(sample((*t).edits))) { abort(); }
+            (*t).stage = Stage::Commit;
+        },
+        Stage::Commit => {},
+        Stage::Waiting => {
+            let edited = sample((*t).edits);
+            if (!driver::editor(edited, false) || !driver::has_label(edited)) { return; }
+            if ((*t).edits >= 8) {
+                let delay = e.time_ms - (*t).start;
+                push(&mut (*t).samples, delay);
+            }
+            (*t).edits += 1;
+            if (len(&(*t).samples[..]) == 40) {
+                report(&mut (*t).samples[..]);
+                if (!driver::close()) { abort(); }
+                (*t).stage = Stage::Done;
+            } else {
+                if (!driver::key(13, 0)) { abort(); }
+                (*t).stage = Stage::Replace;
+            }
+        },
+        Stage::Done => {},
+    }
+}
+
+fn main() -> void {
+    let trial = Trial { stage: Stage::Jump, edits: 0, start: 0, samples: array::<u64>() };
+    let b = qt::backend();
+    editor::app().on_event(|m, e| with (trial = move trial) {
+        advance(&mut trial, m, (*e).input);
+        editor::observe(m, e)
+    }).run(&b).unwrap();
+}

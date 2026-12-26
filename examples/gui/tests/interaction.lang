@@ -1,0 +1,49 @@
+import view;
+import view/qt as qt;
+import view/qt/driver as driver;
+import ../library as app;
+import /string as str;
+import /unwrap;
+
+// Two CJK characters and a supplementary character. Keep the source ASCII.
+fn name() -> [u8; 10] {
+    [0xe6, 0xb5, 0xb7, 0xe8, 0x93, 0x9d, 0xf0, 0x9f, 0x8c, 0x8a]
+}
+
+fn advance(stage: &mut i64, m: &app::Library, e: platform::Input) -> void {
+    if (e.kind != 16) { return; }
+    let committed = name();
+    if (*stage == 0 && driver::has_button("View")) {
+        // Activate Sky through its own accessible button, without a pointer.
+        if (!driver::activate("#89A5FA")) { abort(); }
+    } else if (*stage == 1 && (*m).selected == 3 && driver::has_label("#89A5FA")) {
+        // Move Lapis one column right.
+        if (!driver::pointer(4, 246.0, 225.0) || !driver::pointer(3, 396.0, 225.0)
+            || !driver::pointer(5, 396.0, 225.0)) { abort(); }
+    } else if (*stage == 2 && (*m).changes == 1 && driver::has_label("#5574E7")) {
+        if ((*m).items[2].id != 2 || !driver::key(5, 1)) { abort(); }
+    } else if (*stage == 3 && (*m).changes == 2) {
+        if ((*m).items[1].id != 2 || !driver::pointer(4, 744.0, 408.0)
+            || !driver::pointer(5, 744.0, 408.0) || !driver::key(13, 0)) { abort(); }
+    } else if (*stage == 4 && driver::editor("Lapis", true)) {
+        if (!driver::capture("selection.png") || !driver::preedit("hailan", 6)) { abort(); }
+    } else if (*stage == 5 && driver::changed(676, 390, 170, 33)) {
+        // Preedit changes the pixels, but leaves the committed selection intact.
+        if (!driver::editor("Lapis", true) || !str::equal(str::as_bytes(&(*m).names[1]), "Lapis")) { abort(); }
+        if (!driver::capture("preedit.png") || !driver::commit(&committed[..])) { abort(); }
+    } else if (*stage == 6 && driver::editor(&committed[..], false)) {
+        if (!driver::capture("rename.png") || !driver::close()) { abort(); }
+    } else { return; }
+    *stage += 1;
+}
+
+fn main() -> void {
+    let backend = qt::backend();
+    let m = application(app::boot, app::update, app::screen)
+        .on_event(|m, e| with (stage = 0) {
+            advance(&mut stage, m, (*e).input);
+            app::observe(m, e)
+        }).title("Palette input").size(920, 630).run_model(&backend).unwrap();
+    let expected = name();
+    if (m.changes != 2 || m.selected != 2 || !str::equal(str::as_bytes(&m.names[1]), &expected[..])) { abort(); }
+}

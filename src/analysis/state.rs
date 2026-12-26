@@ -24,7 +24,7 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::ids::SlotId;
+use crate::ids::{SlotId, TypeId};
 
 use super::facts::{InitAlternative, MayFact, MustFact};
 use super::partitions::PartitionKey;
@@ -426,6 +426,27 @@ impl AbstractState {
         }
     }
 
+    /// Move an already normalized partition to a branch. Only a guard
+    /// collision requires merging facts. Return the cost of that merge.
+    pub(super) fn route(&mut self, key: PartitionKey, base: BaseState) -> usize {
+        use std::collections::btree_map::Entry;
+        if base.is_unreachable() {
+            return 0;
+        }
+        match self.entries.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(base);
+                0
+            }
+            Entry::Occupied(mut entry) => {
+                let old = entry.get();
+                let cost = old.fact_count() + base.fact_count();
+                entry.insert(old.join(&base));
+                cost
+            }
+        }
+    }
+
     /// Ensure a key has a reachable entry.
     pub fn insert_reachable(&mut self, key: PartitionKey) {
         self.entries
@@ -596,20 +617,29 @@ fn normalize_sets(may: &mut BTreeSet<MayFact>, must: &mut BTreeSet<MustFact>) {
     canonicalize(may, MayFact::canonicalize);
     canonicalize(must, MustFact::canonicalize);
 
+    // Most fields are initialized. Probe their counterparts only for
+    // vacancies. The ordered ranges also skip unrelated storage facts.
+    let first = SlotId::from_u32(0);
+    let last = SlotId::from_u32(u32::MAX);
     let mut payloads = Vec::new();
     let conflicts: Vec<_> = must
-        .iter()
-        .filter_map(|&full| {
-            let vacant = match full {
-                MustFact::Full(slot) => MustFact::Vacant(slot),
-                MustFact::FieldFull(slot) => MustFact::FieldVacant(slot),
+        .range(MustFact::Vacant(first)..=MustFact::Vacant(last))
+        .chain(must.range(MustFact::FieldVacant(first)..=MustFact::FieldVacant(last)))
+        .chain(must.range(
+            MustFact::VacantPayload(first, TypeId::from_u32(0))
+                ..=MustFact::VacantPayload(last, TypeId::from_u32(u32::MAX)),
+        ))
+        .filter_map(|&vacant| {
+            let full = match vacant {
+                MustFact::Vacant(slot) => MustFact::Full(slot),
+                MustFact::FieldVacant(slot) => MustFact::FieldFull(slot),
                 MustFact::VacantPayload(slot, _) => {
-                    payloads.push((slot, full));
+                    payloads.push((slot, vacant));
                     return None;
                 }
                 _ => return None,
             };
-            must.contains(&vacant).then_some((full, vacant))
+            must.contains(&full).then_some((full, vacant))
         })
         .collect();
     for (full, vacant) in conflicts {
@@ -679,6 +709,24 @@ mod tests {
         assert_eq!(joined, joined.join(&joined));
         assert_eq!(joined.must().unwrap().len(), 0);
         assert!(left.join(&left) == left);
+    }
+
+    #[test]
+    fn normalization_covers_both_ends_of_every_vacancy_range() {
+        for id in [0, u32::MAX] {
+            let s = slot(id);
+            let payload = MustFact::VacantPayload(s, TypeId::from_u32(id));
+            let mut facts = BTreeSet::from([MustFact::Owns(s), MustFact::Vacant(s), payload]);
+            normalize_sets(&mut BTreeSet::new(), &mut facts);
+            assert!(facts.contains(&payload));
+            facts.extend([
+                MustFact::Full(s),
+                MustFact::FieldFull(s),
+                MustFact::FieldVacant(s),
+            ]);
+            normalize_sets(&mut BTreeSet::new(), &mut facts);
+            assert_eq!(facts, BTreeSet::from([MustFact::Owns(s)]));
+        }
     }
 
     #[test]

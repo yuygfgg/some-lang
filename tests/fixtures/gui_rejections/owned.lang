@@ -1,0 +1,30 @@
+import view;
+import /string as str;
+import /wait as wait;
+
+fn main() -> void {
+    let @item = button("Save").width(90).style(primary).on_press(boxed(42)).into_view();
+    match (item.bindings[0].emit(0, Signal::Press)) {
+        Option::Some(data) => { if (unbox(move data) != 42) { abort(); } },
+        _ => abort(),
+    }
+
+    let @field = text_input("Name", "").on_input(
+        |value| with (data = boxed(42)) *data
+    ).into_view();
+    for (i in 0..2) {
+        match (field.bindings[0].emit(0, Signal::Input(str::new()))) {
+            Option::Some(42) => {},
+            _ => abort(),
+        }
+    }
+
+    let command = perform(|| with (data = boxed(42)) move data, |value| unbox(move value));
+    match (move command) {
+        Command::Perform(@job) => {
+            let token = cancellation(wait::event());
+            if (job(&token) != 42) { abort(); }
+        },
+        _ => abort(),
+    }
+}

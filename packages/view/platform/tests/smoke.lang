@@ -1,0 +1,10 @@
+import ../platform as p;
+fn main() -> void {
+    let @event = p::event(1);
+    let r = p::rect(0.0, 0.0, 1.0, 1.0);
+    let d = p::draw(1, r, 0xff123456);
+    event.input.x = d.rect.w;
+    let @scene = p::scene(7);
+    push(&mut scene.commands, d);
+    if (d.rect.w != event.input.x || scene.commands[0].op != 1) { abort(); }
+}

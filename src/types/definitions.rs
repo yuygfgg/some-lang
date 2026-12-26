@@ -401,6 +401,12 @@ pub struct CollectOutcome {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+#[derive(Debug, Clone)]
+struct ClosureShape {
+    signature: SignatureId,
+    captures: Vec<Option<TypeId>>,
+}
+
 /// All declaration metadata for one compilation.
 #[derive(Debug, Clone)]
 pub struct Definitions {
@@ -427,7 +433,7 @@ pub struct Definitions {
     variant_counter: IdCounter<VariantId>,
     signature_counter: IdCounter<SignatureId>,
     closure_copyable: std::cell::RefCell<BTreeMap<crate::ids::BodyId, bool>>,
-    closure_capture_types: std::cell::RefCell<BTreeMap<crate::ids::BodyId, Vec<Option<TypeId>>>>,
+    closure_shapes: std::cell::RefCell<BTreeMap<crate::ids::BodyId, ClosureShape>>,
     closure_mutates_environment: std::cell::RefCell<BTreeMap<crate::ids::BodyId, bool>>,
 }
 
@@ -463,7 +469,7 @@ impl Definitions {
             variant_counter: IdCounter::new(),
             signature_counter: IdCounter::new(),
             closure_copyable: std::cell::RefCell::new(BTreeMap::new()),
-            closure_capture_types: std::cell::RefCell::new(BTreeMap::new()),
+            closure_shapes: std::cell::RefCell::new(BTreeMap::new()),
             closure_mutates_environment: std::cell::RefCell::new(BTreeMap::new()),
         }
     }
@@ -481,19 +487,31 @@ impl Definitions {
         self.closure_copyable.borrow().get(&body).copied()
     }
 
-    /// Record the number of prepared environment fields of a closure body.
-    pub(crate) fn set_closure_capture_types(
+    pub(crate) fn set_closure_shape(
         &self,
         body: crate::ids::BodyId,
-        types: Vec<Option<TypeId>>,
+        signature: SignatureId,
+        captures: Vec<Option<TypeId>>,
     ) {
-        self.closure_capture_types.borrow_mut().insert(body, types);
+        self.closure_shapes.borrow_mut().insert(
+            body,
+            ClosureShape {
+                signature,
+                captures,
+            },
+        );
+    }
+
+    pub(crate) fn closure_signature(&self, body: crate::ids::BodyId) -> Option<&DeclaredSignature> {
+        let signature = self.closure_shapes.borrow().get(&body)?.signature;
+        self.signatures.get(signature)
     }
 
     pub fn closure_capture_type(&self, body: crate::ids::BodyId, index: u32) -> Option<TypeId> {
-        self.closure_capture_types
+        self.closure_shapes
             .borrow()
             .get(&body)?
+            .captures
             .get(index as usize)
             .copied()
             .flatten()
@@ -501,15 +519,14 @@ impl Definitions {
 
     /// The number of prepared environment fields of a closure body.
     pub fn closure_capture_count(&self, body: crate::ids::BodyId) -> Option<usize> {
-        self.closure_capture_types.borrow().get(&body).map(Vec::len)
+        self.closure_shapes
+            .borrow()
+            .get(&body)
+            .map(|s| s.captures.len())
     }
 
     pub(crate) fn closure_bodies(&self) -> Vec<crate::ids::BodyId> {
-        self.closure_capture_types
-            .borrow()
-            .keys()
-            .copied()
-            .collect()
+        self.closure_shapes.borrow().keys().copied().collect()
     }
 
     /// Record whether a closure body writes or exclusively borrows a captured

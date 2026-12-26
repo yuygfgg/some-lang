@@ -134,6 +134,68 @@ impl Elaborator {
         }
     }
 
+    pub(super) fn function_item<'a, 'b>(
+        &'a self,
+        expr: &'b Expr,
+        scope: &Scope,
+    ) -> Option<(&'a FnDef, &'b [Type])> {
+        let [item] = expr_name(expr)?.segments.as_slice() else {
+            return None;
+        };
+        if scope.locals.contains_key(&item.name) {
+            return None;
+        }
+        let supplied = match &expr.kind {
+            ExprKind::Generic(g) => g.args.as_slice(),
+            _ => &[],
+        };
+        Some((self.functions.get(&item.name)?, supplied))
+    }
+
+    // A named function can determine the missing result of a callback.
+    // Infer its own arguments from the known input positions. Leave
+    // implementation selection and checking to the ordinary item path.
+    pub(super) fn function_input_hint(
+        &self,
+        expr: &Expr,
+        scope: &Scope,
+        inputs: &[Type],
+        outer: &BTreeSet<String>,
+        known: &Bindings,
+    ) -> Option<Type> {
+        let (f, explicit) = self.function_item(expr, scope)?;
+        if inputs.len() != f.params.len()
+            || self.registry.operation(&f.name).is_some()
+            || self.generators.contains(&f.name)
+        {
+            return None;
+        }
+        let vars = param_names(f);
+        let mut env: Bindings = f
+            .generics
+            .iter()
+            .zip(explicit)
+            .map(|(p, t)| (p.name.clone(), substitute(t, &scope.substitutions)))
+            .collect();
+        for (input, parameter) in inputs.iter().zip(&f.params) {
+            if expressions::unbound(input, outer, known) {
+                continue;
+            }
+            if !registry::match_type(&parameter.ty, &substitute(input, known), &vars, &mut env) {
+                return None;
+            }
+        }
+        // The declared bounds may determine further outputs from those inputs.
+        if vars.len() != env.len() {
+            self.registry
+                .check_bounds_in(&f.generics, &mut env, &scope.assumptions, expr.span)
+                .ok()?;
+        }
+        vars.iter()
+            .all(|p| env.contains_key(p))
+            .then(|| substitute(&signature(f), &env))
+    }
+
     pub(super) fn named_value(
         &mut self,
         expr: &mut Expr,

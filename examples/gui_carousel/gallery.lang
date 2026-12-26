@@ -1,0 +1,235 @@
+import view;
+import view/platform as p;
+import ./prints as prints;
+
+export struct Gallery {
+    playing: bool;
+    reduced: bool;
+    reversed: bool;
+    saved: [bool; 3];
+    narrow: bool;
+    period: u32;
+}
+
+export enum Msg { Playback, Motion, Reverse, Bookmark(i64), Narrow(bool) }
+
+export fn boot() -> Gallery {
+    Gallery { playing: true, reduced: false, reversed: false, saved: [false, false, false],
+        narrow: false, period: 6000 }
+}
+
+export fn update(m: &mut Gallery, msg: Msg) -> void {
+    match (msg) {
+        Msg::Playback => { (*m).playing = !(*m).playing; },
+        Msg::Motion => { (*m).reduced = !(*m).reduced; },
+        Msg::Reverse => { (*m).reversed = !(*m).reversed; },
+        Msg::Bookmark(id) => {
+            let i = (id - 1) as usize;
+            (*m).saved[i] = !(*m).saved[i];
+        },
+        Msg::Narrow(value) => { (*m).narrow = value; },
+    }
+}
+
+export fn observe(m: &Gallery, event: &p::Event) -> Option<Msg> {
+    let e = (*event).input;
+    if ((e.kind == 1 || e.kind == 2) && (*m).narrow != (e.width < 600.0)) {
+        return Option::Some(Msg::Narrow(e.width < 600.0));
+    }
+    Option::None
+}
+
+export fn colors() -> Theme {
+    let @t = light_theme();
+    t.background = 0xfff6f4ec;
+    t.foreground = 0xff17372e;
+    t.secondary = 0xff606d61;
+    t.accent = 0xff17372e;
+    t.hover_accent = 0xff285744;
+    t.down_accent = 0xff406d57;
+    t.on_accent = 0xfffffdf4;
+    t.focus = 0xffd57440;
+    t.outline = 0xffcecfc3;
+    t.font_size = 14.0;
+    t
+}
+
+fn outline(t: &Theme, status: ButtonStatus) -> Paint {
+    let color: u32 = match (status) {
+        ButtonStatus::Hovered => 0xffebece1,
+        ButtonStatus::Pressed => 0xffdce0d0,
+        _ => 0,
+    };
+    paint().background(color).color((*t).foreground).border((*t).outline, 1.0)
+}
+
+fn paper(t: &Theme, status: ButtonStatus) -> Paint {
+    let color: u32 = match (status) {
+        ButtonStatus::Hovered => 0xffffffff,
+        ButtonStatus::Pressed => 0xffe9efda,
+        _ => 0xf2fffdf4,
+    };
+    paint().background(color).color((*t).foreground)
+}
+
+fn stroke(out: &mut p::Scene, r: p::Rect, x: f64, y: f64, w: f64, h: f64, ink: u32) -> void {
+    let @d = p::draw(7, p::rect(r.x+x, r.y+y, w, h), ink);
+    d.size = 2.0;
+    push(&mut (*out).commands, d);
+}
+
+fn mark(d: &Drawing, out: &mut p::Scene) -> void {
+    let r = (*d).bounds;
+    let ink: u32 = 0xfffff8da;
+    let @disc = p::draw(1, p::rect(r.x + 22.0, r.y + 9.0, 9.0, 9.0), 0xffffb266);
+    disc.radius = 5.0;
+    push(&mut (*out).commands, disc);
+    stroke(&mut *out, r, 7.0, 27.0, 10.0, -11.0, ink);
+    stroke(&mut *out, r, 17.0, 16.0, 10.0, 11.0, ink);
+    stroke(&mut *out, r, 23.0, 22.6, 5.0, -3.6, ink);
+    stroke(&mut *out, r, 28.0, 19.0, 7.0, 8.0, ink);
+    stroke(move out, r, 12.0, 31.0, 18.0, 0.0, ink);
+}
+
+fn transport(playing: bool, d: &Drawing, out: &mut p::Scene) -> void {
+    let r = (*d).bounds;
+    let ink = (*d).paint.foreground;
+    if (playing) {
+        for (x in [2.0, 8.0]) {
+            let @bar = p::draw(1, p::rect(r.x + x, r.y + 1.0, 3.0, 12.0), ink);
+            bar.radius = 1.5;
+            push(&mut (*out).commands, bar);
+        }
+    } else {
+        stroke(&mut *out, r, 3.0, 2.0, 0.0, 10.0, ink);
+        stroke(&mut *out, r, 3.0, 2.0, 8.0, 5.0, ink);
+        stroke(move out, r, 3.0, 12.0, 8.0, -5.0, ink);
+    }
+}
+
+fn header(m: &Gallery) -> View<Msg> {
+    let name = if ((*m).playing) { "Pause" } else { "Play" };
+    let motion = if ((*m).reduced) { "Use slides" } else { "Reduce motion" };
+    let play: View<Msg> = row([
+        canvas(|d, out| with (active = (*m).playing) transport(active, d, move out))
+            .width(14).height(14).into_view(),
+        text(name).size(14).bold().into_view(),
+    ]).spacing(7).align_y(layout::Align::Center).into_view();
+    let @items: Array<View<Msg>> = [
+        canvas(mark).width(42).height(42).rounded(21).fill(0xff17372e).into_view(),
+        text("Fieldnotes").size(25).bold().width(layout::Length::Fill).into_view(),
+    ];
+    if (!(*m).narrow) {
+        push(&mut items, button(motion).style(outline).on_press(Msg::Motion)
+            .height(38).width(150).rounded(19).into_view());
+    }
+    push(&mut items, button(move play).label(name).on_press(Msg::Playback).padding(0)
+        .height(38).width(106).rounded(19).into_view());
+    row(move items).spacing(12).align_y(layout::Align::Center).width(layout::Length::Fill).into_view()
+}
+
+fn bookmark(saved: bool, d: &Drawing, out: &mut p::Scene) -> void {
+    let r = (*d).bounds;
+    let ink = (*d).paint.foreground;
+    if (saved) {
+        stroke(&mut *out, r, 1.0, 7.0, 4.0, 4.0, ink);
+        stroke(move out, r, 5.0, 11.0, 8.0, -9.0, ink);
+    } else {
+        stroke(&mut *out, r, 2.0, 1.0, 10.0, 0.0, ink);
+        stroke(&mut *out, r, 2.0, 1.0, 0.0, 12.0, ink);
+        stroke(&mut *out, r, 12.0, 1.0, 0.0, 12.0, ink);
+        stroke(&mut *out, r, 2.0, 13.0, 5.0, -3.0, ink);
+        stroke(move out, r, 12.0, 13.0, -5.0, -3.0, ink);
+    }
+}
+
+fn save_button(id: i64, saved: bool) -> View<Msg> {
+    let label = if (saved) { "Saved" } else { "Save" };
+    let body: View<Msg> = row([
+        canvas(|d, s| bookmark(saved, d, move s)).width(14).height(14).into_view(),
+        text(label).size(14).bold().into_view(),
+    ]).align_y(layout::Align::Center).spacing(8).into_view();
+    button(move body).label(label).on_press(Msg::Bookmark(id))
+        .width(102).height(38).rounded(19).padding(0).style(paper).into_view()
+}
+
+export fn print_title(id: i64) -> &[u8] {
+    match (id) { 1 => "Alpine Dusk", 2 => "Beacon Bay", _ => "Copper Mesa", }
+}
+
+fn location(id: i64) -> &[u8] {
+    match (id) { 1 => "THE MOUNTAINS", 2 => "THE COAST", _ => "THE DESERT", }
+}
+
+fn index_label(slot: i64) -> &[u8] {
+    match (slot) { 0 => "01 / 03", 1 => "02 / 03", _ => "03 / 03", }
+}
+
+fn dots(slot: i64, d: &Drawing, out: &mut p::Scene) -> void {
+    let @x = (*d).bounds.x;
+    for (i in 0..3) {
+        let active = i == slot;
+        let c: u32 = if (active) { 0xfffffcf1 } else { 0x69fffcf1 };
+        let w = if (active) { 30.0 } else { 7.0 };
+        let @dot = p::draw(1, p::rect(x, (*d).bounds.y, w, 7.0), c);
+        dot.radius = 3.5;
+        push(&mut (*out).commands, dot);
+        x += w + 7.0;
+    }
+}
+
+fn page(m: &Gallery, id: i64, slot: i64) -> View<Msg> {
+    let gap = if ((*m).narrow) { 16.0 } else { 26.0 };
+    let left = layout::Edges { left: gap, top: gap, right: -1.0, bottom: -1.0 };
+    let right = layout::Edges { left: -1.0, top: gap, right: gap, bottom: -1.0 };
+    let caption = layout::Edges { left: gap + 5.0, bottom: gap + 3.0, right: -1.0, top: -1.0 };
+    let nav = layout::Edges { left: -1.0, bottom: gap + 12.0, right: gap + 4.0, top: -1.0 };
+    let points = if ((*m).narrow) { 31 } else { 48 };
+    stack([
+        canvas(|d, out| prints::landscape(id, d, move out))
+            .width(layout::Length::Fill).height(layout::Length::Fill).into_view(),
+        text(index_label(slot)).size(13).bold().padding([9, 14]).rounded(18)
+            .fill(0xe6fffdf4).insets(left).into_view(),
+        save_button(id, (*m).saved[(id - 1) as usize]).insets(right),
+        column([
+            text(location(id)).size(12).bold().foreground(0xfffbd9a7).into_view(),
+            text(print_title(id)).size(points).bold().foreground(0xfffffcf1).into_view(),
+        ]).spacing(6).insets(caption).into_view(),
+        canvas(|d, s| dots(slot, d, move s)).width(58).height(7).insets(nav).into_view(),
+    ]).width(layout::Length::Fill).height(layout::Length::Fill).key(id).into_view()
+}
+
+fn footer(m: &Gallery) -> View<Msg> {
+    let status = if ((*m).reversed) { "Original order" } else { "Reverse order" };
+    let motion = if ((*m).reduced) { "Use slides" } else { "Reduce motion" };
+    let @items = array::<View<Msg>>();
+    if ((*m).narrow) {
+        push(&mut items, button(motion).on_press(Msg::Motion).style(outline)
+            .width(layout::Length::Fill).height(38).rounded(19).into_view());
+    } else {
+        push(&mut items, text("Drag left or right to browse").size(14).foreground(0xff606d61)
+            .width(layout::Length::Fill).into_view());
+    }
+    push(&mut items, button(status).style(outline).on_press(Msg::Reverse)
+        .width(150).height(38).rounded(19).into_view());
+    row(move items).spacing(12).align_y(layout::Align::Center).width(layout::Length::Fill).into_view()
+}
+
+export fn screen(m: &Gallery) -> View<Msg> {
+    let interval: u32 = if ((*m).playing) { (*m).period } else { 0 };
+    let options = carousel_options().interval_ms(interval).transition(Transition::Slide);
+    let @pages = array::<View<Msg>>();
+    for (slot in 0..3) {
+        let id = if ((*m).reversed) { 3 - slot } else { slot + 1 };
+        push(&mut pages, page(m, id, slot));
+    }
+    let gallery = carousel(options, move pages)
+        .width(layout::Length::Fill).height(layout::Length::Fill).rounded(25)
+        .theme(theme().reduced_motion((*m).reduced)).into_view();
+    let padding = if ((*m).narrow) { 16 } else { 28 };
+    column([header(m), move gallery, footer(m)]).padding(padding).spacing(20).into_view()
+}
+
+export fn app() -> Application<Gallery, Msg, void> {
+    application(boot, update, screen).size(896, 646).title("Fieldnotes").window_theme(colors())
+}

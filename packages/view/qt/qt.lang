@@ -1,0 +1,110 @@
+import /wait as w;
+import view/platform as p;
+
+extern "C" type Queue;
+extern "C" type Payload;
+extern "C" struct QtDelivery { input: p::Input; text: Payload; count: usize; }
+
+extern "C" fn some_qt_new() -> Queue no_park no_affinity;
+extern "C" fn some_qt_drop(queue: Queue) -> void no_park no_affinity;
+extern "C" fn some_qt_accept_file_drops(key: u64, enabled: bool) -> bool no_park no_affinity;
+extern "C" fn some_qt_serve(queue: Queue, title: &[u8], spec: &p::WindowSpec) -> void;
+extern "C" fn some_qt_poll(queue: Queue) -> QtDelivery no_park no_affinity;
+extern "C" fn some_qt_take_text(text: Payload, dst: &mut [u8]) -> void no_park no_affinity;
+extern "C" fn some_qt_arm(queue: Queue, ready: w::Handle) -> void no_park no_affinity;
+extern "C" fn some_qt_open(queue: Queue, window: u64, key: u64, title: &[u8], spec: &p::WindowSpec) -> bool no_park no_affinity;
+extern "C" fn some_qt_close(queue: Queue, window: u64) -> bool no_park no_affinity;
+extern "C" fn some_qt_set_mode(queue: Queue, window: u64, mode: i32) -> bool no_park no_affinity;
+extern "C" fn some_qt_title(queue: Queue, window: u64, title: &[u8]) -> bool no_park no_affinity;
+extern "C" fn some_qt_submit(
+    queue: Queue, window: u64, frame: u64, commands: &[p::Draw], bytes: &[u8], nodes: &[p::Semantic],
+    effects: &[p::Effect], samples: &[f64]
+) -> bool no_park no_affinity;
+extern "C" fn some_qt_measure(
+    queue: Queue, window: u64, requests: &[p::TextRequest], bytes: &[u8], out: &mut [p::Metrics]
+) -> bool no_affinity;
+extern "C" fn some_qt_finish(queue: Queue) -> void no_park no_affinity;
+extern "C" fn some_qt_request(queue: Queue, window: u64, delay_ms: u32) -> void no_park no_affinity;
+
+// The mutex protects the queue, the waiter and the native dispatch address.
+// Only the serve call creates and destroys Qt GUI objects.
+export struct Qt { private queue: Queue; }
+unsafe impl Send for Qt;
+unsafe impl Sync for Qt;
+
+export fn backend() -> Qt {
+    let queue = unsafe { some_qt_new() };
+    if (ffi_is_null(queue)) { abort(); }
+    Qt { queue: queue }
+}
+
+export fn accept_file_drops(window: u64, enabled: bool) -> bool {
+    unsafe { some_qt_accept_file_drops(window, enabled) }
+}
+
+drop(b: &mut Qt) { unsafe { some_qt_drop((*b).queue); } }
+
+impl p::serve_window(b: &Qt, title: &[u8], spec: p::WindowSpec) {
+    unsafe { some_qt_serve((*b).queue, title, &spec); }
+}
+
+impl p::poll(b: &Qt) -> Option<p::Event> {
+    let item = unsafe { some_qt_poll((*b).queue) };
+    if (item.input.kind == 0) { return Option::None; }
+    let @bytes = array::<u8>();
+    if (item.count != 0) {
+        for (i in 0..item.count) { push(&mut bytes, 0); }
+        unsafe { some_qt_take_text(item.text, &mut bytes[..]); }
+    }
+    Option::Some(p::Event { input: item.input, bytes: move bytes })
+}
+
+impl p::arm(b: &Qt, ready: &w::Event) {
+    let queue = (*b).queue;
+    w::with_event_handle(ready, |handle: w::Handle| {
+        unsafe { some_qt_arm(queue, handle); }
+    });
+}
+
+impl p::open_window(b: &Qt, window: u64, key: u64, title: &[u8], spec: p::WindowSpec) {
+    unsafe { some_qt_open((*b).queue, window, key, title, &spec) }
+}
+
+impl p::close_window(b: &Qt, window: u64) {
+    unsafe { some_qt_close((*b).queue, window) }
+}
+
+impl p::set_mode(b: &Qt, window: u64, mode: i32) {
+    unsafe { some_qt_set_mode((*b).queue, window, mode) }
+}
+
+impl p::set_title(b: &Qt, window: u64, title: &[u8]) {
+    unsafe { some_qt_title((*b).queue, window, title) }
+}
+
+impl p::submit_to(b: &Qt, window: u64, scene: &p::Scene) {
+    unsafe {
+        some_qt_submit((*b).queue, window, (*scene).frame, &(*scene).commands[..],
+            &(*scene).bytes[..], &(*scene).nodes[..], &(*scene).effects[..], &(*scene).samples[..])
+    }
+}
+
+impl p::measure_at(
+    b: &Qt, window: u64, requests: &[p::TextRequest], bytes: &[u8], out: &mut [p::Metrics]
+) {
+    unsafe { some_qt_measure((*b).queue, window, requests, bytes, out) }
+}
+
+impl p::request_at(b: &Qt, window: u64, delay_ms: u32) {
+    unsafe { some_qt_request((*b).queue, window, delay_ms); }
+}
+
+impl p::finish(b: &Qt) {
+    unsafe { some_qt_finish((*b).queue); }
+}
+
+impl p::submit(b: &Qt, scene: &p::Scene) { p::submit_to(b, 0, scene) }
+impl p::measure(b: &Qt, requests: &[p::TextRequest], bytes: &[u8], out: &mut [p::Metrics]) {
+    p::measure_at(b, 0, requests, bytes, out)
+}
+impl p::request(b: &Qt, delay_ms: u32) { p::request_at(b, 0, delay_ms); }

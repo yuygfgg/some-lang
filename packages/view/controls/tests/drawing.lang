@@ -1,0 +1,107 @@
+import /bytes as bytes;
+import view;
+import view/controls as c;
+import view/platform as p;
+
+fn bounds() -> p::Rect { p::rect(10.0, 20.0, 480.0, 576.0) }
+
+fn render(w: &mut dyn Widget, data: &[i64], clip: p::Rect, t: Theme) -> p::Scene {
+    let drawing = Drawing { bounds: bounds(), clip: clip, theme: t, paint: paint(),
+        focused: false, hovered: false, pressed: false };
+    let @scene = p::scene(1);
+    draw_widget(w, &drawing, data, &mut scene);
+    move scene
+}
+
+fn pointer(w: &mut dyn Widget, data: &[i64], phase: Phase, x: f64, y: f64, tile: Option<i64>) -> void {
+    let @input = p::input(0);
+    input.x = x;
+    input.y = y;
+    let e = Interaction { phase: phase, input: input, bounds: bounds(), focused: true,
+        region: tile, displayed_range: p::no_range(), inside: true, reduced_motion: false };
+    let _ = interact(w, &e, data);
+}
+
+fn inspect(scene: &p::Scene, labels: usize, groups: usize) -> void {
+    let @count: usize = 0;
+    let @clips: usize = 0;
+    let @open: usize = 0;
+    for (cmd in &(*scene).commands[..]) {
+        match ((*cmd).op) {
+            3 => {
+                if ((*cmd).length != 7 || (*cmd).offset != 7 * count) { abort(); }
+                if ((*scene).bytes[(*cmd).offset] != 35) { abort(); }
+                count += 1;
+            },
+            4 => { open += 1; clips += 1; },
+            5 => { if (open == 0) { abort(); } open -= 1; },
+            _ => {},
+        }
+    }
+    if (count != labels || clips != groups || open != 0) { abort(); }
+    if (len(&(*scene).bytes[..]) != count * 7) { abort(); }
+}
+
+fn verify(w: &mut dyn Widget, data: &[i64]) -> void {
+    let top = p::rect(10.0, 20.0, 480.0, 96.0);
+    let first = render(w, data, top, c::light());
+    inspect(&first, 4, 0);
+    if (!bytes::equal(&first.bytes[..7], "#3453AD")) { abort(); }
+    if (first.commands[0].color != 0xff3453ad || first.commands[0].radius != 12.0) { abort(); }
+    let middle = render(w, data, p::rect(10.0, 212.0, 480.0, 192.0), c::dark());
+    inspect(&middle, 8, 0);
+    if (!bytes::equal(&middle.bytes[..7], "#A93971")) { abort(); }
+    let outside = render(w, data, p::rect(0.0, 600.0, 520.0, 80.0), c::light());
+    if (len(&outside.commands[..]) != 0) { abort(); }
+    pointer(w, data, Phase::Down, 50.0, 70.0, Option::Some(1));
+    pointer(w, data, Phase::Move, 180.0, 70.0, Option::Some(2));
+    let dragged = render(w, data, top, c::dark());
+    inspect(&dragged, 4, 1);
+    if (!bytes::equal(&dragged.bytes[21..], "#3453AD")) { abort(); }
+    pointer(w, data, Phase::Move, 180.0, 252.0, Option::Some(10));
+    let another = render(w, data, p::rect(10.0, 212.0, 480.0, 96.0), c::dark());
+    inspect(&another, 5, 1);
+    if (!bytes::equal(&another.bytes[28..], "#3453AD")) { abort(); }
+    pointer(w, data, Phase::Cancel, 180.0, 70.0, Option::None);
+    let restored = render(w, data, top, c::light());
+    if (!bytes::equal(&first.bytes[..], &restored.bytes[..])) { abort(); }
+    if (len(&first.commands[..]) != len(&restored.commands[..])) { abort(); }
+}
+
+fn regions(@read: fn(p::Rect, p::Rect, &[i64]) -> Array<Region>, data: &[i64]) -> void {
+    let top = read(bounds(), p::rect(10.0, 20.0, 480.0, 96.0), data);
+    if (len(&top[..]) != 4 || top[0].key != 1 || top[0].radius != 12.0 ||
+        !bytes::equal(&top[0].label[..], "#3453AD")) { abort(); }
+    let r = top[0].bounds;
+    if (r.x != 16.0 || r.y != 26.0 || r.w != 108.0 || r.h != 84.0) { abort(); }
+    let middle = read(bounds(), p::rect(10.0, 212.0, 480.0, 192.0), data);
+    if (len(&middle[..]) != 8 || middle[0].key != 9 || middle[7].key != 16 ||
+        !bytes::equal(&middle[0].label[..], "#A93971")) { abort(); }
+    let gap = read(bounds(), p::rect(125.0, 40.0, 10.0, 10.0), data);
+    if (len(&gap[..]) != 0) { abort(); }
+    let edge = read(bounds(), p::rect(120.0, 40.0, 10.0, 10.0), data);
+    if (len(&edge[..]) != 1 || edge[0].bounds.x != 16.0 || edge[0].bounds.w != 108.0) { abort(); }
+    let outside = read(bounds(), p::rect(0.0, 600.0, 520.0, 80.0), data);
+    if (len(&outside[..]) != 0) { abort(); }
+}
+
+fn main() -> void {
+    let light = c::light();
+    let dark = c::dark();
+    if (c::card(&light).fill != light.surface || c::card(&dark).fill != dark.surface) { abort(); }
+    let glass = c::glass(&light);
+    if (glass.radius != 18.0 || (glass.fill >> 24) == 255) { abort(); }
+    let active = c::quiet(&light, ButtonStatus::Active);
+    let hover = c::quiet(&light, ButtonStatus::Hovered);
+    if (active.fill == hover.fill || active.radius != hover.radius) { abort(); }
+    let items = c::swatches();
+    let @v: View<i64> = c::palette(&items[..], 4).into_view();
+    match (move v.root.regions) {
+        Option::Some(read) => regions(move read, &v.root.data[..]),
+        _ => abort(),
+    }
+    match (move v.root.widget) {
+        Option::Some(@w) => verify(&mut *w, &v.root.data[..]),
+        _ => abort(),
+    }
+}

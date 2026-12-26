@@ -1,0 +1,192 @@
+import ../core/document as doc;
+import /bytes as bytes;
+import /sync;
+import /unwrap;
+
+fn expect(d: &doc::Document, text: &[u8], anchor: usize, cursor: usize) -> void {
+    let value = doc::slice(d, 0, doc::length(d));
+    let selection = doc::selection(d);
+    if (!bytes::equal(&value[..], text) || selection.anchor != anchor || selection.cursor != cursor) { abort(); }
+}
+
+fn changed(d: &doc::Document, revision: u64, start: usize, removed: usize, inserted: usize) -> void {
+    let change = doc::last_change(d);
+    if (doc::revision(d) != revision || change.start != start ||
+        change.removed != removed || change.inserted != inserted) { abort(); }
+}
+
+fn endings() -> void {
+    // CRLF, CR, LF, next line, line separator and paragraph separator.
+    let file: Array<u8> = [97, 13, 10, 98, 13, 99, 10, 0xc2, 0x85, 100,
+        0xe2, 0x80, 0xa8, 101, 0xe2, 0x80, 0xa9];
+    let @d = doc::from(&file[..]).unwrap();
+    expect(&d, "a\nb\nc\n\nd\ne\n", 0, 0);
+    changed(&d, 0, 0, 0, 0);
+    if (doc::count(&d) != 7 || !bytes::equal(&doc::serialize(&d)[..], &file[..])) { abort(); }
+    if (!doc::select(&mut d, 11, 1) || !doc::type_text(&mut d, "x\ny", 10)) { abort(); }
+    expect(&d, "ax\ny", 4, 4);
+    changed(&d, 1, 1, 10, 3);
+    if (!bytes::equal(&doc::serialize(&d)[..], "ax\r\ny")) { abort(); }
+    if (!doc::undo(&mut d) || doc::modified(&d)) { abort(); }
+    expect(&d, "a\nb\nc\n\nd\ne\n", 11, 1);
+    changed(&d, 2, 1, 3, 10);
+    if (!bytes::equal(&doc::serialize(&d)[..], &file[..])) { abort(); }
+    if (!doc::redo(&mut d)) { abort(); }
+    expect(&d, "ax\ny", 4, 4);
+    changed(&d, 3, 1, 10, 3);
+    if (!doc::replace(&mut d, 0, 4, "")) { abort(); }
+    if (doc::count(&d) != 1 || doc::length(&d) != 0) { abort(); }
+    expect(&d, "", 0, 0);
+    let @mixed = doc::from("x\ry\nz").unwrap();
+    if (!doc::replace(&mut mixed, 2, 3, "")) { abort(); }
+    let saved = doc::serialize(&mixed);
+    let reopened = doc::from(&saved[..]).unwrap();
+    expect(&reopened, "x\n\nz", 0, 0);
+    if (!doc::undo(&mut mixed) || !bytes::equal(&doc::serialize(&mixed)[..], "x\ry\nz")) { abort(); }
+}
+
+fn unicode() -> void {
+    let bad: [u8; 3] = [97, 0xc2, 32];
+    match (doc::from(&bad[..])) {
+        Result::Err(e) => if (e.offset != 1) { abort(); },
+        _ => abort(),
+    }
+    // The four-byte character starts at offset 1. The final word has
+    // three bytes, with a combining mark after the base letter.
+    let file: [u8; 9] = [97, 0xf0, 0x9f, 0x8c, 0x8e, 10, 101, 0xcc, 0x81];
+    let @d = doc::from(&file[..]).unwrap();
+    if (doc::select(&mut d, 0, 2) || doc::select(&mut d, 0, 10)) { abort(); }
+    if (doc::replace(&mut d, 0, 1, &bad[..]) || doc::replace(&mut d, 1, 8, "") ||
+        doc::replace(&mut d, 5, 2, "") || doc::replace(&mut d, 6, 6, "")) { abort(); }
+    expect(&d, &file[..], 6, 6);
+    if (doc::can_undo(&d) || doc::modified(&d) || doc::revision(&d) != 0) { abort(); }
+    if (!bytes::equal(&doc::slice(&d, 1, 7)[..], &file[1..7])) { abort(); }
+    if (!doc::replace(&mut d, 1, 6, "x")) { abort(); }
+    expect(&d, &[97, 120, 101, 0xcc, 0x81], 2, 2);
+    if (!doc::undo(&mut d)) { abort(); }
+    expect(&d, &file[..], 6, 6);
+}
+
+fn history() -> void {
+    let @d = doc::empty();
+    if (doc::undo(&mut d) || doc::redo(&mut d) || doc::can_redo(&d)) { abort(); }
+    if (!doc::type_text(&mut d, "a", 100) || !doc::type_text(&mut d, "bc", 200)) { abort(); }
+    changed(&d, 2, 1, 0, 2);
+    doc::mark_saved(&mut d);
+    if (doc::modified(&d)) { abort(); }
+    if (!doc::type_text(&mut d, "!", 210) || !doc::modified(&d)) { abort(); }
+    if (!doc::undo(&mut d) || doc::modified(&d)) { abort(); }
+    expect(&d, "abc", 3, 3);
+    if (!doc::undo(&mut d) || !doc::modified(&d)) { abort(); }
+    expect(&d, "", 0, 0);
+    changed(&d, 5, 0, 3, 0);
+    if (!doc::redo(&mut d) || doc::modified(&d)) { abort(); }
+    changed(&d, 6, 0, 0, 3);
+    if (!doc::type_text(&mut d, "d", 300) || doc::can_redo(&d)) { abort(); }
+    if (!doc::type_text(&mut d, "e", 1500) || !doc::undo(&mut d)) { abort(); }
+    expect(&d, "abcd", 4, 4);
+    if (!doc::select(&mut d, 3, 1) || doc::replace(&mut d, 1, 3, "bc")) { abort(); }
+    expect(&d, "abcd", 3, 3);
+    if (!doc::select(&mut d, 3, 1) || !doc::type_text(&mut d, "X\r\nY", 2000)) { abort(); }
+    expect(&d, "aX\nYd", 4, 4);
+    if (!doc::undo(&mut d)) { abort(); }
+    expect(&d, "abcd", 3, 1);
+    if (!doc::redo(&mut d)) { abort(); }
+    expect(&d, "aX\nYd", 4, 4);
+}
+
+fn search() -> void {
+    let d = doc::from("abaaba\naba\nab\n").unwrap();
+    let first = doc::find(&d, "aba\naba", 0).unwrap();
+    if (first.anchor != 3 || first.cursor != 10) { abort(); }
+    let second = doc::find(&d, "aba\nab", 4).unwrap();
+    if (second.anchor != 7 || second.cursor != 13) { abort(); }
+    match (doc::find(&d, "aba", 8)) { Option::None => {}, _ => abort(), }
+    match (doc::find(&d, "\n\n", 0)) { Option::None => {}, _ => abort(), }
+    match (doc::find(&d, "", 0)) { Option::None => {}, _ => abort(), }
+}
+
+fn layout() -> void {
+    let @d = doc::from("abc\n\ndef\n").unwrap();
+    doc::configure(&mut d, 100.0, 12.0, 16, 15.0);
+    doc::set_height(&mut d, 2, 45.0);
+    doc::set_height(&mut d, 0, 30.0);
+    doc::configure(&mut d, 100.0, 12.0, 16, 15.0);
+    if (!doc::measured(&d, 0) || doc::measured(&d, 1) || !doc::measured(&d, 2)) { abort(); }
+    if (doc::top(&d, 4) != 105.0 || doc::top(&d, 2) != 45.0 || doc::height(&d, 2) != 45.0) { abort(); }
+    if (doc::at_y(&d, -10.0) != 0 || doc::at_y(&d, 29.9) != 0 ||
+        doc::at_y(&d, 30.0) != 1 || doc::at_y(&d, 105.0) != 3) { abort(); }
+    if (!doc::replace(&mut d, 4, 4, "1\n2\n3")) { abort(); }
+    if (doc::count(&d) != 6 || doc::top(&d, 6) != 135.0) { abort(); }
+    if (!doc::measured(&d, 0) || !doc::measured(&d, 4) || doc::measured(&d, 3)) { abort(); }
+    if (!doc::undo(&mut d) || doc::top(&d, 4) != 105.0) { abort(); }
+    doc::configure(&mut d, 200.0, 12.0, 16, 15.0);
+    if (doc::measured(&d, 0) || doc::measured(&d, 2) || doc::top(&d, 4) != 60.0) { abort(); }
+    doc::set_height(&mut d, 3, 20.0);
+    if (doc::top(&d, 4) != 65.0 || doc::at_y(&d, 45.0) != 3) { abort(); }
+    doc::reset_heights(&mut d, 10.0);
+    if (doc::top(&d, 4) != 40.0) { abort(); }
+}
+
+fn coordinates(d: &doc::Document) -> void {
+    let @at: usize = 0;
+    for (i in 0..doc::count(d)) {
+        if (doc::start(d, i) != at || doc::locate(d, at) != i) { abort(); }
+        at += len(doc::paragraph(d, i));
+        if (doc::locate(d, at) != i) { abort(); }
+        if (i + 1 < doc::count(d)) { at += 1; }
+        if (doc::at_y(d, doc::top(d, i)) != i) { abort(); }
+    }
+    if (doc::length(d) != at || doc::start(d, doc::count(d)) != at) { abort(); }
+}
+
+// Compare edits at both outside paths and in the middle of the paragraph
+// tree against a flat buffer, including multi-paragraph replacements.
+fn edits() -> void {
+    let @d = doc::empty();
+    let @flat = array::<u8>();
+    for (i in 0..96) {
+        let n = len(&flat[..]);
+        let first: usize = match (i % 3) { 0 => 0, 1 => n, _ => (i * 7) % (n + 1), };
+        let end = if (i % 5 == 4 && first + 6 <= n) { first + 6 } else { first };
+        let data = match (i % 4) { 0 => "x\n", 1 => "y\nz", 2 => "\n", _ => "\n\nq", };
+        let @next = array::<u8>();
+        bytes::append(&mut next, &flat[..first]);
+        bytes::append(&mut next, data);
+        bytes::append(&mut next, &flat[end..]);
+        flat = move next;
+        if (!doc::replace(&mut d, first, end, data)) { abort(); }
+        let stop = first + len(data);
+        expect(&d, &flat[..], stop, stop);
+    }
+    coordinates(&d);
+    for (i in 0..96) { if (!doc::undo(&mut d)) { abort(); } }
+    expect(&d, "", 0, 0);
+    for (i in 0..96) { if (!doc::redo(&mut d)) { abort(); } }
+    coordinates(&d);
+    if (!bytes::equal(&doc::serialize(&d)[..], &flat[..])) { abort(); }
+}
+
+// A copied range stays valid after the caller reborrows the document
+// exclusively. Test the same path that a view uses with a shared buffer.
+fn duplicate(d: &mut doc::Document) -> void {
+    let data = doc::slice(&*d, 0, doc::length(&*d));
+    if (!doc::replace(&mut *d, 0, 0, &data[..])) { abort(); }
+    let file = doc::serialize(&*d);
+    doc::mark_saved(&mut *d);
+    if (!bytes::equal(&file[..], "okok")) { abort(); }
+}
+
+fn main() -> void {
+    endings();
+    unicode();
+    history();
+    search();
+    layout();
+    edits();
+    let a = doc::buffer(7, doc::empty());
+    let b = clone(&a);
+    if (!b.data.try_with_mut(|d| doc::type_text(d, "ok", 0)).unwrap()) { abort(); }
+    if (b.id != 7 || !a.data.try_with(|d| doc::modified(d)).unwrap()) { abort(); }
+    a.data.try_with_mut(duplicate).unwrap();
+}

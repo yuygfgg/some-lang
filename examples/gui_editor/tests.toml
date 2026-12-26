@@ -1,0 +1,16 @@
+manifest_version = 1
+
+[package]
+name = "gui_editor_tests"
+kind = "project"
+
+[dependencies.view]
+path = "../../packages/view"
+
+[project]
+default = "headless"
+
+[project.entries]
+model = "tests/model.lang"
+headless = "tests/headless.lang"
+in_flight = "tests/in_flight.lang"

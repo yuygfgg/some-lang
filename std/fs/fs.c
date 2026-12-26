@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -79,6 +80,115 @@ int32_t some_fs_rename(const uint8_t *src, size_t len, const uint8_t *dst, size_
     if (!rc) rc = path(to, dst, size);
     if (rc) return rc;
     return rename(from, to) < 0 ? -errno : 0;
+}
+
+// A positive status reports a stale snapshot. Negative values are OS errors.
+enum { CHANGED = 1 };
+typedef struct {
+    char target[PATH_MAX];
+    char temporary[PATH_MAX];
+    mode_t mode;
+    bool existing, checked;
+} replacement;
+
+static int destination(replacement *file, const char *name) {
+    struct stat st;
+    if (lstat(name, &st) < 0) {
+        if (errno != ENOENT) return -errno;
+        if (file->checked) return CHANGED;
+        strcpy(file->target, name);
+        return 0;
+    }
+    // Keep a final symbolic link intact. Never replace a dangling link.
+    if (S_ISLNK(st.st_mode)) {
+        if (!realpath(name, file->target) || lstat(file->target, &st) < 0)
+            return file->checked && errno == ENOENT ? CHANGED : -errno;
+    } else {
+        strcpy(file->target, name);
+    }
+    if (!S_ISREG(st.st_mode)) return -EINVAL;
+    if (access(file->target, W_OK) < 0) return -errno;
+    file->existing = true;
+    file->mode = st.st_mode & 0777;
+    return 0;
+}
+
+static int create_sibling(replacement *file) {
+    const char *slash = strrchr(file->target, '/');
+    size_t prefix = slash ? (size_t)(slash + 1 - file->target) : 0;
+    // Keep the template distinct even if the requested name fits the pattern.
+    const char *pattern = !strncmp(file->target + prefix, ".tmp-", 5) ? ".save-XXXXXX" : ".tmp-XXXXXX";
+    if (prefix + strlen(pattern) >= PATH_MAX) return -ENAMETOOLONG;
+    memcpy(file->temporary, file->target, prefix);
+    strcpy(file->temporary + prefix, pattern);
+    int fd = mkostemp(file->temporary, O_CLOEXEC);
+    return fd < 0 ? -errno : fd;
+}
+
+SomeFsStage some_fs_stage(const uint8_t *src, size_t len, bool checked) {
+    char name[PATH_MAX];
+    int rc = path(name, src, len);
+    if (rc) return (SomeFsStage){.status = rc};
+    replacement *file = calloc(1, sizeof(*file));
+    if (!file) return (SomeFsStage){.status = -ENOMEM};
+    file->checked = checked;
+    rc = destination(file, name);
+    if (!rc) {
+        int fd = create_sibling(file);
+        if (fd >= 0) return (SomeFsStage){.handle = file, .fd = fd};
+        rc = fd;
+    }
+    free(file);
+    return (SomeFsStage){.status = rc};
+}
+
+int32_t some_fs_set_permissions(void *handle, int32_t fd) {
+    replacement *file = handle;
+    if (file->existing && fchmod(fd, file->mode) < 0) return -errno;
+    return 0;
+}
+
+static int compare_contents(int fd, const char *name, const uint8_t *data, size_t size) {
+    struct stat opened, current;
+    if (fstat(fd, &opened) < 0) return -errno;
+    if (!S_ISREG(opened.st_mode)) return -EINVAL;
+    if ((uintmax_t)opened.st_size != size) return CHANGED;
+    uint8_t buffer[4096];
+    size_t pos = 0;
+    while (pos < size) {
+        ssize_t n = read(fd, buffer, sizeof(buffer));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return -errno;
+        if (!n || (size_t)n > size - pos || memcmp(buffer, data + pos, n)) return CHANGED;
+        pos += n;
+    }
+    // Detect a replacement or a length change during the comparison.
+    if (lstat(name, &current) < 0) return errno == ENOENT ? CHANGED : -errno;
+    return current.st_dev == opened.st_dev && current.st_ino == opened.st_ino &&
+           current.st_size == opened.st_size ? 0 : CHANGED;
+}
+
+int32_t some_fs_commit(void *handle, const uint8_t *expected, size_t size) {
+    replacement *file = handle;
+    if (file->checked) {
+        int fd;
+        do {
+            fd = open(file->target, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+        } while (fd < 0 && errno == EINTR);
+        if (fd < 0) return errno == ENOENT ? CHANGED : -errno;
+        int rc = compare_contents(fd, file->target, expected, size);
+        if (close(fd) < 0 && !rc) return -errno;
+        if (rc) return rc;
+    }
+    if (rename(file->temporary, file->target) < 0) return -errno;
+    file->temporary[0] = 0;
+    return 0;
+}
+
+void some_fs_release(void *handle) {
+    replacement *file = handle;
+    if (file->temporary[0]) unlink(file->temporary);
+    free(file);
 }
 
 // Compare the opened files before the caller truncates the destination.

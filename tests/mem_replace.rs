@@ -470,3 +470,40 @@ fn returning_a_borrow_of_an_indexed_field_keeps_the_original_storage_pinned() {
         CapabilityCode::ConflictingBorrow,
     );
 }
+
+#[test]
+fn replacing_a_table_moves_empty_callback_rows_with_their_owner() {
+    let source = r#"
+        import /fmt/raw as out;
+        import /mem;
+        struct Row { actions: Array<fn() -> i64>; }
+        struct Table { rows: Array<Row>; }
+
+        fn exchange(table: &mut Table, rows: Array<Row>) -> Array<Row> {
+            replace(&mut (*table).rows, move rows)
+        }
+
+        fn show(@row: Row) -> void {
+            if (len(&row.actions[..]) == 0) { out::write_i64(0); }
+            else { out::write_i64(row.actions[0]()); }
+        }
+
+        fn main() -> void {
+            let @table = Table { rows: [Row { actions: array() }] };
+            let next = Row { actions: [|| with (n = boxed(5)) unbox(move n)] };
+            let @first = exchange(&mut table, [move next]);
+            show(remove(&mut first, 0));
+            let @second = exchange(&mut table, [Row { actions: array() }]);
+            show(remove(&mut second, 0));
+            show(remove(&mut table.rows, 0));
+        }
+    "#;
+    returns(source, b"050");
+    rejects(
+        &source.replace(
+            "row.actions[0]());",
+            "row.actions[0]()); let _ = row.actions[0]();",
+        ),
+        CapabilityCode::ConsumedCapture,
+    );
+}

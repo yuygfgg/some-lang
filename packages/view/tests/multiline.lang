@@ -1,0 +1,105 @@
+import view;
+import view/platform as p;
+import view/headless as h;
+import /bytes as bytes;
+import /string as str;
+import /sync;
+import /unwrap;
+
+struct Model { buffer: document::Buffer; edits: i64; search: bool; query: Array<u8>; }
+enum Msg { Edit, Search(bool), Query(str::String) }
+fn boot() -> Model {
+    Model { buffer: document::buffer(1, document::from("one\ntwo\nthree").unwrap()),
+        edits: 0, search: false, query: array() }
+}
+fn update(m: &mut Model, msg: Msg) -> void {
+    match (move msg) {
+        Msg::Edit => { (*m).edits += 1; },
+        Msg::Search(show) => { (*m).search = show; },
+        Msg::Query(q) => { (*m).query = str::into_bytes(move q); },
+    }
+}
+fn screen(m: &Model) -> View<Msg> {
+    text_editor("Notes", &(*m).buffer).request_focus(1).on_edit(Msg::Edit).into_view()
+}
+fn exercise(events: Array<p::Event>) -> (Model, p::Scene) {
+    let b = h::backend(move events);
+    let m = application(boot, update, screen).size(200, 100).run_model(&b).unwrap();
+    (move m, h::last_scene(&b))
+}
+
+fn erase(ms: u64) -> p::Event {
+    let @e = h::commit("");
+    e.input.time_ms = ms;
+    e.input.start = 0;
+    e.input.length = 1;
+    move e
+}
+
+fn in_flight() -> void {
+    // The input method positions the caret in the shortened document.
+    // A second deletion still addresses the first displayed paragraph.
+    let @caret = p::event(20);
+    caret.input.key = 1;
+    caret.input.start = 1;
+    let b = h::delayed([erase(25), move caret, erase(26), h::commit("x"), h::commit("y")], 10);
+    let m = application(boot, update, screen).size(200, 100).run_model(&b).unwrap();
+    let text = m.buffer.data.try_with(document::serialize).unwrap();
+    if (m.edits != 3 || !bytes::equal(&text[..], "nxye\ntwo\nthree")) { abort(); }
+}
+
+fn query(q: str::String) -> Msg { Msg::Query(move q) }
+
+fn searchable(m: &Model) -> View<Msg> {
+    let notes = text_editor("Notes", &(*m).buffer).key(1).on_edit(Msg::Edit);
+    if ((*m).search) {
+        column([
+            text_input("Find", &(*m).query[..]).on_input(query).request_focus(1).height(32).into_view(),
+            (move notes).into_view(),
+        ]).into_view()
+    } else { column([(move notes).request_focus(1).into_view()]).into_view() }
+}
+
+fn shortcut(m: &Model, e: &p::Event) -> Option<Msg> {
+    if ((*e).input.kind != 7) { return Option::None; }
+    match ((*e).input.key) {
+        70 => Option::Some(Msg::Search(true)),
+        4 => Option::Some(Msg::Search(false)),
+        _ => Option::None,
+    }
+}
+
+fn type_ahead() -> void {
+    // All six inputs arrive before the next presentation. "ab" belongs
+    // to the new field. "!" replaces the original document selection.
+    let @select = h::key(7, 13, 0);
+    select.input.time_ms = 25;
+    let b = h::delayed([move select, h::key(7, 70, 2), h::commit("a"), h::commit("b"),
+        h::key(7, 4, 0), h::commit("!")], 10);
+    let m = application(boot, update, searchable).on_event(shortcut).size(240, 140).run_model(&b).unwrap();
+    let text = m.buffer.data.try_with(document::serialize).unwrap();
+    if (m.search || m.edits != 1 || !bytes::equal(&m.query[..], "ab") || !bytes::equal(&text[..], "!")) { abort(); }
+}
+
+fn main() -> void {
+    type_ahead();
+    in_flight();
+    let (m, first) = exercise([h::key(7, 10, 0), h::key(7, 2, 0), h::commit("new")]);
+    let text = m.buffer.data.try_with(document::serialize).unwrap();
+    if (m.edits != 2 || !bytes::equal(&text[..], "one\nnew\ntwo\nthree")) { abort(); }
+    if (first.nodes[0].cursor != 7 || (first.nodes[0].flags & 64) == 0) { abort(); }
+
+    // Hold the pointer under the bottom edge. The selection must continue
+    // advancing without new pointer moves and stop on release.
+    let @up = h::pointer(5, 30.0, 120.0);
+    up.input.time_ms = 500;
+    let @leave = p::event(18);
+    leave.input.time_ms = 1000;
+    let (m2, last) = exercise([
+        h::key(7, 13, 0), h::commit("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no"),
+        h::key(7, 21, 0), h::pointer(4, 12.0, 12.0), h::pointer(3, 30.0, 120.0), move up, move leave,
+    ]);
+    let selected = m2.buffer.data.try_with(document::selection).unwrap();
+    if (selected.anchor != 0 || selected.cursor != 29 || last.nodes[0].cursor != 29) { abort(); }
+    if (last.nodes[0].caret.y > 85.0 || last.nodes[0].caret.y < 0.0) { abort(); }
+}
