@@ -1,0 +1,104 @@
+import view;
+import view/platform as p;
+import /math as math;
+import ./numeric as n;
+import ./marks;
+
+// Coordinates along a track increase from its minimum to its maximum.
+// A vertical track therefore uses the negative window y coordinate.
+export struct Grab { private offset: f64; private pointer: f64; }
+export struct Track { radius: f64; travel: f64; private start: f64; private center: f64; private vertical: bool; }
+
+fn geometry(b: p::Rect, vertical: bool, cap: f64) -> Track {
+    let (length, cross, start, center) = if (vertical) {
+        (b.h, b.w, -b.y - b.h, b.x + b.w * 0.5)
+    } else { (b.w, b.h, b.x, b.y + b.h * 0.5) };
+    let radius = math::min(9.0, math::min(cross * 0.5, length * cap));
+    Track { radius: radius, travel: length - 2.0 * radius, start: start + radius,
+        center: center, vertical: vertical }
+}
+
+// A single slider reserves half its length for travel even in a small
+// space. Each interval thumb also needs its diameter at zero travel.
+export fn track(b: p::Rect, vertical: bool) -> Track { geometry(b, vertical, 0.25) }
+export fn interval_track(b: p::Rect) -> Track { geometry(b, false, 0.5) }
+
+fn slide(t: Track, r: p::ValueRange, origin: i64, pointer: f64) -> Option<i64> {
+    let ratio = math::clamp((pointer - t.start) / t.travel, 0.0, 1.0);
+    n::nearest(r, origin, r.minimum + (r.maximum - r.minimum) * ratio)
+}
+
+fn drag(grab: &mut Option<Grab>, t: Track, r: p::ValueRange, origin: i64, pointer: f64) -> Option<i64> {
+    match (move grab) {
+        Option::Some(g) => {
+            // A rebuild can move the track. A stationary release must not
+            // overwrite a value the application already accepted.
+            if (t.travel <= 0.0 || pointer == (*g).pointer) { return Option::None; }
+            (*g).pointer = pointer;
+            slide(t, r, origin, pointer - (*g).offset)
+        },
+        _ => Option::None,
+    }
+}
+
+export fn handle(grab: &mut Option<Grab>, t: Track, r: p::ValueRange, origin: i64,
+    e: &Interaction) -> Reply<i64> {
+    let @reply = idle::<i64>();
+    if (r.minimum == r.maximum) {
+        *grab = Option::None;
+        return move reply;
+    }
+    let pointer = if (t.vertical) { -(*e).input.y } else { (*e).input.x };
+    match ((*e).phase) {
+        Phase::Down => {
+            if (t.travel <= 0.0) { return move reply; }
+            let shown = (*e).displayed_range;
+            let position = n::fraction(if (shown.step > 0.0) { shown } else { r });
+            let delta = pointer - t.start - position * t.travel;
+            let inside = math::abs(delta) <= t.radius;
+            *grab = Option::Some(Grab { offset: if (inside) { delta } else { 0.0 }, pointer: pointer });
+            reply.effects.focus = true;
+            reply.effects.capture = Capture::Drag;
+            reply.effects.redraw = true;
+            if (!inside) { reply.event = slide(t, r, origin, pointer); }
+        },
+        Phase::Move => { reply.event = drag(grab, t, r, origin, pointer); },
+        Phase::Up => {
+            reply.event = drag(&mut *grab, t, r, origin, pointer);
+            *grab = Option::None;
+            reply.effects.redraw = true;
+        },
+        Phase::Cancel => { *grab = Option::None; reply.effects.redraw = true; },
+        _ => { reply.event = n::adjust(r, origin, (*e).phase); },
+    }
+    move reply
+}
+
+fn band(s: &mut p::Scene, t: Track, start: f64, length: f64, thickness: f64, color: u32) -> void {
+    if (length <= 0.0 || thickness <= 0.0) { return; }
+    let radius = thickness * 0.5;
+    let edge = t.center - radius;
+    let r = if (t.vertical) { p::rect(edge, -start - length, thickness, length) }
+        else { p::rect(start, edge, length, thickness) };
+    shape(move s, r, radius, color, 0.0);
+}
+
+export fn rail(s: &mut p::Scene, t: Track, low: f64, high: f64, held: bool, colors: Theme) -> void {
+    let thickness = math::min(if (held) { 6.0 } else { 4.0 }, t.radius);
+    band(&mut *s, t, t.start, t.travel, thickness, colors.outline);
+    band(move s, t, t.start + low * t.travel, (high - low) * t.travel, thickness, colors.accent);
+}
+
+export fn draw(s: &mut p::Scene, d: &Drawing, t: Track, r: p::ValueRange,
+    grab: Option<Grab>, draw_rail: bool) -> void {
+    let colors = (*d).theme;
+    let held = match (grab) { Option::Some(_) => true, _ => false, };
+    let ratio = n::fraction(r);
+    if (draw_rail) { rail(&mut *s, t, 0.0, ratio, held, colors); }
+    let ink = if (r.minimum == r.maximum) { colors.muted } else if (held) { colors.down_accent }
+        else if ((*d).hovered) { colors.hover_accent } else { colors.accent };
+    let at = t.start + ratio * t.travel;
+    let h = t.radius;
+    band(&mut *s, t, at - h, 2.0 * h, 2.0 * h, ink);
+    band(move s, t, at - h * 0.5, h, h, colors.on_accent);
+}

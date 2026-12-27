@@ -10,7 +10,7 @@ to seek without exposing the decoder to the widget.
 Add [`view`](../../README.md#dependency-and-imports) to the project manifest.
 Install Qt 6.5 or later with Qt
 Multimedia and a playback plugin that supports the source format. A program
-that imports only `view/qt` needs Qt Core and Gui.
+that imports only `view/qt` needs Qt Core, Gui and Svg.
 
 ## Quick lookup
 

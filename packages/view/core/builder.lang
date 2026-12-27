@@ -8,10 +8,11 @@ import ./actions as a;
 import ./widget as w;
 import ./control as control;
 import ./document as doc;
+import ./masked as masked;
 
 export enum Kind {
     Label, Row, Column, Fragment, Stack, Container, Scroll, Button, Field,
-    Image, Video(u64), Custom, Carousel(CarouselProps), Overlay, Canvas, Editor(i64), Dialog,
+    Image, Svg(bool), Video(u64), Custom, Carousel(CarouselProps), Overlay, Canvas, Editor(i64), Dialog, Tooltip,
 }
 
 export struct Settings {
@@ -43,6 +44,7 @@ export struct Description {
     span: usize;
     label: Array<u8>;
     value: Array<u8>;
+    password: Option<Box<masked::Value>>;
     buffer: Option<doc::Buffer>;
     rule: Rule;
     widget: Option<control::Control>;
@@ -87,7 +89,7 @@ fn settings(flow: l::Flow) -> Settings {
 
 fn description(kind: Kind, flow: l::Flow) -> Description {
     Description { kind: kind, settings: settings(flow), span: 1, label: array(), value: array(),
-        buffer: Option::None, rule: Rule::Default, widget: Option::None,
+        password: Option::None, buffer: Option::None, rule: Rule::Default, widget: Option::None,
         layout_rule: Option::None, painter: Option::None,
         anchor_region: Option::None, bound: false, role: w::Role::None, checked: false }
 }
@@ -188,6 +190,18 @@ export fn image(path: &[u8]) -> Label {
     Label { root: move root }
 }
 
+fn vector_image(source: &[u8], from_file: bool) -> Label {
+    let @root = description(Kind::Svg(from_file), l::Flow::Leaf);
+    root.value = bytes::copy(source);
+    root.settings.box.width = l::Length::Fixed(20.0);
+    root.settings.box.height = l::Length::Fixed(20.0);
+    Label { root: move root }
+}
+
+export fn svg(source: &[u8]) -> Label { vector_image(source, false) }
+
+export fn svg_file(path: &[u8]) -> Label { vector_image(path, true) }
+
 export fn video_surface(stream: u64) -> Label {
     Label { root: description(Kind::Video(stream), l::Flow::Leaf) }
 }
@@ -246,6 +260,15 @@ export fn text_input<M>(placeholder: &[u8], value: &[u8]) -> Field<M> {
     let @root = field(Kind::Field, placeholder);
     bytes::append(&mut root.value, value);
     Field { view: leaf(move root), change: Option::None, submit: Option::None }
+}
+
+export fn secure<M>(@field: Field<M>) -> Field<M> = .secure {
+    if (!masked::enabled(&field.view.root.password)) {
+        let (shown, source) = masked::hide(move field.view.root.value);
+        field.view.root.value = move shown;
+        field.view.root.password = Option::Some(move source);
+    }
+    move field
 }
 
 export fn text_editor<M>(label: &[u8], buffer: &doc::Buffer) -> TextEditor<M> {
@@ -425,6 +448,11 @@ export fn local_theme<W: Builder>(@w: W, t: s::Theme) -> W = .theme {
 export fn spacing<M>(@v: Layout<M>, n: i64) -> Layout<M> = .spacing {
     v.view.root.settings.box.spacing = n as f64;
     v.view.root.settings.explicit_spacing = true;
+    move v
+}
+
+export fn layout_navigation<M>(@v: Layout<M>, mode: l::Navigation) -> Layout<M> = .navigation {
+    v.view.root.settings.box.navigation = mode;
     move v
 }
 
@@ -645,10 +673,16 @@ export struct Popover<M> {
     private popup: View<M>;
     private dismiss: Option<M>;
     private region: Option<i64>;
+    private match_width: bool;
 }
 
 export fn popover<M>(anchor: View<M>, popup: View<M>) -> Popover<M> {
-    Popover { anchor: move anchor, popup: move popup, dismiss: Option::None, region: Option::None }
+    Popover { anchor: move anchor, popup: move popup, dismiss: Option::None, region: Option::None, match_width: false }
+}
+
+export fn match_width<M>(@v: Popover<M>) -> Popover<M> = .match_width {
+    v.match_width = true;
+    move v
 }
 
 export fn anchor_region<M>(@v: Popover<M>, key: i64) -> Popover<M> = .anchor_region {
@@ -665,6 +699,19 @@ export fn popover_view<M>(v: Popover<M>) -> View<M> = .into_view {
     overlay(move v, Kind::Overlay)
 }
 
+// A tooltip is a passive label in the overlay pass. The anchor keeps
+// its own role, input binding and tab position.
+export fn tooltip<M>(anchor: View<M>, hint: &[u8]) -> View<M> = .tooltip {
+    let @label = text(hint).size(13).wrap().padding([7, 10]).clip()
+        .constraints(0.0, 0.0, 280.0, -1.0).inset_top(0);
+    label.root.kind = Kind::Tooltip;
+    label.root.rule = Rule::Surface(|t| {
+        let surface = s::background(s::paint(), (*t).foreground);
+        s::radius(s::color(surface, (*t).surface), 7)
+    });
+    stack([move anchor, (move label).into_view()]).into_view()
+}
+
 export fn dialog<M>(body: View<M>, panel: View<M>, cancel: M) -> View<M> {
     overlay(popover(move body, move panel).on_dismiss(move cancel), Kind::Dialog)
 }
@@ -672,6 +719,10 @@ export fn dialog<M>(body: View<M>, panel: View<M>, cancel: M) -> View<M> {
 fn overlay<M>(v: Popover<M>, kind: Kind) -> View<M> {
     let @root = description(kind, l::Flow::Stack);
     root.anchor_region = v.region;
+    if (v.match_width) {
+        root.settings.box.width = l::Length::Fill;
+        root.settings.box.align = l::Align::Stretch;
+    }
     root.settings.box.insets.top = 0.0;
     root.settings.box.insets.left = 0.0;
     let view = leaf::<M>(move root);

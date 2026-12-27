@@ -24,7 +24,7 @@ fn button_methods(snapshot: &Snapshot, prefix: &str) {
             "{prefix}: {names:?}"
         );
     }
-    for name in ["spacing", "on_input", "size"] {
+    for name in ["spacing", "on_input", "size", "secure", "navigation"] {
         assert!(
             !names.iter().any(|label| label == name),
             "{prefix}: {names:?}"
@@ -125,7 +125,7 @@ fn screen(buffer: &document::Buffer) -> View<Msg> {
     assert!(s.diagnostics.is_empty(), "{:?}", s.diagnostics);
     let field = labels(&s, "Msg::Search(move s)).");
     let document = labels(&s, "Msg::Edited).");
-    for name in ["on_input", "on_submit"] {
+    for name in ["on_input", "on_submit", "secure"] {
         assert!(field.iter().any(|item| item == name), "{field:?}");
         assert!(!document.iter().any(|item| item == name), "{document:?}");
     }
@@ -135,6 +135,37 @@ fn screen(buffer: &document::Buffer) -> View<Msg> {
     }
     assert!(hover(&s, "word_wrap(true).into_view").contains("fn editor_view<"));
     assert!(hover(&s, "Msg::Find).into_view").contains("fn field_view<"));
+}
+
+#[test]
+fn control_reexports_and_layout_selectors_keep_their_own_definitions() {
+    let s = view(
+        r#"import view;
+import view/controls as c;
+fn navigation() -> View<i64> {
+    c::wrapping_row([
+        c::chip("Audio", 1).into_view(),
+        c::stepper("Gain", 0, 100, 50, 5).on_event(|gain| gain).into_view(),
+    ]).navigation(layout::Navigation::Horizontal).into_view().tooltip("Adjust audio")
+}
+fn screen() -> View<i64> { navigation() }"#,
+    );
+    assert!(s.diagnostics.is_empty(), "{:?}", s.diagnostics);
+    let layout = labels(&s, "]).");
+    let finished = labels(&s, "Horizontal).into_view().");
+    assert!(layout.iter().any(|name| name == "navigation"));
+    assert!(!finished.iter().any(|name| name == "navigation"));
+    assert!(finished.iter().any(|name| name == "tooltip"));
+    assert!(hover(&s, "]).navigation").contains("fn layout_navigation<"));
+    assert!(hover(&s, ".tooltip").contains("fn tooltip<"));
+    let stepper = s.definition(after(&s, "c::stepper")).unwrap();
+    assert!(stepper
+        .uri
+        .to_file_path()
+        .unwrap()
+        .ends_with("packages/view/controls/stepper.lang"));
+    let local = s.definition(after(&s, "{ navigation")).unwrap();
+    assert_eq!(local.range.start, after(&s, "as c;\nfn "));
 }
 
 #[test]

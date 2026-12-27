@@ -8,7 +8,7 @@ result together for one frame. Both drawing and input use this geometry.
 
 | Topic | Reference |
 | --- | --- |
-| Describe boxes | [`Flow`](#flow) · [`Length`](#length) · [`Align`](#align) · [`Edges`](#edges-struct) · [`BoxSpec`](#boxspec) |
+| Describe boxes | [`Flow`](#flow) · [`Length`](#length) · [`Align`](#align) · [`Navigation`](#navigation) · [`Edges`](#edges-struct) · [`BoxSpec`](#boxspec) |
 | Build a tree | [`spec`](#spec) · [`edges`](#edges) · [`layout`](#layout) · [`popup_layout`](#popup_layout) · [`Placement`](#placement) |
 | Define a flow | [Custom containers](custom_layout.md) · [`Space`](custom_layout.md#space) · [`Child`](custom_layout.md#child) · [`Size`](custom_layout.md#size) |
 | Apply custom rules | [`layout_with`](#layout_with) · [`popup_layout_with`](#popup_layout_with) |
@@ -107,6 +107,22 @@ fn main() -> void {
 12
 ```
 
+### `Navigation`
+
+Select which arrow keys can move keyboard focus in a group.
+
+`enum Navigation { None, Horizontal, Vertical, Grid(usize) }`
+
+- `None` leaves the keys to the control or an enclosing group.
+- `Horizontal` uses Left and Right.
+- `Vertical` uses Up and Down.
+- `Grid(columns)` uses Left and Right for one stop and Up and Down
+  for `columns` stops. A zero count enables only horizontal movement.
+
+The group counts reachable controls in logical order. Use a uniform
+grid of focusable cells for vertical movement by column.
+See [`.navigation(...)`](builders.md#layout_navigation) for the activation keys.
+
 ### `Edges` struct
 
 Store four independent distances.
@@ -127,6 +143,7 @@ struct BoxSpec {
     min_w: f64; min_h: f64; max_w: f64; max_h: f64;
     grow: f64; shrink: f64; basis: f64;
     padding: Edges; spacing: f64; align: Align; justify: Align;
+    navigation: Navigation;
     insets: Edges; scroll_x: f64; scroll_y: f64; offset_x: f64; offset_y: f64;
     intrinsic_w: f64; intrinsic_h: f64; baseline: f64; center_text: bool;
     clip: bool; hit: bool; radius: f64;
@@ -149,6 +166,7 @@ Use [`spec`](#spec) to initialize the fields.
 - `align` sets cross-axis alignment. `justify` positions the group on the main
   axis. For a stack they control horizontal and vertical alignment, respectively.
   Both default to `Start`.
+- `navigation` defaults to [`Navigation::None`](#navigation). It does not change geometry.
 - `insets` defaults to four unset edges. Setting any edge removes the child
   from normal flow. Opposing edges determine the span in the parent's
   content area before size limits apply.

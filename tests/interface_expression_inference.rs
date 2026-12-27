@@ -482,6 +482,37 @@ fn callback_results_constrain_open_modifiers_without_reordering_evaluation() {
 }
 
 #[test]
+fn later_callbacks_supply_input_types_without_reordering_captures() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        struct View<M> { message: M; }
+        fn application<S, M, R>(boot: fn() -> S, update: fn(&mut S, M) -> R,
+                                view: fn(&S) -> View<M>) -> R {
+            let n = 0;
+            let _ = clone(&n);
+            let @state = boot();
+            let value = view(&state);
+            update(&mut state, move value.message)
+        }
+        fn trace(n: i64) -> i64 { out::write_i64(n); n }
+        fn read(value: bool) -> i64 { if (value) { 8 } else { 0 } }
+        fn pick() -> View<bool> { View { message: true } }
+        fn main() -> void {
+            let _ = application(
+                || with (a = trace(1)) trace(a + 3),
+                |n, m| with (b = trace(2)) { let _ = trace(*n + b); let _ = read(move m); },
+                |n| with (c = trace(3)) { let _ = trace(*n + c); pick() }
+            );
+            let value = application(|| 0, |n, m| read(move m), |n| pick());
+            out::write_i64(value);
+        }
+        "#,
+        b"1234768",
+    );
+}
+
+#[test]
 fn ordinary_arguments_can_supply_callback_inputs_before_the_receiver_is_complete() {
     run(
         r#"
@@ -691,5 +722,336 @@ fn an_annotated_callback_selects_the_box_erasure_before_the_constructor() {
         }
         "#,
         b"7",
+    );
+}
+
+#[test]
+fn interface_array_elements_use_the_expected_result_before_specialization() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        struct Item<M> { value: Option<M>; }
+        struct Layout<M> { count: i64; value: Option<M>; }
+        fn passive<M>(n: i64) -> Item<M> {
+            out::write_i64(clone(&n));
+            Item { value: Option::None }
+        }
+        interface<C, M> fn group(items: C) -> Layout<M>;
+        impl<M> group(items: Array<Item<M>>) -> Layout<M> {
+            Layout { count: len(&items[..]) as i64, value: Option::None }
+        }
+        impl<M, I: Iterator<Item<M>>> group(items: I) -> Layout<M> {
+            Layout { count: 0, value: Option::None }
+        }
+        fn finish<M>(l: Layout<M>) -> Item<M> = .finish {
+            out::write_i64(l.count);
+            Item { value: move l.value }
+        }
+        fn main() -> void {
+            let _: Item<bool> = group([passive(3), passive(4)]).finish();
+        }
+        "#,
+        b"342",
+    );
+}
+
+#[test]
+fn later_array_elements_can_determine_a_generic_selector_input() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        struct Item<M> { value: Option<M>; }
+        struct Layout<M> { value: Option<M>; }
+        fn passive<M>(n: i64) -> Layout<M> {
+            out::write_i64(clone(&n));
+            Layout { value: Option::None }
+        }
+        fn finish<M>(l: Layout<M>) -> Item<M> = .finish {
+            Item { value: move l.value }
+        }
+        fn active(n: i64) -> Item<bool> {
+            out::write_i64(n);
+            Item { value: Option::Some(true) }
+        }
+        fn main() -> void {
+            let items = [passive(1).finish(), passive(2).finish(), active(3)];
+            out::write_i64(len(&items[..]) as i64);
+        }
+        "#,
+        b"1233",
+    );
+}
+
+#[test]
+fn an_operation_can_constrain_an_open_receiver_before_its_specialization() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        struct Item<M> { value: Option<M>; }
+        struct Layout<M> { value: Option<M>; }
+        fn passive<M>() -> Item<M> {
+            let n = 4;
+            out::write_i64(clone(&n));
+            Item { value: Option::None }
+        }
+        fn finish<M>(l: Item<M>) -> Layout<M> = .finish {
+            Layout { value: move l.value }
+        }
+        interface<C, M> fn group(item: C) -> Item<M>;
+        impl<M> group(item: Item<M>) -> Item<M> { move item }
+        impl<M> group(item: Layout<M>) -> Item<M> { Item { value: move item.value } }
+        impl<M> group(item: &[u8]) -> Item<M> { Item { value: Option::None } }
+        fn main() -> void {
+            let _: Item<bool> = group(passive());
+            let _: Item<bool> = group(passive().finish());
+        }
+        "#,
+        b"44",
+    );
+}
+
+#[test]
+fn a_later_item_can_constrain_a_bare_type_parameter() {
+    run(
+        r#"
+        fn value<T: Clone>() -> T { abort() }
+        fn build() -> void { let items = [value(), 3]; }
+        fn main() -> void {}
+        "#,
+        b"",
+    );
+}
+
+#[test]
+fn an_ambiguous_array_receiver_does_not_force_an_element_type() {
+    let errors = compile_source(
+        "ambiguous.lang",
+        r#"
+        struct Item<M> { value: Option<M>; }
+        fn passive<M>() -> Item<M> {
+            let n = 1;
+            let _ = clone(&n);
+            Item { value: Option::None }
+        }
+        interface<C> fn tag(items: C) -> i64;
+        impl tag(items: Array<Item<i64>>) { 1 }
+        impl tag(items: Array<Item<bool>>) { 2 }
+        fn main() -> void { let _ = tag([passive()]); }
+        "#,
+    )
+    .unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("cannot infer type argument")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn sibling_branches_constrain_an_empty_array_receiver_in_either_order() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        struct Item<M> { n: i64; value: Option<M>; }
+        struct Group<M> { n: i64; value: Option<M>; }
+        interface<C, M> fn collect(items: C) -> Group<M>;
+        impl<M> collect(items: Array<Item<M>>) -> Group<M> {
+            Group { n: len(&items[..]) as i64, value: Option::None }
+        }
+        fn finish<M>(g: Group<M>) -> Item<M> = .finish {
+            Item { n: g.n, value: move g.value }
+        }
+        fn active() -> Item<bool> { Item { n: 7, value: Option::Some(true) } }
+        fn test(flag: bool) -> void {
+            let a = if (flag) { active() } else { collect([]).finish() };
+            let b = if (flag) { collect([]).finish() } else { active() };
+            let c = match (flag) { true => active(), false => collect([]).finish(), };
+            let d = match (flag) { true => { collect([]).finish() }, false => active(), };
+            out::write_i64(a.n);
+            out::write_i64(b.n);
+            out::write_i64(c.n);
+            out::write_i64(d.n);
+        }
+        fn main() -> void { test(true); test(false); }
+        "#,
+        b"70700707",
+    );
+}
+
+#[test]
+fn an_untyped_numeric_branch_does_not_override_a_concrete_receiver() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        interface<T> fn read(x: &T) -> T;
+        impl read(x: &u8) { *x }
+        fn main() -> void {
+            let n: u8 = 4;
+            let a = if (false) { 0 } else { read(&n) };
+            let b = match (false) { true => 0, _ => read(&n), };
+            let _: u8 = a;
+            let _: u8 = b;
+            out::write_i64(a as i64 + b as i64);
+        }
+        "#,
+        b"8",
+    );
+}
+
+#[test]
+fn selector_results_can_need_context_even_when_the_input_type_is_concrete() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        struct Image {}
+        struct Item<M> { value: Option<M>; }
+        fn image() -> Image { Image {} }
+        fn convert<M>(image: Image) -> Item<M> = .convert {
+            let n = 7;
+            out::write_i64(clone(&n));
+            Item { value: Option::None }
+        }
+        fn active() -> Item<bool> { Item { value: Option::Some(true) } }
+        fn main() -> void {
+            let items = [image().convert(), active()];
+            out::write_i64(len(&items[..]) as i64);
+        }
+        "#,
+        b"72",
+    );
+}
+
+#[test]
+fn concrete_receivers_preserve_selector_result_inference_and_evaluation_order() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        struct Image { id: i64; }
+        struct Panel { cover: Image; }
+        struct Item<M> { value: Option<M>; }
+        fn convert<M>(image: Image) -> Item<M> = .convert {
+            out::write_i64(clone(&image.id));
+            Item { value: Option::None }
+        }
+        fn attach<M>(@item: Item<M>, value: M) -> Item<M> = .attach {
+            item.value = Option::Some(move value);
+            move item
+        }
+        fn active() -> Item<bool> {
+            out::write_i64(0);
+            Item { value: Option::Some(true) }
+        }
+        fn index() -> usize { out::write_i64(7); 0 }
+        fn main() -> void {
+            let image = Image { id: 1 };
+            let panel = Panel { cover: Image { id: 2 } };
+            let borrowed = &panel;
+            let images = [Image { id: 3 }];
+            let _ = [image.convert(), active()];
+            let _ = [active(), image.convert()];
+            let _ = if (true) { (*borrowed).cover.convert() } else { active() };
+            let _ = if (false) { active() } else { (move image).convert() };
+            let _ = [images[index()].convert(), active()];
+            let _ = match (Option::Some(Image { id: 4 })) {
+                Option::Some(value) => value.convert(),
+                _ => active(),
+            };
+            let _ = [Image { id: 5 }.convert(), active()];
+            let _ = panel.cover.convert().attach(false);
+        }
+        "#,
+        b"1001217304502",
+    );
+}
+
+#[test]
+fn sibling_hints_do_not_override_a_callable_field_or_a_closed_overload() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        struct Handler { get: fn() -> u8; }
+        struct Plain {}
+        fn shadow<T>(h: Handler) -> T = .get { abort() }
+        fn plain(p: Plain) -> u8 = .get { 1 }
+        interface<T> fn width(x: T) -> i64;
+        impl width(x: u8) { 8 }
+        impl width(x: i64) { 64 }
+        fn main() -> void {
+            let h = Handler { get: || 2 };
+            let p = Plain {};
+            let a = match (true) { true => h.get(), false => 0, };
+            let b = match (true) { true => p.get(), false => 0, };
+            out::write_i64(width(a));
+            out::write_i64(width(b));
+        }
+        "#,
+        b"88",
+    );
+}
+
+#[test]
+fn generic_fields_shadow_selectors_only_when_instantiated_with_functions() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        struct Store<T> { slot: T; }
+        fn wrap<T>(s: Store<T>) -> Store<T> = .wrap { move s }
+        fn fallback<T>(s: Store<T>) -> i64 = .slot { 99 }
+        fn get() -> i64 { 42 }
+        fn main() -> void {
+            let a: fn() -> i64 = get;
+            let b: fn() -> i64 = get;
+            let first = Store { slot: move a };
+            let second = Store { slot: move b };
+            out::write_i64(wrap(move first).slot());
+            out::write_i64((move second).wrap().slot());
+            out::write_i64(wrap(Store { slot: 1 }).slot());
+        }
+        "#,
+        b"424299",
+    );
+}
+
+#[test]
+fn sibling_hints_use_each_block_and_pattern_scope() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        struct Image { id: i64; }
+        struct Item<T> { payload: Option<T>; }
+        struct Factory { make: fn(i64) -> Image; }
+        fn image(id: i64) -> Image { out::write_i64(id); Image { id: id } }
+        fn convert<T>(value: Image) -> Item<T> = .convert {
+            out::write_i64(clone(&value.id));
+            Item { payload: Option::None }
+        }
+        fn active() -> Item<bool> { out::write_i64(0); Item { payload: Option::Some(true) } }
+        fn main() -> void {
+            let _ = if (true) { let a = image(1); a.convert() } else { active() };
+            let _ = if (false) { active() } else { let b = image(2); b.convert() };
+            let _ = [({ let c = image(3); c.convert() }), active()];
+            let _ = match (Option::Some(4)) {
+                Option::Some(n) => { let d = image(n); d.convert() },
+                _ => active(),
+            };
+            let _ = [match (Option::Some(image(5))) {
+                Option::Some(e) => e.convert(),
+                _ => abort(),
+            }, active()];
+            let _ = if (false) { active() } else if (true) {
+                let f = image(6);
+                f.convert()
+            } else {
+                let g = image(7);
+                g.convert()
+            };
+            let create: fn(i64) -> Image = image;
+            let factory = Factory { make: image };
+            let _ = [create(8).convert(), factory.make(9).convert(), active()];
+            if (false) { let _ = [image(1).convert(), abort(), active()]; }
+        }
+        "#,
+        b"1122330445506688990",
     );
 }

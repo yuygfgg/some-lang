@@ -1,7 +1,7 @@
 # Vector drawing
 
 Use `import view/platform/vector as v;` with `import view/platform as p;`
-to draw paths in a [scene](README.md#scene-struct). A
+to draw paths and gradients in a [scene](README.md#scene-struct). A
 [canvas](../builders.md#canvas) or custom widget can use this module.
 [Fieldnotes](../../../examples/gui_carousel/prints.lang) uses one closed contour
 per ridge and maps the artboard into the page.
@@ -12,6 +12,7 @@ per ridge and maps the artboard into the page.
 | --- | --- |
 | Path data | [`Segment`](#segment-enum) · [Fill and stroke example](#example--fill-and-outline-a-curve) |
 | Paint | [`fill`](#fill) · [`stroke`](#stroke) |
+| Gradients | [`GradientAxis`](#gradientaxis-enum) · [`linear_gradient`](#linear_gradient) |
 | Clip | [`push_clip`](#push_clip) · [`pop_clip`](#pop_clip) |
 | Coordinates | [`Affine`](#affine-struct) · [`point`](#point) · [`push_transform`](#push_transform) · [`pop_transform`](#pop_transform) |
 
@@ -97,6 +98,55 @@ fn main() -> void {
 
 ```output
 10
+```
+
+## `GradientAxis` enum
+
+Select the direction of a gradient in local coordinates.
+
+`enum GradientAxis { Horizontal, Vertical }`
+
+- `Horizontal` — Start at the left edge and end at the right edge.
+- `Vertical` — Start at the top edge and end at the bottom edge.
+
+## `linear_gradient`
+
+Fill a rectangle with a linear gradient between equally spaced colors.
+
+`fn linear_gradient(scene: &mut p::Scene, bounds: p::Rect, axis: GradientAxis, colors: &[u32]) -> void`
+
+**Args**
+- `scene` — Destination scene.
+- `bounds` — Rectangle in logical units. Use nonnegative dimensions.
+- `axis` — Direction before applying the current transform.
+- `colors` — Two or more straight-alpha colors in `0xAARRGGBB` order.
+  The first and last colors set the endpoints.
+
+**Effect** — Records one fill and copies the color stops into the scene.
+The renderer interpolates premultiplied colors. The current clip and
+transform apply to the fill.
+
+**Failure** — Qt rejects a gradient with fewer than two stops, a missing
+stop or an invalid direction during rendering.
+
+### Example — Fade a color to transparency
+
+```some-lang
+import view/platform as p;
+import view/platform/vector as v;
+import /fmt as fmt;
+
+fn main() -> void {
+    let @frame = p::scene(1);
+    let strip = p::rect(0.0, 0.0, 140.0, 12.0);
+    v::linear_gradient(&mut frame, strip, v::GradientAxis::Horizontal,
+        &[0xff3658cf, 0x003658cf]);
+    @(fmt::println) { frame.commands[0].length };
+}
+```
+
+```output
+2
 ```
 
 ## `push_clip`

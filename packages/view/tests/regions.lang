@@ -58,13 +58,23 @@ fn strip(right: i64) -> View<i64> {
         .regions(tiles).on_event(action).into_view()
 }
 
-enum Case { Tiles, Popup, Duplicate }
+fn fixed(d: &Drawing, props: &Tiles) -> p::ValueRange {
+    p::ValueRange { minimum: 4.0, maximum: 4.0, current: 4.0, step: 1.0 }
+}
+
+enum Case { Tiles, Popup, Duplicate, Fixed }
 struct Model { example: Case; hits: i64; }
 
 fn record(m: &mut Model, value: i64) -> void { (*m).hits = (*m).hits * 10 + value; }
 
 fn screen(m: &Model) -> View<i64> {
     match ((*m).example) {
+        Case::Fixed => {
+            let under = button("Under").on_press(1).width(300).height(180).into_view();
+            let top = custom("Fixed", Strip { pressed: Option::None }, Tiles { left: 7, right: 9 })
+                .regions(tiles).range(fixed).on_event(action).into_view();
+            stack([move under, move top]).into_view()
+        },
         Case::Tiles => {
             let under = button("Under").on_press(1).width(300).height(180).into_view();
             let top = strip(if ((*m).hits == 9) { 7 } else { 9 });
@@ -103,9 +113,16 @@ fn item(scene: &p::Scene, name: &[u8]) -> p::Semantic {
 }
 
 fn main() -> void {
+    // Only the disabled regions block the lower button. Their gap stays open.
+    let (through, disabled) = exercise(Case::Fixed, [
+        h::pointer(4, 30.0, 20.0), h::pointer(5, 30.0, 20.0),
+        h::pointer(4, 80.0, 20.0), h::pointer(5, 80.0, 20.0),
+    ]);
+    if (through != 1 || (item(&disabled, "Left").flags & 2) == 0
+        || (item(&disabled, "Right").flags & 2) == 0) { abort(); }
     let (_, before) = exercise(Case::Tiles, []);
     let nine = item(&before, "Right");
-    if (nine.rect.x != 110.0 || nine.role != 2) { abort(); }
+    if (nine.rect.x != 110.0 || nine.role != 2 || (nine.flags & 2) != 0) { abort(); }
 
     // The same accessibility handle selects the same key after reordering.
     let @press = p::event(17);

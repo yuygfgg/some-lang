@@ -1,0 +1,160 @@
+import view;
+import view/controls/calendar as c;
+import view/headless as h;
+import view/platform as p;
+import /bytes as bytes;
+import /unwrap;
+
+enum Msg { Date(c::DateEvent), Time(c::TimeOfDay) }
+
+struct Model {
+    year: i64;
+    month: i64;
+    selected: Option<c::Date>;
+    time: c::TimeOfDay;
+    popup: bool;
+    open: bool;
+    dismissed: i64;
+    browsed: i64;
+    edits: i64;
+}
+
+fn date(year: i64, month: i64, day: i64) -> c::Date {
+    c::Date { year: year, month: month, day: day }
+}
+
+fn start(day: c::Date, popup: bool) -> Model {
+    Model { year: day.year, month: day.month, selected: Option::Some(day),
+        time: c::TimeOfDay { hour: 8, minute: 5 }, popup: popup, open: false,
+        dismissed: 0, browsed: 0, edits: 0 }
+}
+
+fn update(m: &mut Model, msg: Msg) -> void {
+    match (msg) {
+        Msg::Date(c::DateEvent::Open) => { (*m).open = true; },
+        Msg::Date(c::DateEvent::Dismiss) => { (*m).open = false; (*m).dismissed += 1; },
+        Msg::Date(c::DateEvent::Month(year, month)) => {
+            (*m).year = year;
+            (*m).month = month;
+            (*m).browsed += 1;
+        },
+        Msg::Date(c::DateEvent::Select(day)) => {
+            (*m).selected = Option::Some(day);
+            (*m).year = day.year;
+            (*m).month = day.month;
+            (*m).open = false;
+            (*m).edits += 1;
+        },
+        Msg::Time(value) => { (*m).time = value; (*m).edits += 1; },
+    }
+}
+
+fn screen(m: &Model) -> View<Msg> {
+    let picker = if ((*m).popup) {
+        c::date_picker("Departure", (*m).year, (*m).month, (*m).selected, (*m).open)
+    } else {
+        c::calendar((*m).year, (*m).month, (*m).selected).into_view()
+    };
+    column([
+        (move picker).map(|event| Msg::Date(event)),
+        c::time_picker("Departure", (*m).time).map(|value| Msg::Time(value)),
+    ]).spacing(12).padding(10).into_view()
+}
+
+fn exercise(initial: Model, b: &h::Headless, height: i32) -> Model {
+    application(|| initial, update, screen).size(320, height).run_model(b).unwrap()
+}
+
+fn find(scene: &p::Scene, label: &[u8]) -> p::Semantic {
+    for (node in &(*scene).nodes[..]) {
+        let first = (*node).offset;
+        if (bytes::equal(&(*scene).bytes[first..first + (*node).length], label)) { return *node; }
+    }
+    abort()
+}
+
+fn dates() -> void {
+    if (!c::valid_date(date(1, 1, 1)) || !c::valid_date(date(9999, 12, 31)) ||
+        !c::valid_date(date(2000, 2, 29)) || !c::valid_date(date(2024, 2, 29)) ||
+        c::valid_date(date(0, 1, 1)) || c::valid_date(date(10000, 1, 1)) ||
+        c::valid_date(date(2024, 13, 1)) || c::valid_date(date(2024, 6, 31)) ||
+        c::valid_date(date(1900, 2, 29)) || c::valid_date(date(2024, 2, 0))) { abort(); }
+}
+
+fn month_grid() -> void {
+    let b = h::backend([]);
+    let _ = exercise(start(date(2024, 2, 29), false), &b, 360);
+    let scene = h::last_scene(&b);
+    let day = find(&scene, "2024-02-29");
+    let thursday = find(&scene, "Th").rect;
+    if (day.flags != 4 || day.role != 7 || day.rect.x != find(&scene, "2024-02-01").rect.x ||
+        day.rect.x + day.rect.w * 0.5 != thursday.x + thursday.w * 0.5) { abort(); }
+    let _ = find(&scene, "2024-01-29");
+    let _ = find(&scene, "2024-03-10");
+
+    // Picking an adjacent day reports its full date, including the month.
+    let next = find(&scene, "2024-03-01").rect;
+    let click = h::backend([
+        h::pointer(4, next.x + 10.0, next.y + 10.0), h::pointer(5, next.x + 10.0, next.y + 10.0),
+    ]);
+    let m = exercise(start(date(2024, 2, 29), false), &click, 360);
+    if (m.year != 2024 || m.month != 3 || m.selected.unwrap().day != 1 || m.edits != 1) { abort(); }
+    let after = h::last_scene(&click);
+    if (find(&after, "2024-03-01").id != find(&scene, "2024-03-01").id) { abort(); }
+}
+
+fn browse() -> void {
+    // Reach the previous month from January. Focus remains on the heading
+    // controls, so Right twice can choose the following year.
+    let keys = h::backend([
+        h::key(7, 1, 0), h::key(7, 6, 0), h::key(7, 2, 0), h::key(8, 2, 0),
+        h::key(7, 6, 0), h::key(7, 6, 0), h::key(7, 3, 0), h::key(8, 3, 0),
+    ]);
+    let m = exercise(start(date(2026, 1, 12), false), &keys, 360);
+    if (m.year != 2026 || m.month != 12 || m.browsed != 2 || m.selected.unwrap().month != 1) { abort(); }
+    let scene = h::last_scene(&keys);
+    let _ = find(&scene, "December 2026");
+    let _ = find(&scene, "2027-01-01");
+
+    let bound = h::backend([]);
+    let _ = exercise(start(date(9999, 12, 31), false), &bound, 360);
+    let end = h::last_scene(&bound);
+    if (find(&end, "Next month").flags != 2 || find(&end, "Next year").flags != 2) { abort(); }
+}
+
+fn popup() -> void {
+    // Opening a short popup scrolls the selected day into view. Down moves
+    // one week. Selecting the leap day restores focus to the trigger.
+    let keys = h::backend([
+        h::key(7, 1, 0), h::key(7, 2, 0), h::key(8, 2, 0),
+        h::key(7, 8, 0), h::key(7, 2, 0), h::key(8, 2, 0),
+        h::key(7, 2, 0), h::key(8, 2, 0), h::key(7, 4, 0),
+    ]);
+    let m = exercise(start(date(2024, 2, 22), true), &keys, 196);
+    if (m.open || m.dismissed != 1 || m.edits != 1 || m.selected.unwrap().day != 29) { abort(); }
+    let scene = h::last_scene(&keys);
+    if (find(&scene, "Departure, 2024-02-29").flags != 1) { abort(); }
+}
+
+fn clock() -> void {
+    let keys = h::backend([
+        h::key(7, 1, 0), h::key(7, 1, 0), h::key(7, 10, 0), h::key(7, 6, 0),
+        h::key(7, 1, 0), h::key(7, 9, 0), h::key(7, 7, 0),
+    ]);
+    let m = exercise(start(date(2024, 2, 30), true), &keys, 180);
+    if (m.time.hour != 23 || m.time.minute != 1 || m.edits != 3) { abort(); }
+    let scene = h::last_scene(&keys);
+    let _ = find(&scene, "Departure");
+    let hours = find(&scene, "Departure, Hours").range;
+    let minutes = find(&scene, "Departure, Minutes").range;
+    if (hours.maximum != 23.0 || hours.current != 23.0 ||
+        minutes.maximum != 59.0 || minutes.current != 1.0) { abort(); }
+}
+
+fn main() -> void {
+    dates();
+    month_grid();
+    browse();
+    popup();
+    clock();
+}

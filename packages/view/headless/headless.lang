@@ -287,6 +287,13 @@ fn valid_nodes(nodes: &[p::Semantic], pool: &[u8]) -> bool {
                 return false;
             }
         }
+        if ((n.flags & 1024) != 0) {
+            if (n.role != 3 || (n.flags & 64) != 0 || n.value_length % 3 != 0) { return false; }
+            for (i in 0..(n.value_length / 3)) {
+                let at = n.value_offset + 3 * i;
+                if (pool[at] != 0xe2 || pool[at + 1] != 0x80 || pool[at + 2] != 0xa2) { return false; }
+            }
+        }
     }
     true
 }

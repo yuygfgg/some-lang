@@ -13,6 +13,7 @@
 #include <QWindow>
 #include <cmath>
 #include <limits>
+#include <optional>
 
 namespace {
 
@@ -28,7 +29,7 @@ void pointer(QWindow &window, int32_t kind, QPointF pos) {
     QCoreApplication::sendEvent(&window, &event);
 }
 
-QList<QAccessibleInterface *> named(QWindow &window, QAccessible::Role role,
+QList<QAccessibleInterface *> named(QWindow &window, std::optional<QAccessible::Role> role,
                                     const uint8_t *data, size_t count) {
     auto *root = window.accessibleRoot();
     if (!root || !count || count > size_t(INT_MAX)) return {};
@@ -40,7 +41,7 @@ QList<QAccessibleInterface *> named(QWindow &window, QAccessible::Role role,
     QList<QAccessibleInterface *> results;
     for (int i = 0; i < root->childCount(); ++i) {
         auto *child = root->child(i);
-        if (child && child->role() == role && child->text(QAccessible::Name) == name)
+        if (child && (!role || child->role() == *role) && child->text(QAccessible::Name) == name)
             results.append(child);
     }
     return results;
@@ -48,8 +49,11 @@ QList<QAccessibleInterface *> named(QWindow &window, QAccessible::Role role,
 
 QAccessibleInterface *enabledButton(QWindow &window, const uint8_t *label, size_t count) {
     QAccessibleInterface *match = nullptr;
-    for (auto *child : named(window, QAccessible::Button, label, count)) {
-        if (child->state().disabled) continue;
+    // Radios, checkboxes and switches expose the same press action.
+    for (auto *child : named(window, std::nullopt, label, count)) {
+        auto *actions = child->actionInterface();
+        if (child->state().disabled || !actions ||
+            !actions->actionNames().contains(QAccessibleActionInterface::pressAction())) continue;
         if (match) return nullptr;
         match = child;
     }

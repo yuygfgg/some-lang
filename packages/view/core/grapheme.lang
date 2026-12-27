@@ -1,0 +1,27 @@
+// One state per UTF-8 stream. The Unicode data and boundary rules are
+// generated and tested together by tools/generate-view-graphemes.py.
+import ./grapheme_data as data;
+
+export struct Cursor { private state: usize; }
+export fn cursor() -> Cursor { Cursor { state: 0 } }
+
+fn pair(table: &[u8], i: usize) -> usize {
+    ((table[2 * i] - 48) as usize) * 64 + ((table[2 * i + 1] - 48) as usize)
+}
+
+// Each index selects a block of sixteen entries at the next level.
+fn property(i: usize) -> usize {
+    if (i < 128) { return (data::ascii()[i] - 48) as usize; }
+    let page = (data::index()[i / 4096] - 48) as usize;
+    let node = pair(data::pages(), 16 * page + (i / 256) % 16);
+    let leaf = pair(data::nodes(), 16 * node + (i / 16) % 16);
+    (data::leaves()[16 * leaf + i % 16] - 48) as usize
+}
+
+// Return true at the first scalar of each extended grapheme cluster.
+export fn starts(c: &mut Cursor, scalar: u32) -> bool {
+    let i = (*c).state * data::classes() + property(scalar as usize);
+    let step = (data::transitions()[i] - 48) as usize;
+    (*c).state = step / 2;
+    step % 2 != 0
+}

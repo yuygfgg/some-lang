@@ -1,6 +1,6 @@
 # Qt raster tests
 
-Install Qt 6.5 or later with Gui and the offscreen platform plugin.
+Install Qt 6.5 or later with Gui, Svg and the offscreen platform plugin.
 Run the tests from the repository root. The tests use an in-memory image
 and do not open a window.
 
@@ -29,6 +29,11 @@ system fixed-pitch family. Install a monospaced font on minimal systems.
 The vector test sends contours from some-lang through the C interface.
 It checks a path clip with a hole, two nested coordinate systems,
 curves, an opacity group and the sampling area of a rotated backdrop.
+It also checks color stops and alpha interpolation on both gradient axes.
+The SVG tests cover inline and file sources, inherited color and alpha,
+the view box, cache invalidation and malformed documents. The
+[icon gallery test](../../../../examples/gui/tests/icons.lang) also checks
+that the backend can load all bundled icons.
 A mixed Latin and Hebrew line checks visual arrow navigation,
 logical deletion boundaries, character hit testing and disjoint selection
 and preedit marks. Other tests check image eviction, video replacement,

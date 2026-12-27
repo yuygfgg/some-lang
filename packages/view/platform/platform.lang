@@ -19,6 +19,11 @@ export extern "C" struct Rect {
 // underlines preedit text instead of filling a selection background.
 // 15..17 start a path with length segment records, 18 and 19 bracket
 // an affine transform. Only a path can contain opcodes 20..24.
+// 25 fills rect with a horizontal (flags 0) or vertical (flags 1)
+// gradient. The next length records use opcode 26 and carry the colors.
+// 27 fits a static SVG into rect. The byte range contains UTF-8 markup
+// (flags 0) or a file path (flags 1). Paths under :/view/icons/ select
+// bundled SVG files. Color supplies currentColor.
 export extern "C" struct Draw {
     op: i32;
     rect: Rect;
@@ -83,8 +88,9 @@ export fn no_range() -> ValueRange {
 // checkbox (6), radio button (7), switch (8) and progress bar (9).
 // Flags are focused (1), disabled (2), checked (4), editable (8),
 // focusable group (16), activatable group (32), multiline field (64),
-// text replacement (128), can undo (256), can redo (512).
-// For a text field the label names the field and the value is committed text.
+// text replacement (128), can undo (256), can redo (512), password (1024).
+// A password value contains one U+2022 per committed grapheme cluster.
+// Its cursor and selection address the masked value.
 export extern "C" struct Semantic {
     id: u64;
     role: i32;
@@ -141,7 +147,8 @@ export struct Scene {
 // 21 document start, 22 document end, 23 previous word, 24 next word,
 // 25 delete previous word, 26 delete next word, 1001..1024 F1..F24.
 // Letters and digits use upper-case ASCII unless they match a standard command.
-// Cut and paste commits keep their key code. Down uses key for click count.
+// Cut and paste commits keep their key code. Commit key 1 addresses a
+// password after removing its selection. Down uses key for click count.
 // Modifier bits: 1 shift, 2 control, 4 alt, 8 meta, 16 repeat, 32 dark.
 // Ready and Appearance can set bit 64 to request reduced motion.
 // Invoke actions use key 0 for press, 1 for focus, 2 for a value in x,

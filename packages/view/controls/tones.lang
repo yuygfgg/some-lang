@@ -1,0 +1,36 @@
+import view;
+
+export enum Tone { Neutral, Accent, Success, Warning, Error }
+
+// Decide from the effective surface so a local theme can change contrast.
+fn dark_surface(color: u32) -> bool {
+    let r = (color >> 16) & 255;
+    let g = (color >> 8) & 255;
+    let b = color & 255;
+    299 * r + 587 * g + 114 * b < 128000
+}
+
+export fn ink(t: &Theme, tone: Tone) -> u32 {
+    let dark = dark_surface((*t).surface);
+    match (tone) {
+        Tone::Neutral => (*t).foreground,
+        Tone::Accent => (*t).accent,
+        Tone::Success => if (dark) { 0xff78e0b1 } else { 0xff08654b },
+        Tone::Warning => if (dark) { 0xffffcb70 } else { 0xff844900 },
+        Tone::Error => if (dark) { 0xffffa4b4 } else { 0xffa12240 },
+    }
+}
+
+// Blend into the surface once. An opaque panel keeps its contrast when
+// the caller places it over a photograph or a scrolled list.
+export fn tint(t: &Theme, tone: Tone) -> u32 {
+    let color = ink(t, tone);
+    let @result: u32 = 0xff000000;
+    for (i in 0..3) {
+        let shift = (i * 8) as u32;
+        let surface = ((*t).surface >> shift) & 255;
+        let channel = (color >> shift) & 255;
+        result |= ((9 * surface + channel + 5) / 10) << shift;
+    }
+    result
+}

@@ -7,6 +7,7 @@ import ./tree as t;
 import ./regions as areas;
 
 export struct Page { owner: u64; start: usize; }
+export struct Overlay { root: usize; opener: u64; }
 
 // Snapshots own geometry, hit regions and stable handles. A model rebuild can
 // replace a binding without changing the identity of its live control.
@@ -19,10 +20,10 @@ export struct Snapshot {
     visible: Array<bool>;
     disabled: Array<bool>;
     order: Array<usize>;
-    overlays: Array<usize>;
+    overlays: Array<Overlay>;
+    hints: Array<(usize, usize)>;
     pages: Array<Page>;
     modal: u64;
-    anchor: u64;
     viewport: p::Rect;
     groups: Array<areas::Group>;
     ranges: Array<(u64, p::ValueRange)>;
@@ -30,8 +31,8 @@ export struct Snapshot {
 
 fn snapshot(number: u64, specs: Array<l::BoxSpec>, places: Array<l::Placement>, viewport: p::Rect) -> Snapshot {
     Snapshot { number: number, specs: move specs, places: move places, handles: array(),
-        active: array(), visible: array(), disabled: array(), order: array(), overlays: array(), pages: array(),
-        modal: 0, anchor: 0, viewport: viewport, groups: array(), ranges: array() }
+        active: array(), visible: array(), disabled: array(), order: array(), overlays: array(), hints: array(), pages: array(),
+        modal: 0, viewport: viewport, groups: array(), ranges: array() }
 }
 
 export fn empty() -> Snapshot {
@@ -129,10 +130,30 @@ export fn hit(f: &Snapshot, x: f64, y: f64) -> u64 {
         let i = (*f).order[n];
         if (!(*f).specs[i].hit && !(*f).disabled[i]) { continue; }
         if (contains(f, i, x, y)) {
-            if (disabled_at(f, i)) { return 0; }
             let owner = (*f).handles[i];
             let (accepted, _) = areas::hit(&(*f).groups[..], owner, x, y);
-            if (accepted) { return owner; }
+            if (accepted) { return if (disabled_at(f, i)) { 0 } else { owner }; }
+        }
+    }
+    0
+}
+
+// Tooltips can describe a passive label. Query the anchor separately
+// so that adding a hint never consumes a pointer event.
+export fn hint(f: &Snapshot, target: u64, pointer: bool, x: f64, y: f64) -> u64 {
+    if (len(&(*f).hints[..]) == 0) { return 0; }
+    let at = handle_index(f, target);
+    let @n = len(&(*f).hints[..]);
+    while (n > 0) {
+        n -= 1;
+        let (anchor, tip) = (*f).hints[n];
+        if (!(*f).active[anchor] || !(*f).visible[tip]) { continue; }
+        let over = match (at) {
+            Option::Some(i) => i >= anchor && i < tip,
+            _ => false,
+        };
+        if (over || (pointer && target == 0 && contains(f, anchor, x, y))) {
+            return (*f).handles[tip];
         }
     }
     0
@@ -151,7 +172,7 @@ fn offset(parent: &t::Node, id: u64, now: u64, width: f64) -> f64 {
 }
 
 export fn overlay(kind: b::Kind) -> bool {
-    match (kind) { b::Kind::Overlay => true, b::Kind::Dialog => true, _ => false, }
+    match (kind) { b::Kind::Overlay => true, b::Kind::Dialog => true, b::Kind::Tooltip => true, _ => false, }
 }
 
 fn clamp(x: f64, limit: f64) -> f64 {
@@ -161,7 +182,10 @@ fn clamp(x: f64, limit: f64) -> f64 {
 fn unclip(f: &mut Snapshot, root: usize, key: Option<i64>, kind: b::Kind) -> void {
     let viewport = (*f).viewport;
     let parent = (*f).specs[root].parent as usize;
-    let fallback = (*f).places[parent].bounds;
+    let fallback = match ((*f).specs[parent + 1].flow) {
+        l::Flow::Fragment => (*f).places[parent].bounds,
+        _ => (*f).places[parent + 1].bounds,
+    };
     let anchor = match (key) {
         Option::Some(k) => areas::anchor(&(*f).groups[..], (*f).handles[parent+1], k, fallback),
         _ => fallback,
@@ -169,10 +193,14 @@ fn unclip(f: &mut Snapshot, root: usize, key: Option<i64>, kind: b::Kind) -> voi
     let content = (*f).places[root].bounds;
     let below = anchor.y + anchor.h + 6.0;
     let above = anchor.y - content.h - 6.0;
+    let right_aligned = anchor.x + anchor.w - content.w;
+    let left = if (anchor.x + content.w > viewport.x + viewport.w && right_aligned >= viewport.x) {
+        right_aligned
+    } else { anchor.x };
     let y = if (below + content.h > viewport.y + viewport.h && above >= viewport.y) { above } else { below };
     let (x, top) = match (kind) {
         b::Kind::Dialog => ((viewport.w - content.w) * 0.5, (viewport.h - content.h) * 0.5),
-        _ => (anchor.x - viewport.x, y - viewport.y),
+        _ => (left - viewport.x, y - viewport.y),
     };
     let dx = viewport.x + clamp(x, viewport.w - content.w) - content.x;
     let dy = viewport.y + clamp(top, viewport.h - content.h) - content.y;
@@ -230,7 +258,15 @@ export fn prepare(nodes: &[t::Node], number: u64, specs: Array<l::BoxSpec>,
         push(&mut f.disabled, disabled);
         push(&mut f.visible, visible);
         if (overlay(nodes[i].kind)) {
-            push(&mut f.overlays, i);
+            push(&mut f.overlays, Overlay { root: i, opener: 0 });
+            match (nodes[i].kind) {
+                b::Kind::Tooltip => {
+                    // A hint never starts a wheel or pointer route.
+                    f.active[i] = false;
+                    push(&mut f.hints, (parent as usize + 1, i));
+                },
+                _ => {},
+            }
             if (nodes[i].spec.end > last_overlay) { last_overlay = nodes[i].spec.end; }
             match (nodes[i].action) {
                 Option::Some(_) => { if (active) { f.modal = nodes[i].id; } },
@@ -240,7 +276,7 @@ export fn prepare(nodes: &[t::Node], number: u64, specs: Array<l::BoxSpec>,
         if (visible && i >= last_overlay) { push(&mut f.order, i); }
     }
     for (k in 0..len(&f.overlays[..])) {
-        let root = f.overlays[k];
+        let root = f.overlays[k].root;
         let @j = root;
         while (j < nodes[root].spec.end) {
             if (j != root && overlay(nodes[j].kind)) { j = nodes[j].spec.end; continue; }
@@ -248,28 +284,73 @@ export fn prepare(nodes: &[t::Node], number: u64, specs: Array<l::BoxSpec>,
             j += 1;
         }
     }
-    // Only a dismissible overlay traps input. Its preceding sibling is
-    // the anchor. Keep the anchor's stable handle for focus restoration.
-    match (handle_index(&f, f.modal)) {
-        Option::Some(root) => {
-            let parent = nodes[root].spec.parent as usize;
-            for (i in (parent+1)..root) {
-                if (f.active[i] && f.specs[i].hit) { f.anchor = f.handles[i]; break; }
-            }
-            for (i in 0..len(nodes)) {
-                if (i < root || i >= nodes[root].spec.end) { f.active[i] = false; }
-            }
-        },
+    move f
+}
+
+fn opener(f: &Snapshot, id: u64) -> Option<u64> {
+    for (layer in &(*f).overlays[..]) {
+        if ((*layer).opener != 0 && (*f).handles[(*layer).root] == id) {
+            return Option::Some((*layer).opener);
+        }
+    }
+    Option::None
+}
+
+// Closing a dialog can remove its menus in the same frame. Return to the
+// opener of the outermost closed layer, which survives outside the dialog.
+export fn return_focus(old: &Snapshot, next: &Snapshot) -> u64 {
+    if ((*old).modal == 0 || (*old).modal == (*next).modal || (*next).number == 0) { return 0; }
+    for (layer in &(*old).overlays[..]) {
+        if ((*layer).opener == 0) { continue; }
+        match (opener(next, (*old).handles[(*layer).root])) {
+            Option::None => { return (*layer).opener; },
+            _ => {},
+        }
+    }
+    0
+}
+
+fn find_opener(f: &Snapshot, nodes: &[t::Node], root: usize, prior: &Snapshot, focus: u64) -> u64 {
+    match (opener(prior, nodes[root].id)) {
+        Option::Some(id) => { return id; },
         _ => {},
     }
-    move f
+    let first = ((*f).specs[root].parent as usize) + 1;
+    let @fallback: u64 = 0;
+    for (i in first..root) {
+        if (!(*f).active[i] || !t::focusable(&nodes[i])) { continue; }
+        if (nodes[i].id == focus) { return focus; }
+        if (fallback == 0) { fallback = nodes[i].id; }
+    }
+    fallback
 }
 
 // Visit anchors before their popups and move a popup before preparing its
 // descendants. The next frame never changes an already displayed region.
-export fn finish(f: &mut Snapshot, tree: &mut t::Tree, prior: &Snapshot) -> Result<void, t::BuildError> {
+export fn finish(f: &mut Snapshot, tree: &mut t::Tree, prior: &Snapshot, focus: u64) -> Result<void, t::BuildError> {
     if (len(&(*f).overlays[..]) == 0 && !(*tree).has_regions) {
         return Result::Ok(());
+    }
+    // Keep an opener for each modal. Only the top layer can accept input.
+    match (handle_index(&*f, (*f).modal)) {
+        Option::Some(root) => {
+            for (k in 0..len(&(*f).overlays[..])) {
+                let i = (*f).overlays[k].root;
+                if (!(*f).active[i]) { continue; }
+                match ((*tree).nodes[i].action) {
+                    Option::Some(_) => {
+                        let owner = find_opener(&*f, &(*tree).nodes[..], i, prior, focus);
+                        (*f).overlays[k].opener = owner;
+                    },
+                    _ => {},
+                }
+            }
+            let end = (*f).specs[root].end;
+            for (i in 0..len(&(*f).active[..])) {
+                if (i < root || i >= end) { (*f).active[i] = false; }
+            }
+        },
+        _ => {},
     }
     for (i in 0..len(&(*tree).nodes[..])) {
         let n = &(*tree).nodes[i];

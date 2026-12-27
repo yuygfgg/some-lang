@@ -1,0 +1,117 @@
+// The model owns the table order and the tree filter. A selection uses
+// the record ID, so sorting and paging do not change its meaning.
+import view;
+import view/controls as c;
+import /algorithm as algo;
+import /bytes as bytes;
+import /num as num;
+import /unwrap;
+
+export struct Browser {
+    category: i64;
+    expanded: bool;
+    page: i64;
+    sort: c::TableSort;
+    selected: Option<i64>;
+    split: i64;
+}
+
+export enum Action { Table(c::TableEvent), Tree(c::TreeEvent), Page(i64), Split(i64) }
+
+export fn initial() -> Browser {
+    Browser { category: 0, expanded: true, page: 1,
+        sort: c::TableSort { column: 1, descending: false }, selected: Option::Some(2), split: 26 }
+}
+
+export fn update(b: &mut Browser, action: Action) -> void {
+    match (action) {
+        Action::Table(c::TableEvent::Select(id)) => { (*b).selected = Option::Some(id); },
+        Action::Table(c::TableEvent::Sort(order)) => { (*b).sort = order; (*b).page = 1; },
+        Action::Tree(c::TreeEvent::Toggle(_, open)) => { (*b).expanded = open; },
+        Action::Tree(c::TreeEvent::Select(id)) => { (*b).category = id; (*b).page = 1; },
+        Action::Page(n) => { (*b).page = n; },
+        Action::Split(n) => { (*b).split = n; },
+    }
+}
+
+struct Route { id: i64; name: &[u8]; area: i64; distance: i64; }
+
+fn route(id: i64, name: &[u8], area: i64, distance: i64) -> Route {
+    Route { id: id, name: name, area: area, distance: distance }
+}
+
+fn area(id: i64) -> &[u8] {
+    match (id) { 1 => "Coast", 2 => "Forest", 3 => "Ridge", _ => "All trails", }
+}
+
+fn trails(category: i64, order: c::TableSort) -> Array<Route> {
+    let all = [
+        route(1, "Granite Peak", 3, 12), route(2, "Cedar Grove", 2, 5),
+        route(3, "North Beach", 1, 8), route(4, "Fern Hollow", 2, 3),
+        route(5, "Alpine Pass", 3, 14), route(6, "Salt Creek", 1, 6),
+        route(7, "Cloud Rest", 3, 17), route(8, "Pine Valley", 2, 11),
+        route(9, "Driftwood Bay", 1, 4), route(10, "Twin Falls", 2, 7),
+    ];
+    let @items = array::<Route>();
+    for (r in move all) {
+        if (category == 0 || r.area == category) { push(&mut items, r); }
+    }
+    algo::sort_by(&mut items[..], |a, b| {
+        if (order.column == 1) { bytes::compare((*a).name, (*b).name) < 0 }
+        else { (*a).distance < (*b).distance }
+    });
+    if (order.descending) { algo::reverse(&mut items[..]); }
+    move items
+}
+
+fn tree(b: &Browser) -> View<Action> {
+    let @items = [c::TreeItem { id: 0, label: area(0), depth: 0, expanded: (*b).expanded }];
+    for (i in 1..4) {
+        push(&mut items, c::TreeItem { id: i, label: area(i), depth: 1, expanded: false });
+    }
+    let folders = c::tree_view(&items[..], Option::Some((*b).category))
+        .into_view().map(|event| Action::Tree(event));
+    column([
+        text("Collections").bold().size(17).into_view(),
+        move folders,
+    ]).spacing(16).padding(16).style(c::card).into_view()
+}
+
+fn record(r: Route) -> c::TableRow<Action> {
+    let distance = num::format_radix(r.distance, 10).unwrap();
+    let tone = match (r.area) { 1 => c::Tone::Accent, 2 => c::Tone::Success, _ => c::Tone::Warning, };
+    c::TableRow { id: r.id, label: r.name, cells: [
+        text(r.name).into_view(),
+        c::badge(area(r.area), tone).into_view(),
+        text(&distance[..]).into_view(),
+    ] }
+}
+
+fn table(b: &Browser) -> View<Action> {
+    let fields = [
+        c::TableColumn { id: 1, label: "Trail", weight: 4, sortable: true },
+        c::TableColumn { id: 2, label: "Area", weight: 3, sortable: false },
+        c::TableColumn { id: 3, label: "km", weight: 2, sortable: true },
+    ];
+    let @path = [c::Crumb { id: 0, label: area(0) }];
+    if ((*b).category != 0) { push(&mut path, c::Crumb { id: (*b).category, label: area((*b).category) }); }
+    let items = trails((*b).category, (*b).sort);
+    let count = len(&items[..]) as i64;
+    let @rows = array::<c::TableRow<Action>>();
+    for (i in 0..len(&items[..])) {
+        if ((i as i64) / 5 == (*b).page - 1) { push(&mut rows, record(items[i])); }
+    }
+    let table = c::table(&fields[..], move rows, Option::Some((*b).sort), (*b).selected,
+        |event| Action::Table(event)).into_view();
+    let body = column([
+        c::breadcrumbs(&path[..]).into_view().map(|id| Action::Tree(c::TreeEvent::Select(id))),
+        move table,
+        c::pagination((*b).page, (count + 4) / 5).into_view().map(|n| Action::Page(n)),
+    ]).width(layout::Length::Fill).constraints(380.0, 0.0, -1.0, -1.0).spacing(14).padding(16).into_view();
+    scrollable(move body).both_axes().style(c::card).into_view()
+}
+
+export fn browser(b: &Browser) -> View<Action> {
+    c::split_pane("Collection width", c::SplitAxis::Horizontal, (*b).split, tree(b),
+        table(b), |n| Action::Split(n)).height(412).into_view()
+}

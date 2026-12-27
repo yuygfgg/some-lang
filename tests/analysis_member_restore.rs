@@ -237,6 +237,29 @@ fn main() -> void {
 }
 
 #[test]
+fn an_independent_row_uses_its_own_indices_for_repairs() {
+    let source = r#"
+fn replace(data: &mut Array<i64>, index: usize) -> i64 {
+    let old = move data[index];
+    data[index] = 10;
+    old
+}
+fn edit(rows: &mut Array<Array<i64>>, i: usize) -> i64 {
+    replace(&mut rows[i], 2)
+}
+fn main() -> void {
+    let @rows = [[1, 2, 3], [4, 5, 6]];
+    if (edit(&mut rows, 1) != 6 || rows[1][2] != 10 || rows[0][2] != 3) { abort(); }
+}
+"#;
+    program::run("row_repair.lang", source);
+    rejects(
+        &source.replace("data[index] = 10", "data[1] = 10"),
+        CapabilityCode::VacancyViolation,
+    );
+}
+
+#[test]
 fn a_projected_record_keeps_the_array_and_the_index_of_a_vacancy() {
     let source = r#"
 struct Pair { left: Array<i64>; right: Array<i64>; }

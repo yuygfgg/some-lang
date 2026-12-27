@@ -1,0 +1,38 @@
+import view;
+import view/qt as qt;
+import view/qt/driver as driver;
+import ../icons as demo;
+import /unwrap;
+
+fn advance(step: &mut i64, m: &demo::Model, event: &platform::Event) -> void {
+    // The first frame loads every built-in icon and the inline example.
+    if ((*event).input.kind == 21) { abort(); }
+    if ((*event).input.kind != 16) { return; }
+    if (*step == 0 && driver::has_label("Settings")) {
+        if (!driver::has_button("Settings") || !driver::capture("settings.png") ||
+            !driver::click("Download")) { abort(); }
+    } else if (*step == 1 && driver::has_label("Download")) {
+        if (!driver::capture("download.png") || !driver::click("Dark mode")) { abort(); }
+    } else if (*step == 2 && (*m).dark) {
+        if (!driver::activate("Custom SVG")) { abort(); }
+    } else if (*step == 3 && driver::has_label("Layers")) {
+        if (!driver::capture("custom.png") || !driver::click("Settings")) { abort(); }
+    } else if (*step == 4 && driver::has_label("Settings")) {
+        if (!driver::click("Preview Home")) { abort(); }
+    } else if (*step == 5 && driver::has_label("Home")) {
+        if (!driver::key(6, 0) || !driver::key(2, 0)) { abort(); }
+    } else if (*step == 6 && driver::has_label("Search")) {
+        if (!driver::close()) { abort(); }
+    } else { return; }
+    *step += 1;
+}
+
+fn main() -> void {
+    let b = qt::backend();
+    let m = application(demo::boot, demo::update, demo::screen).size(820, 510)
+        .on_event(|m, event| with (step = 0) {
+            advance(&mut step, m, event);
+            Option::None
+        }).run_model(&b).unwrap();
+    if (!m.dark || m.selected.unwrap() != 12) { abort(); }
+}

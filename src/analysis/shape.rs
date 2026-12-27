@@ -980,6 +980,8 @@ pub struct ContextShape {
     /// Offsets in a callee are relative to the views passed to that body.
     pub(super) view_scope: Option<BodyId>,
     pub(super) view_starts: BTreeMap<LoanRoleId, ViewStart>,
+    /// The element type of each sequence and each reference to a sequence.
+    pub(super) sequence_elements: BTreeMap<SlotId, TypeId>,
     slot_copyable: BTreeMap<SlotId, bool>,
     slot_conventions: BTreeMap<SlotId, OwnershipConvention>,
     writable_slots: BTreeSet<SlotId>,
@@ -1620,6 +1622,7 @@ impl ContextShape {
             // generic declaration. A helper needs the concrete type to
             // distinguish this handle from a borrowed inner array.
             caller.array_slot(slot) != callee.array_slot(slot)
+                || caller.sequence_element(slot) != callee.sequence_element(slot)
                 || children != callee.field_children(slot)
                 || captures != callee.env_field_slots(slot)
                 || children
@@ -1630,7 +1633,7 @@ impl ContextShape {
         if targets.into_iter().any(|target| {
             caller.field_path(target) != self.field_path(target) || differs(self, caller, target)
         }) {
-            self.merge_foreign_field_schema(caller);
+            self.merge_borrowed_layout(caller);
         }
     }
 
@@ -1643,11 +1646,24 @@ impl ContextShape {
     }
 
     pub(crate) fn merge_foreign_field_schema(&mut self, other: &ContextShape) {
+        self.merge_borrowed_layout(other);
+        // A returned borrow of an owned sequence keeps its absolute
+        // start. Relative starts need the descriptor's translated snapshot.
+        self.view_starts.extend(
+            other
+                .view_starts
+                .iter()
+                .filter(|(_, start)| matches!(start, ViewStart::Absolute(_))),
+        );
+    }
+
+    fn merge_borrowed_layout(&mut self, other: &ContextShape) {
         self.element_summaries
             .extend(other.element_summaries.clone());
         self.summary_owners.extend(&other.summary_owners);
         self.thread_slots.extend(&other.thread_slots);
         self.fixed_array_lengths.extend(&other.fixed_array_lengths);
+        self.sequence_elements.extend(&other.sequence_elements);
         self.boolean_slots.extend(&other.boolean_slots);
         self.selected_row_loans.extend(&other.selected_row_loans);
         self.array_payload_borrows.extend(
@@ -1920,6 +1936,41 @@ impl ContextShape {
         starts.next().is_none().then_some(first)
     }
 
+    fn sequence_element(&self, slot: SlotId) -> Option<TypeId> {
+        self.sequence_elements
+            .get(&slot)
+            .or_else(|| self.foreign_schema.as_ref()?.sequence_elements.get(&slot))
+            .copied()
+    }
+
+    /// A reference to rows[i] can still target the whole table. Its
+    /// column offset cannot identify a row in that coarser layout.
+    fn absolute_view_start(
+        &self,
+        loan: LoanRoleId,
+        holder: SlotId,
+        may: &BTreeSet<MayFact>,
+    ) -> Option<u64> {
+        let start = self
+            .view_starts
+            .get(&loan)
+            .or_else(|| self.foreign_schema.as_ref()?.view_starts.get(&loan));
+        let Some(ViewStart::Absolute(start)) = start else {
+            return None;
+        };
+        if let Some(element) = self.sequence_element(holder) {
+            let target = |i| MayFact::Targets(loan, SlotId::from_u32(i));
+            for fact in may.range(target(0)..=target(u32::MAX)) {
+                if let MayFact::Targets(_, slot) = *fact {
+                    if self.sequence_element(slot) != Some(element) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(*start)
+    }
+
     /// A loan's live parent chain describes access rights. Releasing an
     /// intermediate holder can shorten that chain, but cannot move the slice.
     /// Keep all possible starts or return unknown. Never truncate the set.
@@ -1951,10 +2002,7 @@ impl ContextShape {
                     captured = true;
                 }
                 if !captured {
-                    let Some(ViewStart::Absolute(start)) = self.view_starts.get(&loan) else {
-                        return None;
-                    };
-                    starts.insert(*start);
+                    starts.insert(self.absolute_view_start(loan, holder, may)?);
                 }
             }
             if starts.len() > MAX_STARTS {

@@ -117,16 +117,16 @@ pub(crate) fn overlapping(
 }
 
 impl Registry {
-    /// Check which result variables require an expected type. Skip the
-    /// receiver only when it forwards a constructor that still needs one.
-    pub(super) fn needs_result_context(&self, f: &FnDef, open_input: Option<usize>) -> bool {
+    /// Check which result variables require an expected type. Inputs that
+    /// need context themselves cannot supply a complete type.
+    pub(super) fn needs_result_context(&self, f: &FnDef, open_inputs: &[usize]) -> bool {
         let needs_hint = |function: &FnDef| {
             if function.generics.is_empty() {
                 return false;
             }
             let mut inputs = BTreeSet::new();
             for (i, param) in function.params.iter().enumerate() {
-                if Some(i) != open_input {
+                if !open_inputs.contains(&i) {
                     names_in(&param.ty, &mut inputs);
                 }
             }
@@ -154,23 +154,18 @@ impl Registry {
         needs_hint(f)
     }
 
-    /// An open constructor still constrains the receiver's nominal type.
-    /// Only supply a hint when all matching heads agree on a complete type.
+    /// Only supply context when all matching heads agree on a complete
+    /// parameter type. Full selection still checks the implementation bounds.
     pub(super) fn receiver_hint(
         &self,
         op: &FnDef,
         known: &Bindings,
-        producer: &FnDef,
+        accepts: impl Fn(&Type, &[GenericParam]) -> bool,
     ) -> Option<Type> {
         let mut hint = None;
         for imp in self.impls.get(&op.name)? {
-            let receiver = &imp.head[0];
-            if !overlapping(
-                receiver,
-                &imp.function.generics,
-                &producer.result,
-                &producer.generics,
-            ) {
+            let receiver = &imp.function.params.first()?.ty;
+            if !accepts(receiver, &imp.function.generics) {
                 continue;
             }
             let mut env = Bindings::new();

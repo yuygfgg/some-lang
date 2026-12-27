@@ -1,9 +1,10 @@
 // Fixed test metrics are independent of installed fonts and screen scale.
-// This model keeps common combining marks and emoji sequences together.
+// Use the same grapheme boundaries as the single-line password editor.
 import /bytes as bytes;
 import /math as math;
 import /utf8 as utf8;
 import view/platform as p;
+import ../core/grapheme as grapheme;
 
 enum Category { Word, Space, Punctuation }
 impl eq(a: &Category, b: &Category) -> bool {
@@ -24,13 +25,6 @@ fn wide(c: u32) -> bool {
         || (c >= 0x20000 && c <= 0x3ffff)
 }
 
-fn extends(c: u32) -> bool {
-    (c >= 0x300 && c <= 0x36f) || (c >= 0x1ab0 && c <= 0x1aff)
-        || (c >= 0x1dc0 && c <= 0x1dff) || (c >= 0x20d0 && c <= 0x20ff)
-        || (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0xfe20 && c <= 0xfe2f)
-        || (c >= 0x1f3fb && c <= 0x1f3ff) || (c >= 0xe0100 && c <= 0xe01ef)
-}
-
 // Use the same three classes for word movement and word selection. The
 // fixed metrics only distinguish ASCII punctuation from ordinary letters.
 fn category(c: u32, hard: bool) -> Category {
@@ -45,8 +39,7 @@ fn category(c: u32, hard: bool) -> Category {
 fn cells(text: &[u8]) -> Option<Array<Cell>> {
     let @out = array::<Cell>();
     let @i: usize = 0;
-    let @join = false;
-    let @regional = false;
+    let @cursor = grapheme::cursor();
     while (i < len(text)) {
         let start = i;
         let (c, n) = match (utf8::decode(text, i)) {
@@ -54,13 +47,9 @@ fn cells(text: &[u8]) -> Option<Array<Cell>> {
             Result::Err(_) => { return Option::None; },
         };
         i += n;
-        if (c == 13 && i < len(text) && text[i] == 10) { i += 1; }
         let hard = c == 10 || c == 13 || c == 0x85 || c == 0x2028 || c == 0x2029;
-        let flag = c >= 0x1f1e6 && c <= 0x1f1ff;
         let count = len(&out[..]);
-        let merge = !hard && count > 0 && !out[count - 1].hard
-            && (join || c == 0x200d || extends(c) || (flag && regional));
-        if (merge) {
+        if (!grapheme::starts(&mut cursor, c)) {
             if (wide(c) || c == 0xfe0f) { out[count - 1].columns = 2; }
         } else {
             let columns: usize = if (c == 9) { 4 } else if (wide(c)) { 2 } else { 1 };
@@ -68,8 +57,6 @@ fn cells(text: &[u8]) -> Option<Array<Cell>> {
             push(&mut out, Cell { start: start, columns: columns, soft: soft, hard: hard,
                 category: category(c, hard) });
         }
-        join = c == 0x200d;
-        regional = flag && !regional;
     }
     Option::Some(move out)
 }

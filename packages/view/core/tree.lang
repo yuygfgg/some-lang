@@ -11,6 +11,7 @@ import ./actions as a;
 import ./widget as w;
 import ./control as control;
 import ./editor_page as page;
+import ./masked as masked;
 
 // A parent handle survives sibling reordering. Zero is the window.
 export struct Identity { parent: u64; keyed: bool; key: i64; }
@@ -67,6 +68,7 @@ export struct Node {
     anchor_region: Option<i64>;
     label: Array<u8>;
     value: Array<u8>;
+    password: Option<Box<masked::Value>>;
     state: State;
     fresh: bool;
     focus_ticket: Option<i64>;
@@ -105,6 +107,16 @@ export fn find(nodes: &[Node], handle: u64) -> Option<usize> {
     Option::None
 }
 
+export fn focusable(node: &Node) -> bool {
+    match ((*node).kind) {
+        b::Kind::Field => (*node).spec.hit,
+        b::Kind::Editor(_) => true,
+        b::Kind::Button => (*node).spec.hit,
+        b::Kind::Custom => (*node).spec.hit,
+        _ => false,
+    }
+}
+
 fn accepts_widget(old: &Node, widgets: &[control::Control], d: &b::Description) -> bool {
     let slot = match ((*old).widget) { Option::Some(i) => i, _ => { return false; }, };
     match (&(*d).widget) {
@@ -126,13 +138,18 @@ fn compatible(old: &Node, widgets: &[control::Control], d: &b::Description) -> b
         (b::Kind::Stack, b::Kind::Stack) => true,
         (b::Kind::Container, b::Kind::Container) => true,
         (b::Kind::Scroll, b::Kind::Scroll) => true,
-        (b::Kind::Field, b::Kind::Field) => true,
+        // The offsets and preedit of a password belong to the mask.
+        // Never reuse them for plain text, or plain text for a password.
+        (b::Kind::Field, b::Kind::Field) =>
+            masked::enabled(&(*old).password) == masked::enabled(&(*d).password),
         (b::Kind::Image, b::Kind::Image) => true,
+        (b::Kind::Svg(_), b::Kind::Svg(_)) => true,
         (b::Kind::Video(_), b::Kind::Video(_)) => true,
         (b::Kind::Carousel(_), b::Kind::Carousel(_)) => true,
         (b::Kind::Overlay, b::Kind::Overlay) => true,
         (b::Kind::Canvas, b::Kind::Canvas) => true,
         (b::Kind::Dialog, b::Kind::Dialog) => true,
+        (b::Kind::Tooltip, b::Kind::Tooltip) => true,
         _ => false,
     }
 }
@@ -371,7 +388,7 @@ fn mount(@old: Tree, items: Array<b::Description>, matches: &[Match], theme: s::
             size: size, flags: d.settings.flags | weight | family, opacity: d.settings.opacity,
             backdrops: move d.settings.backdrops, filters: move d.settings.filters, role: d.role, checked: d.checked,
             action: action, painter: painter, widget: slot,
-            anchor_region: d.anchor_region, label: move d.label, value: move d.value,
+            anchor_region: d.anchor_region, label: move d.label, value: move d.value, password: move d.password,
             paints: move styles,
             state: move state, fresh: fresh, offset_x: d.settings.offset_x, offset: d.settings.offset,
             focus_ticket: d.settings.focus, request_focus: requested,
@@ -389,7 +406,8 @@ fn mount(@old: Tree, items: Array<b::Description>, matches: &[Match], theme: s::
                 }
                 match (prior.kind) {
                     b::Kind::Field => {
-                        if (!bytes::equal(&prior.value[..], &nodes[i].value[..])) { state.editor.value_frame = 0; }
+                        if (!bytes::equal(&prior.value[..], &nodes[i].value[..]) ||
+                            !masked::same(&prior.password, &nodes[i].password)) { state.editor.value_frame = 0; }
                         clamp_editor(&mut state.editor, &nodes[i].value[..]);
                     },
                     _ => {},

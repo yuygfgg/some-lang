@@ -1,0 +1,52 @@
+// The platform exchanges doubles. Keep the conversion and event policy
+// here. The standard library owns the integer grid and its endpoints.
+import view;
+import view/platform as p;
+import /math as math;
+
+export fn limits(minimum: i64, maximum: i64, current: i64, step: i64) -> p::ValueRange {
+    let bound = 9_007_199_254_740_991;
+    if (minimum < -bound || maximum > bound || minimum > maximum ||
+        maximum - minimum > bound || step <= 0 || step > bound) { abort(); }
+    p::ValueRange { minimum: minimum as f64, maximum: maximum as f64,
+        current: math::clamp(current, minimum, maximum) as f64, step: step as f64 }
+}
+
+export fn read(drawing: &Drawing, range: &p::ValueRange) -> p::ValueRange { *range }
+
+export fn fraction(r: p::ValueRange) -> f64 {
+    math::unit_fraction(r.current, r.minimum, r.maximum)
+}
+
+fn stops(r: p::ValueRange, origin: i64) -> math::StepRange {
+    math::StepRange { minimum: r.minimum as i64, maximum: r.maximum as i64, origin: origin, step: r.step as i64 }
+}
+
+fn propose(r: p::ValueRange, next: i64) -> Option<i64> {
+    if (next == r.current as i64) { Option::None } else { Option::Some(next) }
+}
+
+export fn nearest(r: p::ValueRange, origin: i64, value: f64) -> Option<i64> {
+    match (math::nearest_step(stops(r, origin), value)) {
+        Option::Some(next) => propose(r, next),
+        _ => Option::None,
+    }
+}
+
+export fn adjust(r: p::ValueRange, origin: i64, phase: Phase) -> Option<i64> {
+    let count = match (phase) {
+        Phase::Key(Key::Left) => -1,
+        Phase::Key(Key::Right) => 1,
+        Phase::Key(Key::Up) => 1,
+        Phase::Key(Key::Down) => -1,
+        Phase::Key(Key::Home) => { return propose(r, r.minimum as i64); },
+        Phase::Key(Key::End) => { return propose(r, r.maximum as i64); },
+        Phase::Key(Key::PageUp) => 10,
+        Phase::Key(Key::PageDown) => -10,
+        Phase::Value(ValueAction::Set(value)) => { return nearest(r, origin, value); },
+        Phase::Value(ValueAction::Increment) => 1,
+        Phase::Value(ValueAction::Decrement) => -1,
+        _ => { return Option::None; },
+    };
+    propose(r, math::advance_steps(stops(r, origin), r.current as i64, count))
+}

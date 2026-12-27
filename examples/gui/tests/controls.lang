@@ -1,0 +1,67 @@
+import view;
+import view/qt as qt;
+import view/qt/driver as driver;
+import ../controls as demo;
+import /string as str;
+import /unwrap;
+
+fn advance(step: &mut i64, m: &demo::Model, input: platform::Input) -> void {
+    if (input.kind == 21) { abort(); }
+    if (input.kind != 16) { return; }
+    if (*step == 0 && driver::has_label("Trip planner")) {
+        if (!driver::capture("choices.png") || !driver::click("Destination, North Beach")) { abort(); }
+    } else if (*step == 1 && (*m).popup == 2 && driver::editor("", false)) {
+        if (!driver::commit("pine")) { abort(); }
+    } else if (*step == 2 && driver::editor("pine", false)) {
+        if (!driver::capture("search.png") || !driver::key(2, 0)) { abort(); }
+    } else if (*step == 3 && (*m).place == 2 && driver::has_button("Destination, Pine Valley")) {
+        if (!driver::click("Values")) { abort(); }
+    } else if (*step == 4 && (*m).tab == 2 && driver::has_label("Linked values")) {
+        if (driver::slider_value("Level slider").unwrap() != 65.0 ||
+            !driver::capture("values.png") || !driver::click("Calendar")) { abort(); }
+    } else if (*step == 5 && (*m).tab == 3 && driver::has_label("February 2028")) {
+        if (!driver::click("2028-02-12")) { abort(); }
+    } else if (*step == 6 && (*m).day.day == 12 && driver::has_button("Departure date, 2028-02-12")) {
+        if (!driver::capture("calendar.png") || !driver::click("Records")) { abort(); }
+    } else if (*step == 7 && (*m).tab == 4 && driver::has_button("Sort by km")) {
+        if (!driver::click("Sort by km")) { abort(); }
+    } else if (*step == 8 && driver::has_button("Sorted ascending by km")) {
+        if (!driver::capture("records.png") || !driver::click("Dark mode")) { abort(); }
+    } else if (*step == 9 && (*m).dark) {
+        if (!driver::click("Colors")) { abort(); }
+    } else if (*step == 10 && (*m).tab == 5 && driver::has_label("Preview")) {
+        if (!driver::capture("colors.png") || !driver::click("Inputs")) { abort(); }
+    } else if (*step == 11 && (*m).tab == 6 && driver::has_label("Masked input")) {
+        if (!driver::click("Examples")) { abort(); }
+    } else if (*step == 12 && driver::has_button("Six digits")) {
+        if (!driver::capture("presets.png") || !driver::click("Six digits")) { abort(); }
+    } else if (*step == 13 && (*m).popup == 0 && str::byte_len(&(*m).entry) == 6
+        && driver::has_button("Expand Editing tips")) {
+        if (!driver::click("Expand Editing tips")) { abort(); }
+    } else if (*step == 14 && (*m).help && driver::has_button("Collapse Editing tips")) {
+        if (!driver::capture("inputs.png") || !driver::click("Reset")) { abort(); }
+    } else if (*step == 15 && driver::has_button("Reset all")) {
+        if (!driver::capture("reset.png") || !driver::activate("Reset all")) { abort(); }
+    } else if (*step == 16 && (*m).tab == 1 && driver::has_button("Destination, North Beach")) {
+        if (!driver::click("Changes saved for this session")) { abort(); }
+    } else if (*step == 17 && !(*m).notice && !driver::has_button("Changes saved for this session")) {
+        if (!driver::resize(450, 542)) { abort(); }
+    } else if (*step == 18 && !driver::has_label("Map layers")) {
+        if (!driver::capture("compact.png") || !driver::wheel(100.0, 212.0, 480)) { abort(); }
+    } else if (*step == 19 && driver::has_label("Selected layers")) {
+        if (!driver::capture("layers.png") || !driver::click("Landmarks")) { abort(); }
+    } else if (*step == 20 && len(&(*m).layers[..]) == 3) {
+        if (!driver::close()) { abort(); }
+    } else { return; }
+    *step += 1;
+}
+
+fn main() -> void {
+    let b = qt::backend();
+    let final = application(demo::boot, demo::update, demo::screen).title("Gallery test").size(860, 620)
+        .on_event(|m, e| with (step = 0) {
+            advance(&mut step, m, (*e).input);
+            Option::None
+        }).run_model(&b).unwrap();
+    if (final.dark || final.tab != 1 || final.revision != 1 || final.notice || final.confirm || len(&final.layers[..]) != 3) { abort(); }
+}

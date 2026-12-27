@@ -13,6 +13,8 @@ that runs without Qt.
 
 | Project | What to try |
 | --- | --- |
+| [Control gallery](gui/README.md#explore-the-control-gallery) | Filter destinations, edit a date, sort records, mix colors or try masked input. |
+| [Icon gallery](gui/README.md#try-the-icon-gallery) | Try 35 vector symbols and compare custom SVG artwork in both themes. |
 | [Swatches, Counter, Scoreboard and Reading Room](gui/README.md) | Reorder colors, share a score between windows or adjust reading preferences with form controls. |
 | [Fieldnotes and Frost](gui_carousel/README.md) | Swipe between landscape prints or compare custom filters and masks. |
 | [Station archive](gui_lists/README.md) | Jump to a row in a table of 100,000 readings. |

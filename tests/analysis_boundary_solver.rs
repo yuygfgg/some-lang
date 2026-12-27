@@ -882,3 +882,87 @@ fn main() -> void {
         .replace("=> f(),", "=> f() + f(),");
     rejects("take_twice.lang", &twice);
 }
+
+#[test]
+fn calls_on_distinct_read_only_records_share_one_body_analysis() {
+    use some_lang::driver::analyze_main;
+    let source = r#"
+struct Point { x: i64; y: i64; }
+struct Item { origin: Point; }
+fn read(item: &Item) -> i64 { (*item).origin.x + (*item).origin.y }
+fn main() -> void {
+    let @first = Item { origin: Point { x: 2, y: 3 } };
+    let @second = Item { origin: Point { x: 7, y: 11 } };
+    let a = read(&first);
+    first.origin.x = 13;
+    let b = read(&second);
+    second.origin.y = 17;
+    if (a != 5 || b != 18 || read(&first) != 16 || read(&second) != 24) { abort(); }
+}
+"#;
+    let compiled = compile("read_only.lang", source);
+    let id = program::body_id(&compiled, "read");
+    let report = analyze_main(&compiled, &AnalysisLimits::default()).unwrap();
+    let calls = report
+        .analysis
+        .contexts
+        .iter()
+        .filter(|(_, data)| data.key().body == id);
+    assert_eq!(calls.count(), 1);
+    program::run("read_only.lang", source);
+}
+
+#[test]
+fn each_lender_at_one_call_site_has_its_own_return_edge() {
+    use some_lang::driver::analyze_main;
+    let source = r#"
+struct Point { x: i64; }
+fn read(item: &Point) -> i64 { (*item).x }
+fn main() -> void {
+    let @first = Point { x: 2 };
+    let @second = Point { x: 7 };
+    for (i in 0..2) {
+        let p = if (i == 0) { &first } else { &second };
+        let value = read(p);
+        if (value != (if (i == 0) { 2 } else { 7 })) { abort(); }
+    }
+    first.x = 13;
+    second.x = 24;
+}
+"#;
+    let compiled = compile("read_alternative.lang", source);
+    let id = program::body_id(&compiled, "read");
+    let report = analyze_main(&compiled, &AnalysisLimits::default()).unwrap();
+    let mut calls = report
+        .analysis
+        .contexts
+        .iter()
+        .filter(|(_, data)| data.key().body == id);
+    let (_, read) = calls.next().unwrap();
+    assert!(calls.next().is_none());
+    assert_eq!(read.waiters.len(), 2);
+    program::run("read_alternative.lang", source);
+}
+
+#[test]
+fn a_shared_record_read_keeps_the_callers_other_loans_and_returned_fields() {
+    let source = r#"
+struct Item { value: i64; }
+fn read(item: &Item) -> i64 { (*item).value }
+fn borrow(item: &Item) -> &i64 { &(*item).value }
+fn main() -> void {
+    let @x = Item { value: 1 };
+    let @y = Item { value: 2 };
+    let first = borrow(&x);
+    let second = borrow(&y);
+    let _ = read(&x);
+    let _ = read(&y);
+    CHANGE
+    if (*first != 1 || *second != 2) { abort(); }
+}
+"#;
+    program::run("shared_fields.lang", &source.replace("CHANGE", ""));
+    for change in ["x.value = 7;", "y.value = 8;"] {
+        rejects("live_field.lang", &source.replace("CHANGE", change));
+    }
+}

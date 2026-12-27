@@ -127,3 +127,15 @@ extern "C" fn some_qt_test_selection(text: &[u8]) -> bool no_affinity;
 export fn selection(text: &[u8]) -> bool {
     unsafe { some_qt_test_selection(text) }
 }
+
+extern "C" fn some_qt_password_state(count: i32, anchor: i32, cursor: i32) -> bool no_affinity;
+extern "C" fn some_qt_password_clipboard() -> bool no_affinity;
+extern "C" fn some_qt_password_replace(select: bool) -> bool no_affinity;
+
+export fn password_state(count: i32, anchor: i32, cursor: i32) -> bool {
+    unsafe { some_qt_password_state(count, anchor, cursor) }
+}
+
+export fn password_clipboard() -> bool { unsafe { some_qt_password_clipboard() } }
+
+export fn password_replace(select: bool) -> bool { unsafe { some_qt_password_replace(select) } }

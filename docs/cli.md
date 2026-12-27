@@ -447,8 +447,10 @@ An abort skips destructors and preserves output already written.
 See [how to read a diagnostic](../skills/some-lang/references/13-projects.md#134-locating-errors-from-diagnostics)
 to trace a failure to its source.
 
-`R002` reports an analysis limit. The default budgets include 64 million
-stored facts, 512 million fact visits and 4 million work items per analysis.
+`R002` reports an analysis limit. The default budgets include 96 million
+stored facts, 768 million fact visits and 4 million work items per analysis.
+The solver counts a compressed run once in storage. It counts each fact
+that a transfer reads toward the visit limit.
 
 `R004` reports an execution limit. Both interpreters allow 500,000
 instructions per run by default. Check for an unintended loop before

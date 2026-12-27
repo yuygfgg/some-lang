@@ -485,6 +485,75 @@ void testBidi(Renderer &renderer) {
     }
 }
 
+void testSvg(Renderer &renderer) {
+    Frame f;
+    const QByteArray source = R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="3 4 20 10">
+        <path d="M3 4h10v10H3z" fill="currentColor"/>
+        <rect x="13" y="4" width="10" height="10" fill="#0000ff"/>
+    </svg>)";
+    f.bytes = "prefix" + source + "suffix";
+    auto art = command(27, {0, 0, 48, 48}, red);
+    art.offset = 6;
+    art.length = source.size();
+    art.resource = 47;
+    f.commands = {art};
+    const QSize size(48, 48);
+    for (double scale : {1.0, 1.5, 2.0}) {
+        const auto result = renderer.render(f, size, scale);
+        check(!result.isNull() && renderer.takeErrors().empty(), "valid SVG rejected");
+        check(sample(result, 12, 6) == 0 && sample(result, 12, 42) == 0, "SVG lost its aspect ratio");
+        check(sample(result, 12, 24) == red && sample(result, 36, 24) == blue, "SVG colors");
+    }
+    f.commands[0].color = 0x80ff0000;
+    const auto translucent = renderer.render(f, size, 1);
+    check(translucent.pixel(12, 24) == 0x80800000 && translucent.pixel(36, 24) == blue,
+          "currentColor alpha affected a literal fill");
+    f.commands[0].color = white;
+    check(renderer.render(f, size, 1).pixel(12, 24) == white, "SVG reused an earlier theme");
+    f.bytes = "prefix" + QByteArray(source).replace("#0000ff", "#ff0000");
+    check(renderer.render(f, size, 1).pixel(36, 24) == red, "SVG reused an earlier source");
+
+    QTemporaryDir dir;
+    QFile file(dir.filePath("picture.svg"));
+    check(file.open(QIODevice::WriteOnly) && file.write(source) == source.size(), "SVG fixture");
+    file.close();
+    f.bytes = file.fileName().toUtf8();
+    f.commands[0].offset = 0;
+    f.commands[0].length = f.bytes.size();
+    f.commands[0].flags = 1;
+    check(renderer.render(f, size, 1).pixel(36, 24) == blue, "SVG file failed");
+    check(file.remove(), "SVG fixture cleanup");
+    check(renderer.render(f, size, 1).pixel(36, 24) == blue, "SVG cache lost the loaded file");
+    renderer.clearCache();
+    check(renderer.render(f, size, 1).pixel(36, 24) == 0, "missing SVG file reused old data");
+    check(renderer.takeErrors().size() == 1, "missing SVG error");
+    f.commands[0].flags = 0;
+    for (const char *bad : {"<svg>", "<html/>", "<svg><image href='external.png'/></svg>",
+                            "<svg><use href='other.svg#symbol'/></svg>", "<svg><animate/></svg>"}) {
+        f.bytes = bad;
+        f.commands[0].length = f.bytes.size();
+        auto result = renderer.render(f, size, 1);
+        auto errors = renderer.takeErrors();
+        check(!result.isNull() && errors.size() == 1 && errors[0].resource == 47, "invalid SVG error");
+        f.commands[0].color ^= 0x00ffffff;
+        renderer.render(f, size, 1);
+        check(renderer.takeErrors().empty(), "repeated SVG error");
+    }
+    f.commands[0].flags = 2;
+    check(renderer.render(f, size, 1).isNull(), "invalid SVG source flags accepted");
+    f.commands[0].flags = 0;
+    f.commands[0].length = size_t(-1);
+    check(renderer.render(f, size, 1).isNull(), "invalid SVG byte range accepted");
+    f.bytes = QByteArray(1, char(0xff));
+    for (int op : {3, 11, 27}) {
+        auto bad = command(op, {0, 0, 24, 24}, red, 0, 12);
+        bad.length = 1;
+        f.commands = {command(4, {0, 0, 24, 24}), bad, command(5)};
+        check(renderer.render(f, size, 1).isNull(), "invalid scene UTF-8 accepted");
+    }
+    renderer.clearCache();
+}
+
 void testResources(Renderer &renderer) {
     QTemporaryDir dir;
     check(dir.isValid(), "cannot create image directory");
@@ -614,6 +683,17 @@ void testVectors(Renderer &renderer, const Frame &frame, qreal scale, const Filt
           "a rotated curve lost its midpoint");
     check(sample(image, 82, 10) == blue, "the transform escaped its scope");
 
+    const auto left = sample(image, 10, 70);
+    const auto middle = sample(image, 28, 70);
+    const auto right = sample(image, 46, 70);
+    check(std::abs(qRed(left) - 191) <= 6 && qBlue(left) == 0 && qGreen(middle) >= 249 &&
+              std::abs(qBlue(right) - 191) <= 6 && qRed(right) == 0,
+          "horizontal gradient lost a color stop");
+    const auto fade = sample(image, 84, 48);
+    check(qBlue(fade) == 255 && std::abs(qRed(fade) - 127) <= 4 && qRed(fade) == qGreen(fade) &&
+              qRed(sample(image, 84, 28)) > qRed(sample(image, 84, 68)),
+          "vertical gradient changed premultiplied alpha or direction");
+
     // A mapped backdrop must read the same window pixels and use the
     // same temporary budget as a mask supplied in window coordinates.
     Frame base = fx.frame;
@@ -667,7 +747,7 @@ void testInvalidFilters(Renderer &renderer) {
 void testInvalid(Renderer &renderer) {
     const QSize size(16, 16);
     Frame f;
-    for (int op : {0, 4, 5, 8, 9, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 1000}) {
+    for (int op : {0, 4, 5, 8, 9, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 1000}) {
         f.commands = {command(op)};
         check(renderer.render(f, size, 1).isNull(), "unsupported or unbalanced stream accepted");
     }
@@ -689,6 +769,17 @@ void testInvalid(Renderer &renderer) {
     check(renderer.render(f, size, 1).isNull(), "nonfinite curve endpoint accepted");
     f.commands[0].length = size_t(-1);
     check(renderer.render(f, size, 1).isNull(), "overflowing segment count accepted");
+    auto gradient = command(25, {0, 0, 16, 16});
+    gradient.length = 1;
+    f.commands = {gradient, command(26, {}, red)};
+    check(renderer.render(f, size, 1).isNull(), "single color stop accepted");
+    f.commands[0].length = 2;
+    check(renderer.render(f, size, 1).isNull(), "truncated gradient accepted");
+    f.commands.push_back(command(1));
+    check(renderer.render(f, size, 1).isNull(), "drawing command inside a gradient accepted");
+    f.commands.back() = command(26, {}, blue);
+    f.commands[0].flags = 2;
+    check(renderer.render(f, size, 1).isNull(), "invalid gradient direction accepted");
     f.commands = {command(3, {0, 0, 10, 10}, white, 0, 10)};
     f.commands[0].offset = size_t(-1);
     check(renderer.render(f, size, 1).isNull(), "invalid byte range accepted");
@@ -738,6 +829,7 @@ bool verify_pixels(const Draw *fill, const TextRequest *text, Metrics *output,
         testWrapping(renderer);
         testFixedPitch(renderer);
         testBidi(renderer);
+        testSvg(renderer);
         testResources(renderer);
         testStorage(renderer, fx);
         testInvalidFilters(renderer);

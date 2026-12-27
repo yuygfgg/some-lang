@@ -1,6 +1,6 @@
 # Qt desktop backend
 
-Use Qt 6 Core and Gui to host a [view](../) application in one or more desktop windows.
+Use Qt 6 to host a [view](../) application in one or more desktop windows.
 Import the backend with `import view/qt as qt;`. Pass `qt::backend()` to the
 application runner. The runner owns the UI task and starts the Qt event loop on
 the process entry thread.
@@ -10,7 +10,7 @@ the process entry thread.
 | Topic | Reference |
 | --- | --- |
 | Window ownership | [`Qt`](#qt) · [`backend`](#backend) |
-| Integration | [Dependencies](#dependencies) · [Event loop](#event-loop) · [Scene submission](#scene-submission) |
+| Integration | [Dependencies](#dependencies) · [Event loop](#event-loop) · [Scene submission](#scene-submission) · [Static SVG](#static-svg) |
 | Platform services | [Text and input](#text-and-input) · [Accessibility](#accessibility) · [File drops](#accept_file_drops) · [File dialogs](dialogs/README.md) |
 | Verification | [Window tests](tests/README.md) · [Raster tests](renderer_tests/) |
 
@@ -20,7 +20,7 @@ swipe gestures and automatic page changes.
 
 ## Dependencies
 
-Install Qt 6.5 or later with the development files for Core and Gui.
+Install Qt 6.5 or later with the development files for Core, Gui and Svg.
 Make the Qt installation visible to CMake. Install the platform plugin for
 the target desktop. Cocoa hosts the window on macOS. On Linux use the Wayland
 or XCB plugin for the current session.
@@ -224,6 +224,27 @@ the window becomes exposed. Positive delays use a separate one-shot timer in
 milliseconds. The earliest deadline wins. New video frames can repaint the
 current scene without rebuilding the controls.
 
+## Static SVG
+
+The backend bundles the [icon files](../controls/icons/) as Qt resources
+under `:/view/icons/`. Qt Svg parses the original SVG documents at run time.
+The renderer draws built-in icons,
+[`svg`](../builders.md#svg) and [`svg_file`](../builders.md#svg_file)
+directly into the active painter. Resizing preserves the aspect ratio
+of the SVG view box. A theme change updates `currentColor`. An explicit
+root `color` takes precedence. Literal colors keep their own values.
+
+Use trusted, self-contained assets with a nonempty view box. Use paths,
+geometric shapes, groups and local references. The loader rejects
+document type declarations, external links, embedded images, scripts
+and animation elements. Qt Svg determines which drawing features render.
+
+The cache key includes the source, its kind, the resource ID and the
+foreground color. Change the view key to reload an edited local file.
+An unreadable file or rejected document produces [resource error 21](../platform/README.md#event-codes).
+The renderer skips that graphic and keeps the other draws. It reports a
+continuous failure once for the same source and resource ID.
+
 ## Text and input
 
 The pointer changes to an I-beam over an enabled text field. Right and
@@ -256,6 +277,14 @@ accepts Copy and Select All. Multiline fields convert CRLF, CR, LF,
 U+0085, U+2028 and U+2029 to LF on paste and input method commits.
 Single-line fields remove these separators. If no text remains, paste
 keeps the selection.
+
+For [secure fields](../builders.md#secure), the window disables Copy
+and Cut in the keyboard handler and the macOS Edit menu. Qt reports
+`passwordEdit` to accessibility clients. The window sets the
+[input method hints](https://doc.qt.io/qt-6/qt.html#InputMethodHint-enum)
+for hidden, sensitive text and requests no predictions or automatic
+capitalization. Surrounding text, selected text and character queries
+use the displayed bullets.
 
 On macOS, the Cocoa backend reads the system Reduce Motion preference
 at startup. A change to the accessibility display options sends an

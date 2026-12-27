@@ -327,6 +327,42 @@ fn return_cleanup_orders_a_holder_before_its_lender() {
 }
 
 #[test]
+fn cleanup_keeps_reverse_ties_and_orders_all_local_holders_before_the_lender() {
+    assert_runs(
+        "cleanup_shared_readers.lang",
+        r#"
+        import /fmt/raw as out;
+
+        struct Source { id: i64; }
+        drop(item: &mut Source) { out::write_i64((*item).id); }
+
+        struct Reader { from: &Source; extra: i64; }
+        drop(r: &mut Reader) { out::write_i64((*(*r).from).id + (*r).extra); }
+
+        fn examine(data: &[i64]) -> void {
+            // This nested scope emits a single cleanup set. The caller's
+            // slice stays live outside the set.
+            {
+                let @first: Reader;
+                let @second: Reader;
+                let source = Source { id: data[0] };
+                let independent = Source { id: data[1] };
+                let shared = &source;
+                first = Reader { from: shared, extra: 2 };
+                second = Reader { from: shared, extra: 3 };
+            }
+        }
+
+        fn main() -> void {
+            let values = [4, 5];
+            examine(&values[..]);
+        }
+        "#,
+        b"5764",
+    );
+}
+
+#[test]
 fn unannotated_void_if_and_match_bindings_are_accepted() {
     assert_runs(
         "void_if_unannot.lang",

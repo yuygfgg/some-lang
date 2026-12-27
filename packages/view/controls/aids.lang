@@ -1,0 +1,134 @@
+import view;
+import /bytes as bytes;
+import /string as str;
+import ./choices as choices;
+import ./icons as icons;
+import ./themes as themes;
+export import ./tones;
+
+export enum SearchEvent { Input(str::String), Clear, Submit }
+
+fn action_name(verb: &[u8], label: &[u8]) -> Array<u8> {
+    let @result = bytes::copy(verb);
+    if (len(label) != 0) {
+        bytes::append(&mut result, " ");
+        bytes::append(&mut result, label);
+    }
+    move result
+}
+
+fn close_button<M>(verb: &[u8], label: &[u8], message: M) -> View<M> {
+    let name = action_name(verb, label);
+    let icon: View<M> = icons::icon(icons::Icon::Close).width(12).height(12).into_view();
+    button(move icon).label(&name[..]).on_press(move message).style(themes::quiet)
+        .width(24).height(24).padding(4).into_view()
+}
+
+export fn search_input(label: &[u8], value: &[u8], focus: Option<i64>) -> View<SearchEvent> {
+    let @field = text_input(label, value)
+        .on_input(|text| SearchEvent::Input(move text)).on_submit(SearchEvent::Submit)
+        .padding(layout::Edges { left: 36.0, top: 9.0, right: 36.0, bottom: 9.0 })
+        .height(layout::Length::Fill);
+    match (focus) {
+        Option::Some(ticket) => { field = (move field).request_focus(ticket); },
+        _ => {},
+    }
+    // The icon and spacer pass clicks to the editor. Only the clear button
+    // takes input from the foreground layer.
+    let @marks: Array<View<SearchEvent>> = [
+        icons::icon(icons::Icon::Search).width(16).height(16).into_view(),
+        stack([]).width(layout::Length::Fill).into_view(),
+    ];
+    if (len(value) != 0) { push(&mut marks, close_button("Clear", label, SearchEvent::Clear)); }
+    let overlay = row(move marks).width(layout::Length::Fill).height(layout::Length::Fill)
+        .padding(layout::Edges { left: 12.0, top: 0.0, right: 6.0, bottom: 0.0 })
+        .align_y(layout::Align::Center).spacing(0).style(|t| paint().color((*t).secondary)).into_view();
+    stack([(move field).into_view(), move overlay]).width(layout::Length::Fill).into_view()
+}
+
+export fn chip<M>(label: &[u8], remove: M) -> Layout<M> {
+    let caption: View<M> = text(label).size(13).decorative().into_view();
+    row([move caption, close_button("Remove", label, move remove)])
+        .align_y(layout::Align::Center).spacing(6)
+        .padding(layout::Edges { left: 12.0, top: 3.0, right: 4.0, bottom: 3.0 })
+        .style(|t| paint().background(tint(t, Tone::Accent)).color((*t).foreground).radius(15))
+}
+
+fn badge_content<M>(label: &[u8], tone: Tone, icon: Option<Label>) -> Layout<M> {
+    let @items = array::<View<M>>();
+    match (move icon) {
+        Option::Some(mark) => push(&mut items, (move mark).decorative().into_view()),
+        _ => {},
+    }
+    push(&mut items, text(label).size(13).bold().into_view());
+    row(move items).align_y(layout::Align::Center).spacing(5).padding([4, 9])
+        .style(|t| paint().background(tint(t, tone)).color(ink(t, tone)).radius(12))
+}
+
+export fn badge<M>(label: &[u8], tone: Tone) -> Layout<M> {
+    let icon = match (tone) {
+        Tone::Success => Option::Some(icons::icon(icons::Icon::Check)),
+        Tone::Warning => Option::Some(text("!").size(13).bold()),
+        Tone::Error => Option::Some(icons::icon(icons::Icon::Close)),
+        _ => Option::None,
+    };
+    badge_content(label, tone, move icon)
+}
+
+export fn icon_badge<M>(label: &[u8], tone: Tone, icon: Label) -> Layout<M> {
+    badge_content(label, tone, Option::Some(move icon))
+}
+
+fn section<M>(label: &[u8], toggle: Option<M>, body: Option<View<M>>) -> Layout<M> {
+    let (verb, icon) = match (&body) {
+        Option::Some(_) => ("Collapse", icons::Icon::Down),
+        _ => ("Expand", icons::Icon::Right),
+    };
+    let name = action_name(verb, label);
+    let mark: View<M> = icons::icon(icon).into_view();
+    let content = row([
+        move mark,
+        text(label).decorative().wrap().width(layout::Length::Fill).into_view(),
+    ]).spacing(9).align_y(layout::Align::Center).width(layout::Length::Fill).into_view();
+    let @header = button(move content).label(&name[..]).width(layout::Length::Fill)
+        .padding([10, 12]).style(|t, status| {
+            let color = match (status) {
+                ButtonStatus::Disabled => (*t).muted,
+                _ => (*t).foreground,
+            };
+            themes::quiet(t, status).color(color).shadow(0, 0.0, 0.0, 0.0)
+        });
+    match (move toggle) {
+        Option::Some(message) => { header = (move header).on_press(move message); },
+        _ => {},
+    }
+    let @items = [(move header).into_view()];
+    match (move body) {
+        Option::Some(view) => {
+            let inset = layout::Edges { left: 35.0, top: 4.0, right: 12.0, bottom: 12.0 };
+            push(&mut items, container(move view).padding(inset).width(layout::Length::Fill).into_view());
+        },
+        _ => {},
+    }
+    column(move items).width(layout::Length::Fill).spacing(0).style(|t| themes::card(t).radius(10))
+}
+
+export fn disclosure<M>(label: &[u8], expanded: bool, toggle: M, body: View<M>) -> Layout<M> {
+    let content = if (expanded) { Option::Some(move body) } else { Option::None };
+    section(label, Option::Some(move toggle), move content)
+}
+
+export fn accordion<M>(items: &[choices::Choice], expanded: Option<i64>,
+    @on_toggle: fn(Option<i64>) -> M, @body: fn(i64) -> View<M>) -> Layout<M> {
+    let @sections = array::<View<M>>();
+    for (item in items) {
+        let id = (*item).id;
+        let active = (*item).enabled && match (expanded) { Option::Some(key) => key == id, _ => false, };
+        let target = if (active) { Option::None } else { Option::Some(id) };
+        let toggle = if ((*item).enabled) { Option::Some(on_toggle(target)) } else { Option::None };
+        let content = if (active) { Option::Some(body(id)) } else { Option::None };
+        let group = section(str::as_bytes(&(*item).label), move toggle, move content);
+        push(&mut sections, (move group).key(id).into_view());
+    }
+    column(move sections).spacing(6).width(layout::Length::Fill).navigation(layout::Navigation::Vertical)
+}

@@ -11,12 +11,12 @@ for a named owner. Creating a description does not open a window.
 | --- | --- |
 | Compose | [`View`](#view-struct) · [`.into_view`](#conversion) · [`.map`](#map) · [`.key`](#key) · [`.request_focus`](#request_focus) |
 | Groups | [`Layout`](#layout-struct) · [`row`](#row) · [`column`](#column) · [`stack`](#stack) · [`fragment`](#fragment) · [`container`](#container) · [`custom_layout`](custom_layout.md#custom_layout) |
-| Position children | [`.spacing`](#spacing) · [`.align_x`](#align_x) · [`.align_y`](#align_y) · [`.block_input`](#block_input) |
+| Position children | [`.spacing`](#spacing) · [`.align_x`](#align_x) · [`.align_y`](#align_y) · [`.navigation`](#layout_navigation) · [`.block_input`](#block_input) |
 | Scroll | [`Scroll`](#scroll-struct) · [`scrollable`](#scrollable) · [`.horizontal`](#horizontal) · [`.both_axes`](#both_axes) · [`.offset_x`](#offset_x) · [`.offset_y`](#offset_y) · [`.on_scroll`](#on_scroll) · [`.on_scroll_xy`](#on_scroll_xy) · [`.style`](#scroll_style) |
-| Content | [`Label`](#label-struct) · [`text`](#text) · [`text_owned`](#text_owned) · [`.decorative`](#decorative) · [`image`](#image) · [`video_surface`](#video_surface) · [`canvas`](#canvas) |
+| Content | [`Label`](#label-struct) · [`text`](#text) · [`text_owned`](#text_owned) · [`.decorative`](#decorative) · [`image`](#image) · [`svg`](#svg) · [`svg_file`](#svg_file) · [`video_surface`](#video_surface) · [`canvas`](#canvas) |
 | Text layout | [`.size`](#size) · [`.bold`](#bold) · [`.wrap`](#wrap) |
 | Buttons | [`Button`](#button-struct) · [`button`](#button) · [`.label`](#label_button) · [`CheckRole`](#checkrole) · [`.checkable`](#checkable) · [`.on_press`](#on_press) · [`.style`](#button_style) |
-| Editing | [`Field`](#field-struct) · [`text_input`](#text_input) · [`.on_input`](#on_input) · [`.on_submit`](#on_submit) |
+| Editing | [`Field`](#field-struct) · [`text_input`](#text_input) · [`.secure`](#secure) · [`.on_input`](#on_input) · [`.on_submit`](#on_submit) |
 | Documents | [`TextEditor`](#texteditor-struct) · [`text_editor`](#text_editor) · [`.on_edit`](#on_edit) · [`.size`](#editor_size) · [`.word_wrap`](#editor_wrap) · [`.read_only`](#read_only) · [`.accept_tab`](#accept_tab) · [Document operations](document.md) |
 | Custom controls | [`Custom`](#custom-struct) · [`custom`](#custom) · [`.children`](custom_layout.md#custom_children) · [`Role`](#role) · [`.role`](#custom_role) · [`.range`](#custom_range) · [`.regions`](#custom_regions) · [`.on_event`](#custom_event) |
 | Geometry | [`.width`](#width) · [`.height`](#height) · [`.padding`](#padding) · [`.constraints`](#constraints) · [`.flex`](#flex) |
@@ -24,7 +24,7 @@ for a named owner. Creating a description does not open a window.
 | Appearance | [`.theme`](#local_theme) · [Layout `.style`](#layout_style) · [`.fill`](#fill) · [`.foreground`](#foreground) · [`.rounded`](#rounded) · [`.clip`](#clip) |
 | Effects | [`.opacity`](#opacity) · [`.mask`](#mask) · [`.filter`](#filter) · [`.backdrop_filter`](#backdrop_filter) · [`.blur`](#blur) · [`.backdrop_blur`](#backdrop_blur) |
 | Pages | [`carousel`](#carousel) · [`selected_carousel`](#selected_carousel) · [`CarouselOptions`](#carouseloptions-struct) · [`CarouselProps`](#carouselprops-struct) · [`carousel_options`](#carousel_options) · [`.interval_ms`](#interval_ms) · [`Transition`](#transition-enum) · [`.transition`](#transition) |
-| Overlays | [`Popover`](#popover-struct) · [`popover`](#popover) · [`.anchor_region`](#anchor_region) · [`.on_dismiss`](#on_dismiss) · [`dialog`](#dialog) |
+| Overlays | [`Popover`](#popover-struct) · [`popover`](#popover) · [`.match_width`](#match_width) · [`.anchor_region`](#anchor_region) · [`.on_dismiss`](#on_dismiss) · [`dialog`](#dialog) · [`tooltip`](#tooltip) |
 | Generic code | [`Builder`](#builder) · [`configure`](#configure) · [`Dimension`](#dimension-interface) · [`dimension`](#dimension) · [`Padding`](#padding-interface) · [`edges`](#edges) |
 | Description records | [`Kind`](#kind) · [`Settings`](#settings) · [`Rule`](#rule) · [`Description`](#description) |
 
@@ -314,6 +314,46 @@ group aligned on its main axis, or a stack with vertical placement.
 Use [`layout::Align::Baseline`](layout.md#align) on a row to align
 the first lines of text labels, button captions and input fields.
 
+### `layout_navigation`
+
+Move keyboard focus among controls inside a layout.
+
+`fn layout_navigation<M>(@v: Layout<M>, mode: layout::Navigation) -> Layout<M> = .navigation`
+
+**Args**
+- `v` — Owned layout.
+- `mode` — [Navigation mode](layout.md#navigation). The default is `None`.
+
+**Returns** — A layout that handles the selected arrow keys on its buttons.
+Home and End move to the first and last reachable controls. The nearest
+group for the key handles it. Movement stops at a boundary. Navigation
+skips disabled controls and reveals offscreen targets in scroll ports.
+Tab and Shift+Tab keep the ordinary focus order.
+
+Enter and Space activate the focused button. Single-line fields can pass
+Up and Down to the group outside input method composition. Modified keys,
+document editors and custom widgets keep their own input handling.
+
+**Example — move focus before activation**
+
+```some-lang
+import view;
+import /fmt/raw as out;
+
+fn main() -> void {
+    let bar = row([
+        button("List").on_press(1).into_view(),
+        button("Grid").on_press(2).into_view(),
+    ]).navigation(layout::Navigation::Horizontal).into_view();
+    out::write_i64(len(&bar.bindings[..]) as i64);
+    out::write_bytes("\n");
+}
+```
+
+```output
+2
+```
+
 ### `block_input`
 
 Intercept pointer presses on otherwise empty parts of a layout.
@@ -599,6 +639,83 @@ and preserves its aspect ratio.
 **Failure** — Qt skips an unreadable image and reports
 [resource error 21](platform/README.md#event-codes).
 
+### `svg`
+
+Display a static SVG document from memory.
+
+`fn svg(source: &[u8]) -> Label`
+
+**Args**
+- `source` — A complete, self-contained UTF-8 SVG document. The label
+  copies the bytes. Use `currentColor` in a fill or stroke to inherit
+  the foreground color from the view.
+
+**Returns** — A passive 20 by 20 label. Set `.width(n)` and `.height(n)`
+to change the size. The renderer centers the SVG view box and preserves
+its aspect ratio. Use an [icon button](controls/icons.md#icon_button) to
+supply an accessible name and a press action.
+
+**Failure** — The [Qt backend](qt/README.md#static-svg) reports
+[resource error 21](platform/README.md#event-codes) if it cannot load the
+drawing. The rest of the frame stays visible.
+
+**Example — use the button color for an SVG outline**
+
+```some-lang
+import view;
+import view/controls/icons as c;
+import /fmt as fmt;
+
+fn main() -> void {
+    let arrow = svg(r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M12 3V15M6 9L12 15L18 9M3 16V21H21V16"/>
+    </svg>"#);
+    let save = c::button_with_icon("Download", move arrow).on_press(1).into_view();
+    @(fmt::println) { len(&save.bindings[..]) };
+}
+```
+
+```output
+1
+```
+
+### `svg_file`
+
+Display a static SVG from a local file.
+
+`fn svg_file(path: &[u8]) -> Label`
+
+**Args**
+- `path` — UTF-8 file path to copy. Qt resolves a relative path from
+  the working directory when the renderer first needs the drawing.
+
+**Returns** — A label with the same sizing and color rules as [`svg`](#svg).
+If the file contents change at the same path, change the label's
+[`.key(...)`](#key) to request a fresh load.
+
+**Failure** — An unreadable file or invalid document produces the same
+resource event as [`svg`](#svg).
+
+**Example — describe a file-backed button**
+
+Building the button copies the path. Only a rendering backend opens the file.
+
+```some-lang
+import view;
+import view/controls/icons as c;
+import /fmt as fmt;
+
+fn main() -> void {
+    let settings = c::icon_button("Settings", svg_file("icons/settings.svg"))
+        .on_press(1).into_view();
+    @(fmt::println) { len(&settings.bindings[..]) };
+}
+```
+
+```output
+1
+```
+
 ### `video_surface`
 
 Show the current frame of a media stream.
@@ -799,6 +916,60 @@ Describe the editor from the current model value.
 **Returns** — A field with copies of both slices. It fills the available
 width, requests at least 72 units and clips the text. It remains disabled
 until [`.on_input`](#on_input) supplies a handler.
+
+### `secure`
+
+Mask a single-line field for password entry.
+
+`fn secure<M>(@field: Field<M>) -> Field<M> = .secure`
+
+**Args**
+- `field` — Field to consume. Use a public placeholder such as `"Password"`.
+
+**Returns** — The field with its value and preedit masked. Each
+[extended grapheme cluster](https://www.unicode.org/reports/tr29/tr29-45.html#Grapheme_Cluster_Boundary_Rules)
+occupies one bullet (U+2022). The renderer, text measurement and
+accessibility snapshot receive the masked text. The caret, selection
+and deletion operate on whole clusters. Qt disables Copy and Cut.
+Paste and [submission](#on_submit) remain available.
+
+Calling `.secure()` again keeps the same mask. Switching between secure
+and ordinary fields creates a new mounted identity. This clears focus,
+the selection and preedit. Use [`.request_focus(...)`](#request_focus)
+when the replacement should take focus.
+
+The mask reveals the cluster count. The application model, field storage,
+incoming input events and [`.on_input(...)`](#on_input) still contain
+the original text. Avoid logging these values. Masking provides no
+encryption or guarantee of memory erasure.
+
+**Failure** — Invalid UTF-8 in the initial value aborts construction.
+
+**Example — mask two clusters**
+
+The base letter and its combining accent form one cluster. The emoji
+forms the second. The displayed value contains two three-byte bullets.
+See the [editing test](tests/password.lang) and
+[Qt test](../../examples/gui/tests/password.lang).
+
+```some-lang
+import view;
+import /fmt as fmt;
+import /string as str;
+
+enum Msg { Edit(str::String), Submit }
+
+fn main() -> void {
+    let sample: Array<u8> = [101, 0xcc, 0x81, 0xf0, 0x9f, 0x9a, 0x80];
+    let field = text_input("Password", &sample[..]).secure()
+        .on_input(|s| Msg::Edit(move s)).on_submit(Msg::Submit).into_view();
+    @(fmt::println) { len(&field.root.value[..]) };
+}
+```
+
+```output
+6
+```
 
 ### `on_input`
 
@@ -1671,7 +1842,9 @@ Center a modal panel over the window.
 
 **Returns** — A stack that directs input to the panel. Return
 `stack([move body]).into_view()` when the dialog closes to preserve the
-logical parent of the body.
+logical parent of the body. Each modal layer remembers its own opener.
+If a menu and its dialog close together, focus returns to the control
+that opened the dialog when that control still accepts focus.
 
 **Example — Confirm a change**
 
@@ -1691,13 +1864,46 @@ fn main() -> void {
 4
 ```
 
+### `tooltip`
+
+Show a short explanation when the pointer or keyboard focus enters a view.
+
+`fn tooltip<M>(anchor: View<M>, hint: &[u8]) -> View<M> = .tooltip`
+
+**Args**
+- `anchor` — Owned view. A passive label can also show a pointer hint.
+- `hint` — UTF-8 text to copy.
+
+**Returns** — A stack with the anchor and a passive text overlay. The hint
+wraps within 280 logical units and can escape a scroll clip. It follows
+the anchor and stays inside the window. An anchor press, Escape or loss
+of the active pointer or focus hides the hint. The hint adds no tab
+stop and consumes no click. Supply the control's accessible name separately.
+
+**Example — explain a button**
+
+```some-lang
+import view;
+import /fmt/raw as out;
+
+fn main() -> void {
+    let button = button("Reset").on_press(1).into_view().tooltip("Restore defaults");
+    out::write_i64(len(&button.bindings[..]) as i64);
+    out::write_bytes("\n");
+}
+```
+
+```output
+1
+```
+
 ### `Popover` struct
 
 Pair a visible anchor with a popup in the window overlay.
 
-`struct Popover<M> { private anchor: View<M>; private popup: View<M>; private dismiss: Option<M>; private region: Option<i64>; }`
+`struct Popover<M> { private anchor: View<M>; private popup: View<M>; private dismiss: Option<M>; private region: Option<i64>; private match_width: bool; }`
 
-The private fields own the two views, optional dismissal message and region key.
+The private fields own the two views, optional dismissal message, region key and width policy.
 Configure the individual views before constructing the popover.
 
 ### `popover`
@@ -1712,8 +1918,43 @@ Open a popup while retaining its anchor in normal flow.
 
 **Returns** — A popover builder. The popup opens below the anchor when
 space permits. It can move above the anchor and stays within the window.
+If aligning the left edges causes overflow, the popup aligns its right
+edge with the anchor when space permits.
 Use `stack([move anchor])` for the closed state to keep the same logical
 parent and anchor position.
+
+### `match_width`
+
+Fit the popup to its anchor's measured width.
+
+`fn match_width<M>(@v: Popover<M>) -> Popover<M> = .match_width`
+
+**Args**
+- `v` — Open popover with an anchor that occupies a layout box.
+
+**Returns** — A popover that uses the anchor's width up to the window
+width. The content can stretch or shrink before text wrapping. A fixed
+child width or minimum can still cause overflow. The region key affects
+placement only. By default, a popover uses its content's natural width.
+
+**Example — line up a menu with its trigger**
+
+```some-lang
+import view;
+import /fmt/raw as out;
+
+fn main() -> void {
+    let trigger = button("Files").width(180).on_press(1).into_view();
+    let open = button("Open").on_press(2).into_view();
+    let menu = popover(move trigger, move open).match_width().on_dismiss(3).into_view();
+    out::write_i64(len(&menu.bindings[..]) as i64);
+    out::write_bytes("\n");
+}
+```
+
+```output
+3
+```
 
 ### `anchor_region`
 
@@ -1891,18 +2132,19 @@ Identify the node category used for reconciliation.
 ```text
 enum Kind {
     Label, Row, Column, Fragment, Stack, Container, Scroll, Button,
-    Field, Image, Video(u64), Custom, Carousel(CarouselProps), Overlay,
-    Canvas, Editor(i64), Dialog
+    Field, Image, Svg(bool), Video(u64), Custom, Carousel(CarouselProps), Overlay,
+    Canvas, Editor(i64), Dialog, Tooltip
 }
 ```
 
-`Label`, `Image`, `Video` and `Canvas` supply passive content. `Row`, `Column`,
+`Label`, `Image`, `Svg`, `Video` and `Canvas` supply passive content. `Row`, `Column`,
 `Fragment`, `Stack`, `Container` and `Scroll` describe groups. `Button`,
 `Field` and `Custom` can own interaction state. `Carousel` manages the
 selected page. `Overlay` moves a popup to the window overlay pass.
+The `Svg` payload is true for a file and false for inline markup.
 The `Video` payload identifies a media stream. `Editor` mounts a document
 by its buffer ID. `Carousel` carries the [page settings](#carouselprops-struct).
-`Dialog` limits input to a modal subtree.
+`Dialog` limits input to a modal subtree. `Tooltip` displays a passive hint.
 
 ### `Settings`
 
@@ -1950,7 +2192,8 @@ Own the data for one node in preorder.
 ```text
 struct Description {
     kind: Kind; settings: Settings; span: usize;
-    label: Array<u8>; value: Array<u8>; buffer: Option<document::Buffer>;
+    label: Array<u8>; value: Array<u8>; password: Option<Box<masked::Value>>;
+    buffer: Option<document::Buffer>;
     rule: Rule; widget: Option<control::Control>;
     painter: Option<fn(&Drawing, &mut platform::Scene) -> void>;
     layout_rule: Option<fn(&layout::Space, &mut [layout::Child]) -> layout::Size>;
@@ -1962,6 +2205,8 @@ struct Description {
 - `kind`, `settings` — Node category and declarations.
 - `span` — Number of nodes in the subtree including this node.
 - `label`, `value` — Owned label, field value or image path bytes.
+- `password` — Opaque source text and offsets for a [secure field](#secure).
+  Only the masked bytes appear in `value`.
 - `buffer` — Document buffer for a text editor.
 - `rule` — Paint resolver.
 - `widget` — Optional [erased control](core/control.lang) for this build.

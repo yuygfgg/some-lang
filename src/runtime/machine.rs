@@ -1007,6 +1007,10 @@ impl<'a> Machine<'a> {
     }
 
     fn dependency_order(&self, root_cells: &[CellId]) -> Option<Vec<usize>> {
+        // Only dependencies between distinct roots constrain the order.
+        if root_cells.len() < 2 {
+            return Some((0..root_cells.len()).collect());
+        }
         let regions: Vec<_> = root_cells
             .iter()
             .map(|cell| self.storage.cells_in_tree(*cell))
@@ -1024,10 +1028,7 @@ impl<'a> Machine<'a> {
                 holder_roots.entry(holder).or_insert(index);
             }
         }
-        let mut edges: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-        for index in 0..root_cells.len() {
-            edges.entry(index).or_default();
-        }
+        let mut edges = vec![BTreeSet::new(); root_cells.len()];
         for (parent, region) in regions.iter().enumerate() {
             for cell in region {
                 first_root.entry(*cell).or_insert(parent);
@@ -1035,12 +1036,29 @@ impl<'a> Machine<'a> {
                     .get(cell)
                     .filter(|&&child| !regions[child].contains(&root_cells[parent]))
                 {
-                    edges.entry(child).or_default().insert(parent);
+                    edges[child].insert(parent);
                 }
             }
         }
+        // Only local holders can contribute an edge. Intersect from the
+        // smaller side before inspecting a potentially large borrowed tree.
+        let mut holders = Vec::new();
         for (_, loan) in self.loans.iter() {
-            if !loan.is_live() {
+            holders.clear();
+            if loan.holders.len() <= holder_roots.len() {
+                holders.extend(
+                    loan.holders
+                        .iter()
+                        .filter_map(|holder| holder_roots.get(holder).copied()),
+                );
+            } else {
+                holders.extend(
+                    holder_roots.iter().filter_map(|(holder, &root)| {
+                        loan.holders.contains(holder).then_some(root)
+                    }),
+                );
+            }
+            if holders.is_empty() {
                 continue;
             }
             let target_root = loan
@@ -1053,20 +1071,17 @@ impl<'a> Machine<'a> {
             let Some(target_root) = target_root else {
                 continue;
             };
-            for holder in &loan.holders {
-                let Some(&holder_root) = holder_roots.get(holder) else {
-                    continue;
-                };
+            for &holder_root in &holders {
                 if holder_root != target_root {
-                    edges.entry(holder_root).or_default().insert(target_root);
+                    edges[holder_root].insert(target_root);
                 }
             }
         }
 
         let mut indegree = vec![0_usize; root_cells.len()];
-        for targets in edges.values() {
+        for targets in &edges {
             for target in targets {
-                indegree[*target] = indegree[*target].saturating_add(1);
+                indegree[*target] += 1;
             }
         }
         let mut ready: BTreeSet<usize> = indegree
@@ -1075,15 +1090,12 @@ impl<'a> Machine<'a> {
             .filter_map(|(index, degree)| (*degree == 0).then_some(index))
             .collect();
         let mut order = Vec::with_capacity(root_cells.len());
-        while let Some(index) = ready.iter().next_back().copied() {
-            ready.remove(&index);
+        while let Some(index) = ready.pop_last() {
             order.push(index);
-            if let Some(targets) = edges.get(&index) {
-                for target in targets {
-                    indegree[*target] = indegree[*target].saturating_sub(1);
-                    if indegree[*target] == 0 {
-                        ready.insert(*target);
-                    }
+            for &target in &edges[index] {
+                indegree[target] -= 1;
+                if indegree[target] == 0 {
+                    ready.insert(target);
                 }
             }
         }

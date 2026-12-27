@@ -1,0 +1,205 @@
+// Keep selection, expansion and sort order in the model. Stable keys let
+// the mounted buttons keep focus when a row moves or a sibling disappears.
+import view;
+import ./icons as icons;
+import ./themes as themes;
+import /bytes as bytes;
+import /num as num;
+import /unwrap;
+
+fn name(prefix: &[u8], label: &[u8]) -> Array<u8> {
+    let @result = bytes::copy(prefix);
+    bytes::append(&mut result, label);
+    move result
+}
+
+fn matches(id: i64, selected: Option<i64>) -> bool {
+    match (selected) { Option::Some(key) => id == key, _ => false, }
+}
+
+fn choice<M>(body: View<M>, label: &[u8], selected: bool, msg: M) -> Button<M> {
+    button(move body).label(label).checkable(CheckRole::Radio, selected).on_press(move msg)
+        .style(|t, status| {
+            let alpha: u32 = match (status) {
+                ButtonStatus::Hovered => 22,
+                ButtonStatus::Pressed => 42,
+                _ => 0,
+            };
+            let opacity = if (selected) { alpha + 36 } else { alpha };
+            let fill = ((*t).accent & 0xffffff) | (opacity << 24);
+            paint().background(fill).color((*t).foreground).radius(6).shadow(0, 0.0, 0.0, 0.0)
+        })
+}
+
+export struct Crumb { id: i64; label: &[u8]; }
+
+export fn breadcrumbs(path: &[Crumb]) -> Layout<i64> {
+    let @items = array::<View<i64>>();
+    for (i in 0..len(path)) {
+        let part = path[i];
+        if (i > 0) { push(&mut items, icons::icon(icons::Icon::Right).into_view()); }
+        let view = if (i + 1 == len(path)) {
+            text(part.label).bold().into_view()
+        } else {
+            button(part.label).on_press(part.id).style(themes::quiet).into_view()
+        };
+        push(&mut items, (move view).key(part.id).padding([6, 8]).clip());
+    }
+    row(move items).spacing(2).align_y(layout::Align::Center).navigation(layout::Navigation::Horizontal)
+}
+
+fn step_button(page: i64, total: i64, previous: bool) -> View<i64> {
+    let (icon, label, key) = if (previous) { (icons::Icon::Left, "Previous page", -1) }
+        else { (icons::Icon::Right, "Next page", 0) };
+    let action: Button<i64> = button(icons::icon(icon).into_view()).key(key).label(label).style(themes::quiet)
+        .padding(0).width(32).height(32);
+    if (previous && page > 1) { (move action).on_press(page - 1).into_view() }
+    else if (!previous && page < total) { (move action).on_press(page + 1).into_view() }
+    else { (move action).into_view() }
+}
+
+fn number(page: i64, current: i64) -> View<i64> {
+    let digits = num::format_radix(page, 10).unwrap();
+    let label = name("Page ", &digits[..]);
+    let action = button(text(&digits[..]).decorative().into_view()).label(&label[..])
+        .checkable(CheckRole::Radio, page == current).key(page).on_press(page)
+        .constraints(32.0, 32.0, -1.0, -1.0).padding([5, 8]).clip();
+    if (page == current) { (move action).into_view() }
+    else { (move action).style(themes::quiet).into_view() }
+}
+
+// Keep both endpoints. Each omitted range replaces at least two pages.
+fn page_window(current: i64, total: i64) -> (i64, i64) {
+    if (total <= 7) { (1, total) }
+    else if (current <= 4) { (1, 5) }
+    else if (current >= total - 3) { (total - 4, total) }
+    else { (current - 1, current + 1) }
+}
+
+export fn pagination(current: i64, total: i64) -> Layout<i64> {
+    let @items = array::<View<i64>>();
+    if (total <= 0) { return row(move items); }
+    let page = if (current < 1) { 1 } else if (current > total) { total } else { current };
+    let (first, last) = page_window(page, total);
+    push(&mut items, step_button(page, total, true));
+    if (first > 1) {
+        push(&mut items, number(1, page));
+        push(&mut items, text("...").decorative().into_view());
+    }
+    // Count offsets so that the last page can be the largest i64.
+    for (i in 0..(last - first + 1)) { push(&mut items, number(first + i, page)); }
+    if (last < total) {
+        push(&mut items, text("...").decorative().into_view());
+        push(&mut items, number(total, page));
+    }
+    push(&mut items, step_button(page, total, false));
+    row(move items).spacing(4).align_y(layout::Align::Center).navigation(layout::Navigation::Horizontal)
+}
+
+export struct TreeItem { id: i64; label: &[u8]; depth: usize; expanded: bool; }
+export enum TreeEvent { Toggle(i64, bool), Select(i64) }
+
+fn disclosure(item: TreeItem) -> View<TreeEvent> {
+    let (prefix, icon) = if (item.expanded) { ("Collapse ", icons::Icon::Down) }
+        else { ("Expand ", icons::Icon::Right) };
+    let label = name(prefix, item.label);
+    button(icons::icon(icon).into_view()).label(&label[..]).on_press(TreeEvent::Toggle(item.id, !item.expanded))
+        .style(themes::quiet).width(30).height(30).padding(0).into_view()
+}
+
+fn tree_row(item: TreeItem, branch: bool, selected: bool) -> View<TreeEvent> {
+    let handle = if (branch) { disclosure(item) } else { column([]).width(30).into_view() };
+    let caption = text(item.label).decorative().width(layout::Length::Fill).into_view();
+    let select = choice(move caption, item.label, selected, TreeEvent::Select(item.id))
+        .width(layout::Length::Fill).padding([6, 8]).clip().into_view();
+    let inset = layout::Edges { left: (item.depth as f64) * 18.0, top: 0.0, bottom: 0.0, right: 0.0 };
+    row([move handle, move select]).key(item.id).width(layout::Length::Fill).padding(inset)
+        .spacing(2).align_y(layout::Align::Center).into_view()
+}
+
+export fn tree_view(items: &[TreeItem], selected: Option<i64>) -> Layout<TreeEvent> {
+    let @rows = array::<View<TreeEvent>>();
+    let @depth: usize = 0;
+    let @visible: usize = 0;
+    for (i in 0..len(items)) {
+        let item = items[i];
+        if (item.depth > depth) { abort(); }
+        depth = item.depth + 1;
+        // Descendants of a collapsed item cannot raise the visibility limit.
+        if (item.depth > visible) { continue; }
+        let branch = i + 1 < len(items) && items[i + 1].depth > item.depth;
+        visible = if (branch && item.expanded) { depth } else { item.depth };
+        push(&mut rows, tree_row(item, branch, matches(item.id, selected)));
+    }
+    column(move rows).width(layout::Length::Fill).spacing(2).navigation(layout::Navigation::Vertical)
+}
+
+export struct TableColumn { id: i64; label: &[u8]; weight: i64; sortable: bool; }
+export struct TableRow<M> { id: i64; label: &[u8]; cells: Array<View<M>>; }
+export struct TableSort { column: i64; descending: bool; }
+export enum TableEvent { Sort(TableSort), Select(i64) }
+
+// A fill track has zero flex basis at a bounded width. Its natural width
+// still contributes when the table is in a horizontal viewport.
+fn track<M>(field: TableColumn, body: View<M>) -> View<M> {
+    (move body).key(field.id).width(layout::Length::Fill).flex(field.weight as f64, 1.0, -1.0)
+        .padding([8, 10]).clip()
+}
+
+fn heading<M>(field: TableColumn, sort: Option<TableSort>, action: &mut fn(TableEvent) -> M) -> View<M> {
+    let title = text(field.label).bold().width(layout::Length::Fill);
+    if (!field.sortable) {
+        return container((move title).into_view()).align_y(layout::Align::Center).into_view();
+    }
+    let active = match (sort) {
+        Option::Some(order) => if (order.column == field.id) { Option::Some(order.descending) } else { Option::None },
+        _ => Option::None,
+    };
+    let (icon, prefix, descending) = match (active) {
+        Option::Some(false) => (icons::Icon::Up, "Sorted ascending by ", true),
+        Option::Some(true) => (icons::Icon::Down, "Sorted descending by ", false),
+        _ => (icons::Icon::Sort, "Sort by ", false),
+    };
+    let label = name(prefix, field.label);
+    let next = TableSort { column: field.id, descending: descending };
+    let body: View<M> = row([(move title).decorative().clip().into_view(), icons::icon(icon).into_view()])
+        .spacing(4).width(layout::Length::Fill).align_y(layout::Align::Center).into_view();
+    button(move body).label(&label[..]).style(themes::quiet)
+        .on_press((*action)(TableEvent::Sort(next))).into_view()
+}
+
+fn record<M>(fields: &[TableColumn], item: TableRow<M>, selected: bool, message: M) -> View<M> {
+    if (len(&item.cells[..]) != len(fields)) { abort(); }
+    let @cells = array::<View<M>>();
+    for (cell in move item.cells) {
+        let field = fields[len(&cells[..])];
+        let body = container(move cell).align_y(layout::Align::Center).into_view();
+        push(&mut cells, track(field, move body));
+    }
+    // A button owns all input inside its content. Put the selection target
+    // behind the cells so a cell can contain its own buttons and fields.
+    let backdrop: View<M> = column([]).into_view();
+    let select = choice(move backdrop, item.label, selected, move message)
+        .padding(0).width(layout::Length::Fill).height(layout::Length::Fill).into_view();
+    let content = row(move cells).spacing(0).width(layout::Length::Fill)
+        .align_y(layout::Align::Stretch).into_view();
+    stack([move select, move content]).key(item.id).width(layout::Length::Fill).into_view()
+}
+
+export fn table<M>(columns: &[TableColumn], rows: Array<TableRow<M>>, sort: Option<TableSort>,
+    selected: Option<i64>, @action: fn(TableEvent) -> M) -> Layout<M> {
+    let @head = array::<View<M>>();
+    for (field in columns) {
+        if ((*field).weight <= 0) { abort(); }
+        push(&mut head, track(*field, heading(*field, sort, &mut action)));
+    }
+    let header = row(move head).spacing(0).width(layout::Length::Fill).navigation(layout::Navigation::Horizontal)
+        .align_y(layout::Align::Stretch).style(|t| paint().background((*t).background).color((*t).secondary));
+    let @items = [(move header).into_view()];
+    for (item in move rows) {
+        let id = item.id;
+        let message = action(TableEvent::Select(id));
+        push(&mut items, record(columns, move item, matches(id, selected), move message));
+    }
+    column(move items).width(layout::Length::Fill).spacing(1).navigation(layout::Navigation::Vertical)
+}

@@ -6,6 +6,8 @@
 //! and only removes facts that belong to prepared callee-local roles or that
 //! the callee exit replaces.
 
+pub(super) mod read_only;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -91,6 +93,20 @@ pub struct CallMapping {
 }
 
 impl CallMapping {
+    /// A read-only call can use a formal lender inside the callee. Keep
+    /// the concrete lender and its grant on the return edge.
+    pub(super) fn shared_origin(&self) -> Option<(SlotId, LoanRoleId)> {
+        if self.shared_targets.len() != 1
+            || self.shared_loans.len() != 1
+            || !self.shared_slices.is_empty()
+        {
+            return None;
+        }
+        let grant = *self.shared_loans.first()?;
+        let target = *self.shared_targets.first()?;
+        (self.shared_loan_modes.get(&grant) == Some(&RefMode::Shared)).then_some((target, grant))
+    }
+
     pub(super) fn borrowed_targets(&self) -> impl Iterator<Item = SlotId> + '_ {
         self.shared_targets
             .difference(&self.callee_local_roles)
@@ -715,6 +731,18 @@ pub(super) fn receiver_component(
 ) -> BaseState {
     let (component, _) = collect_component(base, shape, None, roots, &BTreeSet::new());
     BaseState::reachable(component.may, component.must)
+}
+
+/// A surviving holder needs the original grant even if a call removed
+/// the last copy of that grant from its receiver.
+pub(super) fn loan_extent(fact: &MayFact) -> Option<LoanRoleId> {
+    match *fact {
+        MayFact::LiveLoan(loan)
+        | MayFact::Targets(loan, _)
+        | MayFact::NeedsAddress(loan, _)
+        | MayFact::NeedsLifetime(loan, _) => Some(loan),
+        _ => None,
+    }
 }
 
 fn collect_component(
@@ -1686,6 +1714,10 @@ fn project_disjoint_members(
                 for (&member, &(loan, root)) in &projected {
                     may.remove(&MayFact::targets(loan, root));
                     may.insert(MayFact::targets(loan, member));
+                    // The call recorded offsets against the enclosing array.
+                    // A projected member is a complete value with its own
+                    // origin, even if its row index was unknown.
+                    may.retain(|fact| !matches!(fact, MayFact::ViewOffset(id, ..) if *id == loan));
                     must.insert(MustFact::full(member));
                     must.insert(MustFact::owns(member));
                     super::transfer::install_result_fields(caller, member, must);
@@ -3850,8 +3882,7 @@ pub fn apply_exit_labeled(
                 })
                 .collect();
             for fact in original {
-                if matches!(fact, MayFact::Targets(loan, _) | MayFact::NeedsAddress(loan, _) | MayFact::NeedsLifetime(loan, _) if retained_handles.contains(loan))
-                {
+                if loan_extent(fact).is_some_and(|loan| retained_handles.contains(&loan)) {
                     after.insert_may(*fact);
                 }
                 if fact_mentions_loans(fact, &mapping.suspended_ancestors)

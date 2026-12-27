@@ -1,0 +1,227 @@
+// The model supplies a civil date and time. These controls never read
+// the system clock or apply a time zone.
+import view;
+import ./grid as grids;
+import ./icons as icons;
+import ./themes as themes;
+import ./stepper as steps;
+import /bytes as bytes;
+import /math as math;
+import /num as num;
+import /unwrap;
+
+export struct Date { year: i64; month: i64; day: i64; }
+export enum DateEvent { Open, Dismiss, Month(i64, i64), Select(Date) }
+export struct TimeOfDay { hour: i64; minute: i64; }
+
+struct Month { year: i64; number: i64; }
+
+fn supported(m: Month) -> bool {
+    m.year >= 1 && m.year <= 9999 && m.number >= 1 && m.number <= 12
+}
+
+fn length(m: Month) -> i64 {
+    match (m.number) {
+        2 => {
+            let leap = m.year % 4 == 0 && (m.year % 100 != 0 || m.year % 400 == 0);
+            if (leap) { 29 } else { 28 }
+        },
+        4 => 30, 6 => 30, 9 => 30, 11 => 30,
+        _ => 31,
+    }
+}
+
+export fn valid_date(value: Date) -> bool {
+    let m = Month { year: value.year, number: value.month };
+    supported(m) && value.day >= 1 && value.day <= length(m)
+}
+
+fn shift(m: Month, by: i64) -> Option<Month> {
+    let index = (m.year - 1) * 12 + m.number - 1 + by;
+    if (index < 0 || index >= 9999 * 12) { return Option::None; }
+    Option::Some(Month { year: index / 12 + 1, number: index % 12 + 1 })
+}
+
+// January 1 of year 1 was a Monday. Count complete years and months.
+fn first_column(m: Month) -> i64 {
+    let y = m.year - 1;
+    let @days = 365 * y + y / 4 - y / 100 + y / 400;
+    for (i in 1..m.number) { days += length(Month { year: m.year, number: i }); }
+    days % 7
+}
+
+// A six-week grid can reach only the preceding and following months.
+fn day_at(m: Month, day: i64) -> Option<Date> {
+    let last = length(m);
+    let delta = if (day < 1) { -1 } else if (day > last) { 1 } else { 0 };
+    let month = match (shift(m, delta)) {
+        Option::Some(value) => value,
+        _ => { return Option::None; },
+    };
+    let n = if (delta < 0) { length(month) + day } else if (delta > 0) { day - last } else { day };
+    Option::Some(Date { year: month.year, month: month.number, day: n })
+}
+
+fn month_name(n: i64) -> &[u8] {
+    match (n) {
+        1 => "January", 2 => "February", 3 => "March", 4 => "April",
+        5 => "May", 6 => "June", 7 => "July", 8 => "August",
+        9 => "September", 10 => "October", 11 => "November", _ => "December",
+    }
+}
+
+fn pair(out: &mut Array<u8>, n: i64) -> void {
+    push(out, (48 + n / 10) as u8);
+    push(out, (48 + n % 10) as u8);
+}
+
+fn stamp(date: Date) -> Array<u8> {
+    let @result = array::<u8>();
+    pair(&mut result, date.year / 100);
+    pair(&mut result, date.year % 100);
+    push(&mut result, 45);
+    pair(&mut result, date.month);
+    push(&mut result, 45);
+    pair(&mut result, date.day);
+    move result
+}
+
+fn browse(m: Month, delta: i64, label: &[u8], icon: icons::Icon) -> View<DateEvent> {
+    let b: Button<DateEvent> = button(icons::icon(icon).into_view()).label(label)
+        .width(30).height(30).padding(0).style(themes::quiet);
+    match (shift(m, delta)) {
+        Option::Some(next) => (move b).on_press(DateEvent::Month(next.year, next.number)).into_view(),
+        _ => (move b).into_view(),
+    }
+}
+
+fn header(m: Month) -> View<DateEvent> {
+    let @title = bytes::copy(month_name(m.number));
+    push(&mut title, 32);
+    let year = num::format_radix(m.year, 10).unwrap();
+    bytes::append(&mut title, &year[..]);
+    let caption: View<DateEvent> = container(text(&title[..]).bold().into_view())
+        .width(layout::Length::Fill).align_x(layout::Align::Center).clip().into_view();
+    row([
+        browse(m, -12, "Previous year", icons::Icon::DoubleLeft),
+        browse(m, -1, "Previous month", icons::Icon::Left),
+        move caption,
+        browse(m, 1, "Next month", icons::Icon::Right),
+        browse(m, 12, "Next year", icons::Icon::DoubleRight),
+    ]).width(layout::Length::Fill).align_y(layout::Align::Center)
+        .spacing(2).navigation(layout::Navigation::Horizontal).into_view()
+}
+
+fn day_cell(date: Date, current: Month, selected: Option<Date>, focus: bool) -> View<DateEvent> {
+    let active = match (selected) {
+        Option::Some(value) => date.year == value.year && date.month == value.month && date.day == value.day,
+        _ => false,
+    };
+    let local = date.month == current.number;
+    let label = stamp(date);
+    let digits = num::format_radix(date.day, 10).unwrap();
+    let key = date.year * 10000 + date.month * 100 + date.day;
+    let @day = button(text(&digits[..]).decorative().into_view()).label(&label[..])
+        .checkable(CheckRole::Radio, active).key(key).on_press(DateEvent::Select(date))
+        .padding([4, 2]).width(layout::Length::Fill).height(layout::Length::Fill)
+        .constraints(0.0, 30.0, -1.0, -1.0).clip();
+    if (!active) {
+        day = (move day).style(|t, status| {
+            let ink = if (local) { (*t).foreground } else { (*t).secondary };
+            themes::quiet(t, status).color(ink).shadow(0, 0.0, 0.0, 0.0)
+        });
+    }
+    if (focus && active) { day = (move day).request_focus(0); }
+    (move day).into_view()
+}
+
+fn panel(t: &Theme) -> Paint {
+    paint().background((*t).surface).color((*t).foreground)
+        .border((*t).outline, 1.0).radius(12)
+}
+
+fn month_view(m: Month, selected: Option<Date>, focus: bool) -> Layout<DateEvent> {
+    if (!supported(m)) { abort(); }
+    let @cells = array::<View<DateEvent>>();
+    for (name in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]) {
+        let label = container(text(name).size(12).bold().into_view())
+            .style(|t| paint().color((*t).secondary)).into_view();
+        push(&mut cells, move label);
+    }
+    let start = first_column(m);
+    for (i in 0..42) {
+        let cell = match (day_at(m, 1 + i - start)) {
+            Option::Some(date) => day_cell(date, m, selected, focus),
+            _ => column([]).into_view(),
+        };
+        push(&mut cells, move cell);
+    }
+    let grid = grids::grid(7, move cells).width(layout::Length::Fill).spacing(3)
+        .align_x(layout::Align::Center).align_y(layout::Align::Center)
+        .navigation(layout::Navigation::Grid(7)).into_view();
+    column([header(m), move grid]).width(layout::Length::Fill).spacing(4).padding(8).style(panel)
+}
+
+export fn calendar(year: i64, month: i64, selected: Option<Date>) -> Layout<DateEvent> {
+    month_view(Month { year: year, number: month }, selected, false)
+}
+
+fn trigger(label: &[u8], selected: Option<Date>) -> View<DateEvent> {
+    let @name = bytes::copy(label);
+    let value = match (selected) {
+        Option::Some(date) => {
+            let formatted = stamp(date);
+            if (len(label) > 0) { bytes::append(&mut name, ", "); }
+            bytes::append(&mut name, &formatted[..]);
+            text(&formatted[..])
+        },
+        _ => text(label),
+    };
+    let caption: View<DateEvent> = row([
+        icons::icon(icons::Icon::Calendar).into_view(),
+        (move value).width(layout::Length::Fill).decorative().clip().into_view(),
+    ]).width(layout::Length::Fill).spacing(9).align_y(layout::Align::Center).into_view();
+    button(move caption).label(&name[..]).style(secondary).on_press(DateEvent::Open)
+        .width(layout::Length::Fill).padding([9, 12]).into_view()
+}
+
+export fn date_picker(label: &[u8], year: i64, month: i64, selected: Option<Date>,
+    open: bool) -> View<DateEvent> {
+    let m = Month { year: year, number: month };
+    if (!supported(m)) { abort(); }
+    let value = match (selected) {
+        Option::Some(date) => if (valid_date(date)) { selected } else { Option::None },
+        _ => Option::None,
+    };
+    let anchor = trigger(label, value);
+    if (!open) { return stack([move anchor]).width(layout::Length::Fill).into_view(); }
+    // Shrink the popup to the window. A short window can scroll to any day.
+    let days = month_view(m, value, true).into_view();
+    let viewport = scrollable(move days).flex(0.0, 1.0, 296.0).into_view();
+    let popup = row([move viewport]).align_y(layout::Align::Stretch).into_view();
+    popover(move anchor, move popup).on_dismiss(DateEvent::Dismiss).into_view().width(layout::Length::Fill)
+}
+
+fn two_digits(n: i64) -> Array<u8> {
+    let @result = array::<u8>();
+    pair(&mut result, n);
+    move result
+}
+
+fn part(label: &[u8], suffix: &[u8], maximum: i64, current: i64, change: fn(i64) -> TimeOfDay) -> View<TimeOfDay> {
+    let @name = bytes::copy(label);
+    if (len(label) != 0) { bytes::append(&mut name, ", "); }
+    bytes::append(&mut name, suffix);
+    steps::formatted_stepper(&name[..], 0, maximum, current, 1, two_digits)
+        .on_event(move change).width(layout::Length::Fill).into_view()
+}
+
+export fn time_picker(label: &[u8], current: TimeOfDay) -> View<TimeOfDay> {
+    let hour = math::clamp(current.hour, 0, 23);
+    let minute = math::clamp(current.minute, 0, 59);
+    row([
+        part(label, "Hours", 23, hour, |n| TimeOfDay { hour: n, minute: minute }),
+        text(":").bold().decorative().into_view(),
+        part(label, "Minutes", 59, minute, |n| TimeOfDay { hour: hour, minute: n }),
+    ]).spacing(6).align_y(layout::Align::Center).width(layout::Length::Fill).into_view()
+}

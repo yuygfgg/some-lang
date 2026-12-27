@@ -1,0 +1,91 @@
+import view;
+import view/controls/choices as c;
+import view/headless as h;
+import view/platform as p;
+import /bytes as bytes;
+import /unwrap;
+
+enum Msg { Open, Dismiss, Invoke(Box<i64>), Toggle(i64) }
+struct Model { open: bool; dismissed: i64; actions: Array<i64>; checked: Array<i64>; }
+
+fn boot() -> Model {
+    Model { open: false, dismissed: 0, actions: array(), checked: [2, 41, 999] }
+}
+
+fn toggle(checked: &mut Array<i64>, id: i64) -> void {
+    for (i in 0..len(&(*checked)[..])) {
+        if ((*checked)[i] == id) { let _ = remove(checked, i); return; }
+    }
+    push(checked, id);
+}
+
+fn update(m: &mut Model, msg: Msg) -> void {
+    match (move msg) {
+        Msg::Open => { (*m).open = true; },
+        Msg::Dismiss => { (*m).dismissed += 1; (*m).open = false; },
+        Msg::Invoke(value) => {
+            (*m).open = false;
+            push(&mut (*m).actions, unbox(move value));
+        },
+        Msg::Toggle(id) => toggle(&mut (*m).checked, id),
+    }
+}
+
+fn screen(m: &Model) -> View<Msg> {
+    let @items = [c::choice(-8, "Lake"), c::choice(2, "Moon"), c::choice(41, "Sun")];
+    items[1].enabled = false;
+    let trigger: View<Msg> = text("File").decorative().bold().into_view();
+    let menu = c::menu_button(button(move trigger).label("File").on_press(Msg::Open), [
+        c::MenuItem::Action(1, "Rename", "F2", Msg::Invoke(boxed(10))),
+        c::MenuItem::Disabled(2, "Save", "Ctrl+S"),
+        c::MenuItem::Separator,
+        c::MenuItem::Action(3, "Close", "", Msg::Invoke(boxed(30))),
+    ], (*m).open, Msg::Dismiss);
+    column([
+        move menu,
+        c::multi_select(&items[..], &(*m).checked[..]).map(|id| Msg::Toggle(id)),
+    ]).into_view()
+}
+
+fn down(key: i32) -> p::Event { h::key(7, key, 0) }
+fn up(key: i32) -> p::Event { h::key(8, key, 0) }
+
+fn check_node(s: &p::Scene, index: usize, role: i32, flags: u32, label: &[u8]) -> void {
+    let n = (*s).nodes[index];
+    if (n.role != role || n.flags != flags ||
+        !bytes::equal(&(*s).bytes[n.offset..n.offset+n.length], label)) { abort(); }
+}
+
+fn exercise(backend: &h::Headless) -> Model {
+    application(boot, update, screen).size(148, 270).run_model(backend).unwrap()
+}
+
+fn main() -> void {
+    let b = h::backend([
+        // The two actions transfer different boxes. The disabled item and
+        // separator cannot receive focus or activate a command.
+        down(1), down(2), up(2), down(2), up(2),
+        down(2), up(2), down(8), down(2), up(2),
+        down(2), up(2), down(4),
+        // Tab from the restored trigger, then toggle the two available rows.
+        down(1), down(3), up(3), down(8), down(3), up(3),
+    ]);
+    let m = exercise(&b);
+    if (m.open || m.dismissed != 1 || len(&m.actions[..]) != 2 ||
+        m.actions[0] != 10 || m.actions[1] != 30) { abort(); }
+    if (len(&m.checked[..]) != 3 || m.checked[0] != 2 || m.checked[1] != 999 || m.checked[2] != -8) { abort(); }
+    let checks = h::last_scene(&b);
+    check_node(&checks, 0, 2, 0, "File");
+    check_node(&checks, 1, 6, 4, "Lake");
+    check_node(&checks, 2, 6, 6, "Moon");
+    check_node(&checks, 3, 6, 1, "Sun");
+
+    let narrow = h::backend([down(1), down(2), up(2)]);
+    let menu = exercise(&narrow);
+    if (!menu.open) { abort(); }
+    let scene = h::last_scene(&narrow);
+    if (len(&scene.nodes[..]) != 3 || scene.nodes[1].rect.w > 140.0) { abort(); }
+    check_node(&scene, 0, 2, 1, "Rename, F2");
+    check_node(&scene, 1, 2, 2, "Save, Ctrl+S");
+    check_node(&scene, 2, 2, 0, "Close");
+}

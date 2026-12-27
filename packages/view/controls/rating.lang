@@ -1,0 +1,114 @@
+import view;
+import view/platform as p;
+import view/platform/vector as v;
+import /math as math;
+import ./numeric as n;
+
+struct Preview { first: i64; current: i64; selected: bool; }
+export struct Rating { private preview: Option<Preview>; }
+
+export fn rating<M>(label: &[u8], maximum: i64, current: i64) -> Custom<Rating, M> {
+    if (maximum < 1 || maximum > 10) { abort(); }
+    custom(label, Rating { preview: Option::None }, n::limits(0, maximum, current, 1))
+        .width(maximum * 28).height(28).rounded(6).range(n::read)
+}
+
+// A changed star count gives the cells different meanings. Discard a
+// pointer event that still targets the previous scale.
+fn target(e: &Interaction, count: f64) -> i64 {
+    let b = (*e).bounds;
+    let shown = (*e).displayed_range;
+    if (!(*e).inside || b.w <= 0.0 || (shown.step > 0.0 && shown.maximum != count)) { return 0; }
+    let x = (*e).input.x - b.x;
+    if (!(x >= 0.0 && x < b.w)) { return 0; }
+    math::clamp(((x / b.w) * count) as i64 + 1, 1, count as i64)
+}
+
+impl interact<p::ValueRange, i64>(w: &mut Rating, range: &p::ValueRange, e: &Interaction) {
+    let @reply = idle::<i64>();
+    let r = *range;
+    match ((*e).phase) {
+        Phase::Down => {
+            let star = target(e, r.maximum);
+            if (star > 0) {
+                let shown = (*e).displayed_range;
+                let score = if (shown.step > 0.0) { shown.current } else { r.current };
+                (*w).preview = Option::Some(Preview { first: star, current: star, selected: star == score as i64 });
+                reply.effects.capture = Capture::Drag;
+                reply.effects.focus = true;
+                reply.effects.redraw = true;
+            }
+        },
+        Phase::Move => match (&mut (*w).preview) {
+            Option::Some(press) => {
+                let star = target(e, r.maximum);
+                reply.effects.redraw = star != (*press).current;
+                (*press).current = star;
+            },
+            _ => {},
+        },
+        Phase::Up => {
+            match ((*w).preview) {
+                Option::Some(press) => {
+                    let star = target(e, r.maximum);
+                    if (star != 0) {
+                        let clear = star == press.first && press.selected;
+                        reply.event = n::nearest(r, 0, if (clear) { 0.0 } else { star as f64 });
+                    }
+                },
+                _ => {},
+            }
+            (*w).preview = Option::None;
+            reply.effects.redraw = true;
+        },
+        Phase::Cancel => { (*w).preview = Option::None; reply.effects.redraw = true; },
+        Phase::Refresh => {
+            let shown = (*e).displayed_range;
+            if (shown.step > 0.0 && shown.maximum != r.maximum) { (*w).preview = Option::None; }
+        },
+        Phase::Key(Key::Character(code)) => {
+            if (code >= 48 && code <= 57 && (code - 48) as f64 <= r.maximum) {
+                reply.event = n::nearest(r, 0, (code - 48) as f64);
+            }
+        },
+        _ => { reply.event = n::adjust(r, 0, (*e).phase); },
+    }
+    move reply
+}
+
+fn star(s: &mut p::Scene, x: f64, y: f64, radius: f64, color: u32, filled: bool) -> void {
+    let points = [
+        v::Segment::Move(x, y - radius),
+        v::Segment::Line(x + 0.26 * radius, y - 0.36 * radius),
+        v::Segment::Line(x + 0.95 * radius, y - 0.31 * radius),
+        v::Segment::Line(x + 0.42 * radius, y + 0.14 * radius),
+        v::Segment::Line(x + 0.59 * radius, y + 0.81 * radius),
+        v::Segment::Line(x, y + 0.44 * radius),
+        v::Segment::Line(x - 0.59 * radius, y + 0.81 * radius),
+        v::Segment::Line(x - 0.42 * radius, y + 0.14 * radius),
+        v::Segment::Line(x - 0.95 * radius, y - 0.31 * radius),
+        v::Segment::Line(x - 0.26 * radius, y - 0.36 * radius),
+        v::Segment::Close,
+    ];
+    if (filled) { v::fill(move s, &points[..], color); }
+    else { v::stroke(move s, &points[..], color, math::min(1.5, radius * 0.2)); }
+}
+
+impl draw_widget<p::ValueRange>(w: &mut Rating, range: &p::ValueRange, d: &Drawing, s: &mut p::Scene) {
+    let b = (*d).bounds;
+    let r = *range;
+    let width = b.w / r.maximum;
+    let radius = math::min(width, b.h) * 0.42;
+    if (radius <= 0.0) { return; }
+    let t = (*d).theme;
+    let value = match ((*w).preview) {
+        Option::Some(press) => if (press.current > 0) { press.current } else { r.current as i64 },
+        _ => r.current as i64,
+    };
+    let active = if ((*d).pressed) { t.down_accent } else if ((*d).hovered) { t.hover_accent } else { t.accent };
+    for (i in 0..(r.maximum as usize)) {
+        let x = b.x + width * ((i as f64) + 0.5);
+        let filled = (i as i64) < value;
+        star(&mut *s, x, b.y + b.h * 0.5 + radius * 0.09, radius, if (filled) { active } else { t.muted }, filled);
+    }
+}

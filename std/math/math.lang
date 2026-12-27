@@ -115,6 +115,82 @@ export fn clamp<T: PartialOrd>(x: T, low: T, high: T) -> T {
     move x
 }
 
+export fn unit_fraction(x: f64, low: f64, high: f64) -> f64 {
+    if (!is_finite(low) || !is_finite(high) || low > high) { abort(); }
+    if (low == high || x <= low) { return 0.0; }
+    if (x >= high) { return 1.0; }
+    let width = high - low;
+    // Opposite finite bounds can have an infinite difference.
+    if (is_infinite(width)) {
+        return (x * 0.5 - low * 0.5) / (high * 0.5 - low * 0.5);
+    }
+    (x - low) / width
+}
+
+// Both endpoints are stops. Moving a bound does not move the grid.
+export struct StepRange { minimum: i64; maximum: i64; origin: i64; step: i64; }
+
+fn step_width(r: StepRange) -> u64 {
+    if (r.minimum > r.maximum || r.step <= 0) { abort(); }
+    r.step as u64
+}
+
+// Flip the sign bit to put negative values first in unsigned order.
+// The distance between any two ordered positions then fits in a u64.
+fn rank(x: i64) -> u64 { bit_cast::<i64, u64>(x) ^ 0x8000000000000000 }
+fn unrank(x: u64) -> i64 { bit_cast::<u64, i64>(x ^ 0x8000000000000000) }
+
+// Reduce both operands before subtracting. One residue plus one step
+// fits in a u64 even when the origin lies beyond the interval.
+fn step_offset(position: u64, origin: i64, step: u64) -> u64 {
+    (position % step + step - rank(origin) % step) % step
+}
+
+export fn nearest_step(r: StepRange, x: f64) -> Option<i64> {
+    let step = step_width(r);
+    if (!is_finite(x)) { return Option::None; }
+    let limit = 9_223_372_036_854_775_808.0;
+    if (x <= -limit) { return Option::Some(r.minimum); }
+    if (x >= limit) { return Option::Some(r.maximum); }
+    let whole = floor(x);
+    let pos = rank(whole as i64);
+    let low = rank(r.minimum);
+    let high = rank(r.maximum);
+    if (pos < low) { return Option::Some(r.minimum); }
+    if (pos >= high) { return Option::Some(r.maximum); }
+    let offset = step_offset(pos, r.origin, step);
+    let left = clamp(offset, 0, pos - low);
+    let right = clamp(step - offset, 0, high - pos);
+    // Compare integer distances exactly. Only a difference of one can
+    // put the midpoint strictly between the floor and the next integer.
+    if (left >= right || (left + 1 == right && x - whole >= 0.5)) {
+        Option::Some(unrank(pos + right))
+    } else {
+        Option::Some(unrank(pos - left))
+    }
+}
+
+// Check the distance to the endpoint before multiplying the step count.
+fn travel(available: u64, first: u64, step: u64, remaining: u64) -> u64 {
+    if (first >= available || remaining > (available - first) / step) { return available; }
+    first + remaining * step
+}
+
+export fn advance_steps(r: StepRange, x: i64, count: i64) -> i64 {
+    let step = step_width(r);
+    let current = clamp(x, r.minimum, r.maximum);
+    if (count == 0) { return current; }
+    let pos = rank(current);
+    let offset = step_offset(pos, r.origin, step);
+    if (count > 0) {
+        let distance = travel(rank(r.maximum) - pos, step - offset, step, (count - 1) as u64);
+        return unrank(pos + distance);
+    }
+    let first = if (offset == 0) { step } else { offset };
+    let distance = travel(pos - rank(r.minimum), first, step, (-(count + 1)) as u64);
+    unrank(pos - distance)
+}
+
 export fn pi() -> f64 { 3.141592653589793 }
 export fn tau() -> f64 { 6.283185307179586 }
 export fn e() -> f64 { 2.718281828459045 }

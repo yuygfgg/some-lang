@@ -1,0 +1,198 @@
+import view;
+import view/controls/data as c;
+import view/headless as h;
+import view/platform as p;
+import /bytes as bytes;
+import /unwrap;
+
+enum Panel { Trail, Pages(i64), Tree, Table, Empty }
+enum Msg { Go(i64), Tree(c::TreeEvent), Table(c::TableEvent), Open(Box<i64>) }
+
+struct Model {
+    panel: Panel;
+    selected: i64;
+    expanded: bool;
+    inner: bool;
+    sort: Option<c::TableSort>;
+    history: Array<i64>;
+}
+
+fn update(m: &mut Model, msg: Msg) -> void {
+    let code = match (move msg) {
+        Msg::Go(id) => { (*m).selected = id; id },
+        Msg::Tree(c::TreeEvent::Select(id)) => { (*m).selected = id; id },
+        Msg::Tree(c::TreeEvent::Toggle(id, next)) => {
+            if (id == 1) { (*m).expanded = next; } else { (*m).inner = next; }
+            if (next) { id } else { -id }
+        },
+        Msg::Table(c::TableEvent::Select(id)) => { (*m).selected = id; id },
+        Msg::Table(c::TableEvent::Sort(order)) => {
+            (*m).sort = Option::Some(order);
+            if (order.descending) { -order.column } else { order.column }
+        },
+        Msg::Open(id) => {
+            // Reorder the rows while the cell button still has focus.
+            (*m).sort = Option::Some(c::TableSort { column: 8, descending: false });
+            100 + unbox(move id)
+        },
+    };
+    push(&mut (*m).history, code);
+}
+
+fn table_message(event: c::TableEvent) -> Msg { Msg::Table(event) }
+
+fn record(id: i64, name: &[u8], score: &[u8]) -> c::TableRow<Msg> {
+    let cells = [
+        text(name).width(layout::Length::Fill).into_view(),
+        text(score).width(layout::Length::Fill).into_view(),
+        button("Open").on_press(Msg::Open(boxed(id))).width(layout::Length::Fill).padding(2).into_view(),
+    ];
+    c::TableRow { id: id, label: name, cells: move cells }
+}
+
+fn table(m: &Model) -> View<Msg> {
+    let fields = [
+        c::TableColumn { id: 8, label: "Name", weight: 2, sortable: true },
+        c::TableColumn { id: 9, label: "Score", weight: 1, sortable: true },
+        c::TableColumn { id: 0, label: "Action", weight: 1, sortable: false },
+    ];
+    let reverse = match ((*m).sort) {
+        Option::Some(order) => order.descending,
+        _ => false,
+    };
+    let a = record(1, "East", "6");
+    let b = record(2, "West", "7");
+    let rows = if (reverse) { [move b, move a] } else { [move a, move b] };
+    c::table(&fields[..], move rows, (*m).sort, Option::Some((*m).selected), table_message).into_view()
+}
+
+fn screen(m: &Model) -> View<Msg> {
+    let body = match ((*m).panel) {
+        Panel::Trail => {
+            let parts = [
+                c::Crumb { id: -4, label: "Home" },
+                c::Crumb { id: 0, label: "Lake" },
+                c::Crumb { id: 3, label: "East" },
+            ];
+            c::breadcrumbs(&parts[..]).into_view().map(|id| Msg::Go(id))
+        },
+        Panel::Pages(total) => c::pagination((*m).selected, total).into_view().map(|id| Msg::Go(id)),
+        Panel::Tree => {
+            let items = [
+                c::TreeItem { id: 1, label: "Lake", depth: 0, expanded: (*m).expanded },
+                c::TreeItem { id: 2, label: "East", depth: 1, expanded: (*m).inner },
+                c::TreeItem { id: 3, label: "Pier", depth: 2, expanded: false },
+                c::TreeItem { id: 4, label: "West", depth: 1, expanded: false },
+                c::TreeItem { id: 5, label: "Hill", depth: 0, expanded: false },
+            ];
+            c::tree_view(&items[..], Option::Some((*m).selected)).into_view().map(|event| Msg::Tree(event))
+        },
+        Panel::Table => table(m),
+        Panel::Empty => column([
+            c::breadcrumbs(&[]).into_view().map(|id| Msg::Go(id)),
+            c::pagination(0, 0).into_view().map(|id| Msg::Go(id)),
+            c::tree_view(&[], Option::None).into_view().map(|event| Msg::Tree(event)),
+            c::table(&[], [], Option::None, Option::None, table_message).into_view(),
+        ]).into_view(),
+    };
+    column([move body]).theme(dark_theme()).into_view()
+}
+
+fn exercise(panel: Panel, selected: i64, script: Array<p::Event>, expected: &[i64]) -> p::Scene {
+    let b = h::backend(move script);
+    let m = application(|| Model { panel: panel, selected: selected, expanded: false, inner: true,
+        sort: Option::None, history: array() }, update, screen).size(420, 230).run_model(&b).unwrap();
+    if (len(&m.history[..]) != len(expected)) { abort(); }
+    for (i in 0..len(expected)) { if (m.history[i] != expected[i]) { abort(); } }
+    h::last_scene(&b)
+}
+
+fn find(scene: &p::Scene, role: i32, label: &[u8]) -> p::Semantic {
+    for (node in &(*scene).nodes[..]) {
+        let start = (*node).offset;
+        let bytes = &(*scene).bytes[start..start + (*node).length];
+        if ((*node).role == role && bytes::equal(bytes, label)) { return *node; }
+    }
+    abort()
+}
+
+fn activate(node: p::Semantic) -> p::Event {
+    let @event = p::event(17);
+    event.input.target = node.id;
+    move event
+}
+
+fn navigation_controls() -> void {
+    // Only ancestors are active. The final component is a plain label.
+    let trail = exercise(Panel::Trail, 0, [
+        h::key(7, 1, 0), h::key(7, 6, 0), h::key(7, 2, 0), h::key(8, 2, 0),
+        h::key(7, 9, 0), h::key(7, 3, 0), h::key(8, 3, 0),
+        h::pointer(4, 176.0, 15.0), h::pointer(5, 176.0, 15.0),
+    ], &[0, -4]);
+    let _ = find(&trail, 1, "East");
+    if (len(&trail.nodes[..]) != 3) { abort(); }
+
+    let middle = exercise(Panel::Pages(13), 6, [], &[]);
+    if (len(&middle.nodes[..]) != 7 || find(&middle, 7, "Page 6").flags != 4) { abort(); }
+    let end = exercise(Panel::Pages(13), 6, [
+        activate(find(&middle, 2, "Next page")),
+        h::key(7, 5, 0), h::key(7, 2, 0), h::key(8, 2, 0),
+    ], &[7, 13]);
+    if (find(&end, 2, "Next page").flags != 2 || find(&end, 7, "Page 13").flags != 5) { abort(); }
+    let only = exercise(Panel::Pages(1), -9, [], &[]);
+    if (find(&only, 2, "Previous page").flags != 2 || find(&only, 2, "Next page").flags != 2 ||
+        find(&only, 7, "Page 1").flags != 4) { abort(); }
+    let maximum = 9223372036854775807;
+    let last = exercise(Panel::Pages(maximum), maximum, [], &[]);
+    if (len(&last.nodes[..]) != 8 || find(&last, 7, "Page 9223372036854775807").flags != 4) { abort(); }
+}
+
+fn hierarchy() -> void {
+    let open = exercise(Panel::Tree, 3, [
+        h::pointer(4, 15.0, 15.0), h::pointer(5, 15.0, 15.0),
+    ], &[1]);
+    let east = find(&open, 7, "East");
+    let pier = find(&open, 7, "Pier");
+    if (pier.rect.x - east.rect.x != 18.0 || pier.flags != 4 || len(&open.nodes[..]) != 7) { abort(); }
+    let closed = exercise(Panel::Tree, 0, [
+        h::pointer(4, 15.0, 15.0), h::pointer(5, 15.0, 15.0),
+        activate(pier),
+        h::key(7, 9, 0), h::key(7, 2, 0), h::key(8, 2, 0),
+        h::key(7, 10, 0), h::key(7, 3, 0), h::key(8, 3, 0),
+    ], &[1, 3, -1, 5]);
+    if (len(&closed.nodes[..]) != 3 || find(&closed, 7, "Hill").flags != 5 ||
+        find(&open, 7, "Hill").id != find(&closed, 7, "Hill").id) { abort(); }
+    let _ = find(&closed, 2, "Expand Lake");
+}
+
+fn records() -> void {
+    // The sort order and the cell button change the row order. Each Enter
+    // must follow the same button. A click on plain text selects the row.
+    let scene = exercise(Panel::Table, 0, [
+        h::pointer(4, 40.0, 15.0), h::pointer(5, 40.0, 15.0),
+        h::key(7, 2, 0), h::key(8, 2, 0),
+        h::pointer(4, 48.0, 55.0), h::pointer(5, 48.0, 55.0),
+        h::pointer(4, 350.0, 55.0), h::pointer(5, 350.0, 55.0),
+        h::key(7, 2, 0), h::key(8, 2, 0),
+        h::pointer(4, 350.0, 15.0), h::pointer(5, 350.0, 15.0),
+    ], &[8, -8, 2, 102, 102]);
+    let name = find(&scene, 2, "Sorted ascending by Name");
+    let score = find(&scene, 2, "Sort by Score");
+    let label = find(&scene, 1, "6");
+    if (name.rect.w != 210.0 || score.rect.x != 210.0 || score.rect.w != 105.0 ||
+        label.rect.x != 220.0 || label.rect.w != 85.0) { abort(); }
+    if (find(&scene, 7, "West").flags != 4 || find(&scene, 7, "East").flags != 0) { abort(); }
+    let sorted = exercise(Panel::Table, 0, [
+        h::key(7, 1, 0), h::key(7, 6, 0), h::key(7, 3, 0), h::key(8, 3, 0),
+        h::key(7, 3, 0), h::key(8, 3, 0),
+    ], &[9, -9]);
+    let _ = find(&sorted, 2, "Sorted descending by Score");
+}
+
+fn main() -> void {
+    let empty = exercise(Panel::Empty, 0, [], &[]);
+    if (len(&empty.nodes[..]) != 0) { abort(); }
+    navigation_controls();
+    hierarchy();
+    records();
+}

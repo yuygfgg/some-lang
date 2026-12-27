@@ -1,0 +1,98 @@
+// The application owns visibility. A notification asks the model to
+// remove its key, even when a newer notice has already replaced it.
+import view;
+import ./icons as icons;
+import ./themes as themes;
+import ./tones as tones;
+
+fn panel(t: &Theme, tone: tones::Tone) -> Paint {
+    paint().background(tones::tint(t, tone)).color(tones::ink(t, tone)).radius(10)
+}
+
+fn close_button<M>(label: &[u8], dismiss: M) -> View<M> {
+    let icon: View<M> = icons::icon(icons::Icon::Close).into_view();
+    button(move icon).label(label).on_press(move dismiss).padding(7).style(themes::quiet).into_view()
+}
+
+export fn banner<M>(message: &[u8], tone: tones::Tone, dismiss: Option<M>) -> Layout<M> {
+    let @items: Array<View<M>> = [text(message).wrap().width(layout::Length::Fill).into_view()];
+    match (move dismiss) {
+        Option::Some(action) => push(&mut items, close_button("Dismiss", move action)),
+        _ => {},
+    }
+    row(move items).width(layout::Length::Fill).align_y(layout::Align::Center)
+        .spacing(12).padding([10, 14]).style(|t| panel(t, tone)).block_input()
+}
+
+struct Toast { sent: bool; }
+struct Notice { key: i64; duration: u32; }
+
+impl interact<Notice, i64>(state: &mut Toast, props: &Notice, e: &Interaction) {
+    let @reply = idle::<i64>();
+    if ((*state).sent) { return move reply; }
+    let dismiss = match ((*e).phase) {
+        Phase::Mount => {
+            let delay = (*props).duration as u64;
+            let now = (*e).input.time_ms;
+            if (delay > 0 && now <= 0xffffffffffffffff - delay) {
+                reply.effects.deadline = Option::Some(now + delay);
+            }
+            false
+        },
+        Phase::Down => {
+            reply.effects.capture = Capture::Click;
+            reply.effects.focus = true;
+            false
+        },
+        Phase::Up => (*e).inside,
+        Phase::Activate => true,
+        Phase::Tick => true,
+        _ => false,
+    };
+    if (dismiss) {
+        (*state).sent = true;
+        reply.event = Option::Some((*props).key);
+    }
+    move reply
+}
+
+impl draw_widget<Notice>(state: &mut Toast, props: &Notice, d: &Drawing, s: &mut platform::Scene) {}
+
+fn fit(space: &layout::Space, children: &mut [layout::Child]) -> layout::Size {
+    let natural = children[0].bounds;
+    let width = match ((*space).width) { Option::Some(w) => w, _ => natural.w, };
+    children[0].bounds.w = width;
+    layout::Size { w: width, h: natural.h }
+}
+
+export fn toast<M>(id: i64, message: &[u8], tone: tones::Tone, duration_ms: u32,
+    dismiss: fn(i64) -> M) -> View<M> {
+    let content: View<M> = row([
+        text(message).wrap().decorative().width(layout::Length::Fill).into_view(),
+        icons::icon(icons::Icon::Close).into_view(),
+    ]).style(|t| panel(t, tone).border((*t).outline, 1.0).shadow((*t).shadow_color, 0.0, 4.0, 8.0))
+        .align_y(layout::Align::Center).padding([12, 16]).spacing(14).into_view();
+    let notice = Notice { key: id, duration: duration_ms };
+    custom(message, Toast { sent: false }, notice).role(Role::Button)
+        .children([move content], fit).on_event(move dismiss).rounded(10)
+        .key(id).constraints(0.0, 0.0, 360.0, -1.0)
+        .insets(layout::Edges { top: -1.0, right: 16.0, bottom: 16.0, left: -1.0 }).into_view()
+}
+
+export fn confirm_dialog<M>(body: View<M>, open: bool, title: &[u8], message: &[u8],
+    accept: &[u8], @decide: fn(bool) -> M) -> View<M> {
+    if (!open) { return stack([move body]).into_view(); }
+    let actions = row([
+        button("Cancel").on_press(decide(false)).style(themes::quiet).into_view(),
+        button(accept).on_press(decide(true)).into_view(),
+    ]).spacing(8).align_x(layout::Align::End).navigation(layout::Navigation::Horizontal)
+        .width(layout::Length::Fill).into_view();
+    let panel = column([
+        text(title).size(19).bold().wrap().width(layout::Length::Fill).into_view(),
+        text(message).wrap().width(layout::Length::Fill).into_view(),
+        move actions,
+    ]).spacing(12).padding(20).width(layout::Length::Fill).into_view();
+    let content = scrollable(move panel).constraints(0.0, 0.0, 400.0, -1.0)
+        .style(themes::card).into_view();
+    dialog(move body, move content, decide(false))
+}

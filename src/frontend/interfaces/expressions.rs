@@ -93,6 +93,7 @@ pub(super) fn result_args(t: &Type) -> Option<&[Type; 2]> {
 pub(super) struct Expectation<'a> {
     pub value: Option<&'a Type>,
     pub nominal: Option<receivers::NominalHint<'a>>,
+    pub operation: Option<(&'a FnDef, &'a Bindings)>,
     pub inputs: Option<&'a receivers::ReceiverInputs>,
     pub try_ok: Option<&'a Type>,
     pub try_error: Option<&'a Type>,
@@ -104,6 +105,103 @@ impl<'a> From<Option<&'a Type>> for Expectation<'a> {
             value,
             ..Self::default()
         }
+    }
+}
+
+impl<'a> Expectation<'a> {
+    // A diverging arm cannot constrain a sibling's result type.
+    fn after(self, sibling: Option<&'a Type>) -> Self {
+        Self {
+            value: self.value.or_else(|| sibling.filter(|ty| !is_never(ty))),
+            ..self
+        }
+    }
+}
+
+// A block prefix establishes the scope of its final expression. Only the
+// final expression can need the result type of a sibling.
+enum Tail<'a> {
+    Checked(Option<Type>),
+    Expr(&'a mut Expr),
+    Pending(Vec<(Tail<'a>, Scope)>),
+}
+
+impl Tail<'_> {
+    fn needs_context(&self, elab: &Elaborator, scope: &Scope) -> bool {
+        match self {
+            Self::Checked(_) => false,
+            Self::Expr(e) => elab.needs_context(e, scope),
+            Self::Pending(_) => true,
+        }
+    }
+
+    fn infer(
+        self,
+        elab: &mut Elaborator,
+        scope: &mut Scope,
+        hint: Expectation<'_>,
+    ) -> Outcome<Option<Type>> {
+        match self {
+            Self::Checked(t) => Ok(t),
+            Self::Expr(e) => elab.expr(e, scope, hint),
+            Self::Pending(arms) => {
+                let mut result = None;
+                for (tail, mut local) in arms {
+                    let ty = tail.infer(elab, &mut local, hint.after(result.as_ref()))?;
+                    result = merge_branch_types(result, ty);
+                }
+                Ok(result)
+            }
+        }
+    }
+}
+
+// All branches have the same result type. When every live arm needs a
+// hint, keep the bound arm scopes available to the enclosing expression.
+#[derive(Default)]
+struct Branches<'a> {
+    result: Option<Type>,
+    pending: Vec<(Tail<'a>, Scope)>,
+}
+
+impl<'a> Branches<'a> {
+    fn add(
+        &mut self,
+        elab: &mut Elaborator,
+        tail: Tail<'a>,
+        mut scope: Scope,
+        context: Expectation<'_>,
+    ) -> Outcome<()> {
+        if context.value.is_none() && tail.needs_context(elab, &scope) {
+            self.pending.push((tail, scope));
+        } else {
+            let ty = tail.infer(elab, &mut scope, context)?;
+            self.result = merge_branch_types(self.result.take(), ty);
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        elab: &mut Elaborator,
+        operand: Option<Type>,
+        scope: &mut Scope,
+        context: Expectation<'_>,
+    ) -> Outcome<Tail<'a>> {
+        let mut result = self.result;
+        let never = operand.filter(is_never);
+        if !self.pending.is_empty() {
+            let pending = Tail::Pending(self.pending);
+            let hint = context.after(result.as_ref());
+            if hint.value.is_none() && never.is_none() {
+                return Ok(pending);
+            }
+            let ty = pending.infer(elab, scope, hint)?;
+            result = merge_branch_types(result, ty);
+        }
+        Ok(Tail::Checked(
+            never.or(result).or_else(|| context.value.cloned()),
+        ))
     }
 }
 
@@ -271,105 +369,182 @@ impl Elaborator {
         parent: &mut Scope,
         expected: impl Into<Expectation<'a>>,
     ) -> Outcome<Option<Type>> {
-        let expected = expected.into();
         let mut scope = parent.clone();
-        let mut tail = Some(primitive(PrimitiveType::Void, block.span));
-        let last = block.stmts.len().saturating_sub(1);
-        for (index, stmt) in block.stmts.iter_mut().enumerate() {
-            let hint = if index == last {
-                expected
-            } else {
-                Expectation::default()
-            };
-            tail = match &mut stmt.kind {
-                StmtKind::Let(s) => {
-                    let hint = s.ty.as_ref().map(|t| substitute(t, &scope.substitutions));
-                    let value = if let Some(e) = &mut s.init {
-                        if let Some(ty) = &hint {
-                            scope.constrain_literal(e, ty);
-                        }
-                        self.expr(e, &mut scope, hint.as_ref())?
-                    } else {
-                        None
-                    };
-                    let effect = discarded_type(value.as_ref(), stmt.span);
-                    if let (None, PatternKind::Binding { name, .. }) = (&s.ty, &s.pattern.kind) {
-                        let literal = s.init.as_ref().and_then(|e| scope.literal(e));
-                        scope.locals.insert(
-                            name.clone(),
-                            Local {
-                                literal,
-                                ..Local::new(value)
-                            },
-                        );
-                    } else {
-                        self.bind_pattern(&mut s.pattern, hint.or(value), &mut scope)?;
-                    }
-                    if let Some(t) = &mut s.ty {
-                        *t = self.lower_ty(t, &scope)?;
-                    }
-                    Some(effect)
-                }
-                StmtKind::Assign(s) => {
-                    let (value, call) = self.assignment(s, &mut scope)?;
-                    if let Some(expr) = call {
-                        stmt.kind = StmtKind::Expr {
-                            expr,
-                            semicolon: true,
-                        };
-                    }
-                    Some(discarded_type(value.as_ref(), stmt.span))
-                }
-                StmtKind::Return(value) => {
-                    if let Some(e) = value {
-                        let hint = scope.result.clone();
-                        self.expr(e, &mut scope, hint.as_ref())?;
-                    }
-                    Some(primitive(PrimitiveType::Never, stmt.span))
-                }
-                StmtKind::Yield(Some(e)) => {
-                    let hint = scope.yielded.clone();
-                    let value = self.expr(e, &mut scope, hint.as_ref())?;
-                    Some(discarded_type(value.as_ref(), stmt.span))
-                }
-                StmtKind::Drop(e) => {
-                    let value = self.expr(e, &mut scope, None)?;
-                    Some(discarded_type(value.as_ref(), stmt.span))
-                }
-                StmtKind::Expr { expr, semicolon } => {
-                    if *semicolon {
-                        let value = self.expr(expr, &mut scope, None)?;
-                        Some(discarded_type(value.as_ref(), stmt.span))
-                    } else {
-                        self.expr(expr, &mut scope, hint)?
-                    }
-                }
-                StmtKind::Block(b) => self.block(b, &mut scope, hint)?,
-                StmtKind::Break | StmtKind::Continue => {
-                    Some(primitive(PrimitiveType::Never, stmt.span))
-                }
-                StmtKind::Yield(None) => Some(primitive(PrimitiveType::Void, stmt.span)),
-                StmtKind::Invalid => None,
-            };
-        }
-        Ok(tail)
+        let context = expected.into();
+        self.block_tail(block, &mut scope, context)?
+            .infer(self, &mut scope, context)
     }
-    fn if_expr(
+
+    fn expression_tail<'a>(
         &mut self,
-        i: &mut IfExpr,
-        s: &mut Scope,
-        expected: Expectation<'_>,
-    ) -> Outcome<Option<Type>> {
-        let condition = self.expr(&mut i.condition, s, None)?;
-        let left = self.block(&mut i.then_branch, s, expected)?;
-        let right = match &mut i.else_branch {
-            Some(ElseBranch::Block(b)) => self.block(b, s, expected)?,
-            Some(ElseBranch::If(i)) => self.if_expr(i, s, expected)?,
-            None => return Ok(Some(discarded_type(condition.as_ref(), i.span))),
+        e: &'a mut Expr,
+        scope: &mut Scope,
+        context: Expectation<'_>,
+    ) -> Outcome<Tail<'a>> {
+        match e {
+            Expr {
+                kind: ExprKind::Paren(inner),
+                ..
+            } => self.expression_tail(inner, scope, context),
+            Expr {
+                kind: ExprKind::Block(b) | ExprKind::UnsafeBlock(b),
+                ..
+            } => self.block_tail(b, scope, context),
+            Expr {
+                kind: ExprKind::If(i),
+                ..
+            } => self.if_tail(i, scope, context),
+            Expr {
+                kind: ExprKind::Match(m),
+                ..
+            } => self.match_tail(m, scope, context),
+            e => Ok(Tail::Expr(e)),
+        }
+    }
+
+    fn block_tail<'a>(
+        &mut self,
+        block: &'a mut Block,
+        scope: &mut Scope,
+        context: Expectation<'_>,
+    ) -> Outcome<Tail<'a>> {
+        let Some((last, prefix)) = block.stmts.split_last_mut() else {
+            return Ok(Tail::Checked(Some(primitive(
+                PrimitiveType::Void,
+                block.span,
+            ))));
         };
-        Ok(condition
-            .filter(is_never)
-            .or_else(|| merge_branch_types(left, right)))
+        for stmt in prefix {
+            self.statement(stmt, scope)?;
+        }
+        match last {
+            Stmt {
+                kind:
+                    StmtKind::Expr {
+                        expr,
+                        semicolon: false,
+                    },
+                ..
+            } => self.expression_tail(expr, scope, context),
+            Stmt {
+                kind: StmtKind::Block(b),
+                ..
+            } => self.block_tail(b, scope, context),
+            stmt => self.statement(stmt, scope).map(Tail::Checked),
+        }
+    }
+
+    fn statement(&mut self, stmt: &mut Stmt, scope: &mut Scope) -> Outcome<Option<Type>> {
+        Ok(match &mut stmt.kind {
+            StmtKind::Let(s) => {
+                let hint = s.ty.as_ref().map(|t| substitute(t, &scope.substitutions));
+                let value = if let Some(e) = &mut s.init {
+                    if let Some(ty) = &hint {
+                        scope.constrain_literal(e, ty);
+                    }
+                    self.expr(e, scope, hint.as_ref())?
+                } else {
+                    None
+                };
+                let effect = discarded_type(value.as_ref(), stmt.span);
+                if let (None, PatternKind::Binding { name, .. }) = (&s.ty, &s.pattern.kind) {
+                    let literal = s.init.as_ref().and_then(|e| scope.literal(e));
+                    scope.locals.insert(
+                        name.clone(),
+                        Local {
+                            literal,
+                            ..Local::new(value)
+                        },
+                    );
+                } else {
+                    self.bind_pattern(&mut s.pattern, hint.or(value), scope)?;
+                }
+                if let Some(t) = &mut s.ty {
+                    *t = self.lower_ty(t, scope)?;
+                }
+                Some(effect)
+            }
+            StmtKind::Assign(s) => {
+                let (value, call) = self.assignment(s, scope)?;
+                if let Some(expr) = call {
+                    stmt.kind = StmtKind::Expr {
+                        expr,
+                        semicolon: true,
+                    };
+                }
+                Some(discarded_type(value.as_ref(), stmt.span))
+            }
+            StmtKind::Return(value) => {
+                if let Some(e) = value {
+                    let hint = scope.result.clone();
+                    self.expr(e, scope, hint.as_ref())?;
+                }
+                Some(primitive(PrimitiveType::Never, stmt.span))
+            }
+            StmtKind::Yield(Some(e)) => {
+                let hint = scope.yielded.clone();
+                let value = self.expr(e, scope, hint.as_ref())?;
+                Some(discarded_type(value.as_ref(), stmt.span))
+            }
+            StmtKind::Drop(e) => {
+                let value = self.expr(e, scope, None)?;
+                Some(discarded_type(value.as_ref(), stmt.span))
+            }
+            StmtKind::Expr { expr, .. } => {
+                let value = self.expr(expr, scope, None)?;
+                Some(discarded_type(value.as_ref(), stmt.span))
+            }
+            StmtKind::Block(b) => self.block(b, scope, None)?,
+            StmtKind::Break | StmtKind::Continue => {
+                Some(primitive(PrimitiveType::Never, stmt.span))
+            }
+            StmtKind::Yield(None) => Some(primitive(PrimitiveType::Void, stmt.span)),
+            StmtKind::Invalid => None,
+        })
+    }
+
+    fn if_tail<'a>(
+        &mut self,
+        i: &'a mut IfExpr,
+        scope: &mut Scope,
+        context: Expectation<'_>,
+    ) -> Outcome<Tail<'a>> {
+        let condition = self.expr(&mut i.condition, scope, None)?;
+        let Some(other) = &mut i.else_branch else {
+            self.block(&mut i.then_branch, scope, context)?;
+            return Ok(Tail::Checked(Some(discarded_type(
+                condition.as_ref(),
+                i.span,
+            ))));
+        };
+        let mut branches = Branches::default();
+        let mut first = scope.clone();
+        let then = self.block_tail(&mut i.then_branch, &mut first, context)?;
+        branches.add(self, then, first, context)?;
+        let mut second = scope.clone();
+        let otherwise = match other {
+            ElseBranch::Block(b) => self.block_tail(b, &mut second, context)?,
+            ElseBranch::If(i) => self.if_tail(i, &mut second, context)?,
+        };
+        branches.add(self, otherwise, second, context)?;
+        branches.finish(self, condition, scope, context)
+    }
+
+    fn match_tail<'a>(
+        &mut self,
+        m: &'a mut MatchExpr,
+        scope: &mut Scope,
+        context: Expectation<'_>,
+    ) -> Outcome<Tail<'a>> {
+        let operand = self.expr(&mut m.operand, scope, None)?;
+        let mut branches = Branches::default();
+        for arm in &mut m.arms {
+            let mut local = scope.clone();
+            self.bind_pattern(&mut arm.pattern, operand.clone(), &mut local)?;
+            let tail = self.expression_tail(&mut arm.body, &mut local, context)?;
+            branches.add(self, tail, local, context)?;
+        }
+        branches.finish(self, operand, scope, context)
     }
 
     // Keep the recursive dispatch small. A chain can span the full syntax
@@ -415,7 +590,7 @@ impl Elaborator {
                 Ok(Some(primitive(PrimitiveType::Void, span)))
             }
             ExprKind::Tuple(parts) => self.tuple_expr(parts, s, expected, span),
-            ExprKind::Array(parts) => self.array_expr(parts, s, expected, span),
+            ExprKind::Array(parts) => self.array_expr(parts, s, context, span),
             ExprKind::Record(r) => self.record_expr(r, s, expected, span),
             ExprKind::Block(b) | ExprKind::UnsafeBlock(b) => self.block(b, s, context),
             ExprKind::Proof(_, None) => Ok(Some(primitive(PrimitiveType::Void, span))),
@@ -424,8 +599,8 @@ impl Elaborator {
                 let value = self.expr(condition, s, Some(&expected))?;
                 Ok(Some(discarded_type(value.as_ref(), span)))
             }
-            ExprKind::If(i) => self.if_expr(i, s, context),
-            ExprKind::Match(m) => self.match_expr(m, s, context),
+            ExprKind::If(i) => self.if_tail(i, s, context)?.infer(self, s, context),
+            ExprKind::Match(m) => self.match_tail(m, s, context)?.infer(self, s, context),
             ExprKind::While(w) => self.while_expr(w, s, span),
             ExprKind::For(f) => {
                 if let Some(block) = self.for_expr(f, s)? {
@@ -574,19 +749,56 @@ impl Elaborator {
         &mut self,
         parts: &mut [Expr],
         s: &mut Scope,
-        expected: Option<&Type>,
+        context: Expectation<'_>,
         span: Span,
     ) -> Outcome<Option<Type>> {
-        let mut element = expected.and_then(element_type);
-        for part in parts {
-            let actual = self.expr(part, s, element.as_ref())?;
-            if element.is_none() {
-                element = actual;
+        let mut element = context.value.and_then(element_type);
+        // A later element can supply the type needed to specialize an
+        // earlier call. Only postpone elaboration, never evaluation.
+        let count = parts.len();
+        let mut deferred = Vec::new();
+        let mut diverging = None;
+        for part in parts.iter_mut() {
+            let mut local = matches!(
+                crate::frontend::check::strip_parens(part).kind,
+                ExprKind::Block(_) | ExprKind::UnsafeBlock(_)
+            )
+            .then(|| s.clone());
+            let scope = local.as_mut().unwrap_or(s);
+            let tail = self.expression_tail(part, scope, element.as_ref().into())?;
+            if element.is_none() && tail.needs_context(self, scope) {
+                deferred.push((tail, local));
+                continue;
+            }
+            let actual = tail.infer(self, scope, element.as_ref().into())?;
+            if actual.as_ref().is_some_and(is_never) {
+                diverging = actual;
+            } else {
+                element = element.or(actual);
             }
         }
-        Ok(expected
-            .cloned()
-            .or_else(|| element.map(|t| named("Array", vec![t], span))))
+        // Prefer the actual element type for interface selection. Only
+        // consult the operation result if no item can supply that type.
+        let mut array = context.value.cloned();
+        if element.is_none() && !deferred.is_empty() {
+            if let Some((op, known)) = context.operation {
+                array = self
+                    .registry
+                    .receiver_hint(op, known, |ty, _| match &ty.kind {
+                        TypeKind::Path(path) => {
+                            path.segments.last().is_some_and(|s| s.name == "Array")
+                        }
+                        TypeKind::InlineArray { length, .. } => length.value == Some(count as u128),
+                        _ => false,
+                    });
+                element = array.as_ref().and_then(element_type);
+            }
+        }
+        for (tail, mut local) in deferred {
+            let actual = tail.infer(self, local.as_mut().unwrap_or(s), element.as_ref().into())?;
+            element = element.or(actual);
+        }
+        Ok(array.or_else(|| element.or(diverging).map(|t| named("Array", vec![t], span))))
     }
 
     fn record_expr(
@@ -618,26 +830,6 @@ impl Elaborator {
         }
         let result = constructor.finish(self, s, &mut r.path, span)?;
         Ok(result.or_else(|| expected.cloned()))
-    }
-
-    fn match_expr(
-        &mut self,
-        m: &mut MatchExpr,
-        s: &mut Scope,
-        context: Expectation<'_>,
-    ) -> Outcome<Option<Type>> {
-        let ot = self.expr(&mut m.operand, s, None)?;
-        let mut result = None;
-        for a in &mut m.arms {
-            let mut sc = s.clone();
-            self.bind_pattern(&mut a.pattern, ot.clone(), &mut sc)?;
-            let t = self.expr(&mut a.body, &mut sc, context)?;
-            result = merge_branch_types(result, t);
-        }
-        Ok(ot
-            .filter(is_never)
-            .or(result)
-            .or_else(|| context.value.cloned()))
     }
 
     fn while_expr(

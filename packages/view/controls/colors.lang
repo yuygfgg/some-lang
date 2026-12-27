@@ -1,0 +1,301 @@
+// Keep hue and saturation in the model even when the displayed color is
+// gray or black. Quantize only when crossing the packed-color boundary.
+import view;
+import view/platform as p;
+import view/platform/vector as v;
+import ./marks as marks;
+import ./icons as icons;
+import ./numeric as numbers;
+import ./slider_track as slider;
+import ./themes as themes;
+import /bytes as bytes;
+import /math as math;
+
+export struct Hsva { hue: f64; saturation: f64; value: f64; alpha: f64; }
+export enum ColorEvent { Open, Change(Hsva), Apply(Hsva), Dismiss }
+
+fn bound(x: f64, maximum: f64) -> f64 {
+    if (!math::is_finite(x)) { abort(); }
+    math::clamp(x, 0.0, maximum)
+}
+
+fn normalized(c: Hsva) -> Hsva {
+    Hsva { hue: bound(c.hue, 360.0), saturation: bound(c.saturation, 1.0),
+        value: bound(c.value, 1.0), alpha: bound(c.alpha, 1.0) }
+}
+
+export fn hsva(color: u32) -> Hsva {
+    let r = ((color >> 16) & 255) as f64;
+    let g = ((color >> 8) & 255) as f64;
+    let b = (color & 255) as f64;
+    let high = math::max(r, math::max(g, b));
+    let chroma = high - math::min(r, math::min(g, b));
+    let sector = if (chroma == 0.0) { 0.0 }
+        else if (high == r) { (g - b) / chroma }
+        else if (high == g) { 2.0 + (b - r) / chroma }
+        else { 4.0 + (r - g) / chroma };
+    let hue = if (sector < 0.0) { sector + 6.0 } else { sector };
+    let saturation = if (high == 0.0) { 0.0 } else { chroma / high };
+    Hsva { hue: hue * 60.0, saturation: saturation, value: high / 255.0,
+        alpha: ((color >> 24) as f64) / 255.0 }
+}
+
+fn byte(x: f64) -> u32 { (255.0 * x + 0.5) as u32 }
+
+export fn argb(value: Hsva) -> u32 {
+    let c = normalized(value);
+    let sector = c.hue / 60.0;
+    let index = sector as i64;
+    let f = sector - (index as f64);
+    let high = c.value;
+    let chroma = high * c.saturation;
+    let low = high - chroma;
+    let rising = low + chroma * f;
+    let falling = high - chroma * f;
+    let (r, g, b) = match (index % 6) {
+        0 => (high, rising, low),
+        1 => (falling, high, low),
+        2 => (low, high, rising),
+        3 => (low, falling, high),
+        4 => (rising, low, high),
+        _ => (high, low, falling),
+    };
+    (byte(c.alpha) << 24) | (byte(r) << 16) | (byte(g) << 8) | byte(b)
+}
+
+fn hex(color: u32) -> Array<u8> {
+    let digits = "0123456789ABCDEF";
+    let @out = bytes::copy("#");
+    for (i in 0..8) {
+        let shift = ((7 - i) * 4) as u32;
+        push(&mut out, digits[((color >> shift) & 15) as usize]);
+    }
+    move out
+}
+
+fn name(label: &[u8], part: &[u8]) -> Array<u8> {
+    let @result = bytes::copy(label);
+    if (len(label) > 0) { bytes::append(&mut result, ", "); }
+    bytes::append(&mut result, part);
+    move result
+}
+
+fn checks(s: &mut p::Scene, r: p::Rect) -> void {
+    // Bound the number of squares when a swatch fills a large viewport.
+    let step = math::max(6.0, math::max(r.w, r.h) / 64.0);
+    marks::shape(&mut *s, r, 0.0, 0xffffffff, 0.0);
+    let columns = math::ceil(r.w / step) as i64;
+    let rows = math::ceil(r.h / step) as i64;
+    for (y in 0..rows) {
+        for (x in 0..columns) {
+            if ((x + y) % 2 == 0) { continue; }
+            let dx = (x as f64) * step;
+            let dy = (y as f64) * step;
+            let tile = p::rect(r.x + dx, r.y + dy, math::min(step, r.w - dx), math::min(step, r.h - dy));
+            marks::shape(&mut *s, tile, 0.0, 0xffb6bdca, 0.0);
+        }
+    }
+}
+
+export fn color_swatch(color: u32) -> Label {
+    canvas(|d, s| {
+        let r = (*d).bounds;
+        if (color >> 24 < 255) { checks(&mut *s, r); }
+        marks::shape(&mut *s, r, 0.0, color, 0.0);
+        marks::shape(move s, r, (*d).paint.radius, (*d).theme.outline, 1.0);
+    }).width(28).height(28).rounded(6)
+}
+
+fn marker(s: &mut p::Scene, x: f64, y: f64, radius: f64) -> void {
+    let outer = p::rect(x - radius, y - radius, radius * 2.0, radius * 2.0);
+    let inner = p::rect(outer.x + 1.0, outer.y + 1.0, outer.w - 2.0, outer.h - 2.0);
+    marks::shape(&mut *s, outer, radius, 0xb0000000, 3.5);
+    marks::shape(move s, inner, radius - 1.0, 0xffffffff, 1.7);
+}
+
+fn clip_gradient(s: &mut p::Scene, bounds: p::Rect, radius: f64) -> void {
+    let @clip = p::draw(4, bounds, 0);
+    clip.radius = radius;
+    push(&mut (*s).commands, clip);
+}
+
+struct Plane { last: Option<(f64, f64)>; }
+
+fn area(b: p::Rect) -> p::Rect {
+    let pad = math::min(8.0, math::min(b.w, b.h) * 0.25);
+    p::rect(b.x + pad, b.y + pad, b.w - 2.0 * pad, b.h - 2.0 * pad)
+}
+
+fn point(c: Hsva, e: &Interaction) -> Hsva {
+    let r = area((*e).bounds);
+    if (r.w <= 0.0 || r.h <= 0.0) { return c; }
+    let x = ((*e).input.x - r.x) / r.w;
+    let y = ((*e).input.y - r.y) / r.h;
+    if (!math::is_finite(x) || !math::is_finite(y)) { return c; }
+    Hsva { hue: c.hue, saturation: bound(x, 1.0), value: 1.0 - bound(y, 1.0), alpha: c.alpha }
+}
+
+fn drag(state: &mut Plane, c: Hsva, e: &Interaction) -> Hsva {
+    let input = (*e).input;
+    match ((*state).last) {
+        Option::Some((x, y)) => {
+            if (x == input.x && y == input.y) { return c; }
+            (*state).last = Option::Some((input.x, input.y));
+            point(c, e)
+        },
+        _ => c,
+    }
+}
+
+fn keyboard(@c: Hsva, key: Key, shift: bool) -> Hsva {
+    let step = if (shift) { 0.1 } else { 0.01 };
+    match (key) {
+        Key::Left => { c.saturation -= step; },
+        Key::Right => { c.saturation += step; },
+        Key::Up => { c.value += step; },
+        Key::Down => { c.value -= step; },
+        Key::Home => { c.saturation = 0.0; },
+        Key::End => { c.saturation = 1.0; },
+        Key::PageUp => { c.value = 1.0; },
+        Key::PageDown => { c.value = 0.0; },
+        _ => {},
+    }
+    normalized(c)
+}
+
+impl interact<Hsva, Hsva>(state: &mut Plane, color: &Hsva, e: &Interaction) {
+    let @reply = idle::<Hsva>();
+    let input = (*e).input;
+    let @next = *color;
+    match ((*e).phase) {
+        Phase::Down => {
+            (*state).last = Option::Some((input.x, input.y));
+            reply.effects.focus = true;
+            reply.effects.capture = Capture::Drag;
+            next = point(*color, e);
+        },
+        Phase::Move => { next = drag(move state, *color, e); },
+        Phase::Up => {
+            next = drag(&mut *state, *color, e);
+            (*state).last = Option::None;
+        },
+        Phase::Cancel => { (*state).last = Option::None; },
+        Phase::Key(key) => { next = keyboard(*color, key, input.shift); },
+        _ => {},
+    }
+    if (next.saturation != (*color).saturation || next.value != (*color).value) {
+        reply.event = Option::Some(next);
+    }
+    move reply
+}
+
+impl draw_widget<Hsva>(state: &mut Plane, color: &Hsva, d: &Drawing, s: &mut p::Scene) {
+    let r = area((*d).bounds);
+    if (r.w <= 0.0 || r.h <= 0.0) { return; }
+    let hue = argb(Hsva { hue: (*color).hue, saturation: 1.0, value: 1.0, alpha: 1.0 });
+    clip_gradient(&mut *s, r, 6.0);
+    v::linear_gradient(&mut *s, r, v::GradientAxis::Horizontal, &[0xffffffff, hue]);
+    v::linear_gradient(&mut *s, r, v::GradientAxis::Vertical, &[0, 0xff000000]);
+    v::pop_clip(&mut *s);
+    let x = r.x + (*color).saturation * r.w;
+    let y = r.y + (1.0 - (*color).value) * r.h;
+    marker(move s, x, y, 7.0);
+}
+
+enum Channel { Hue, Alpha }
+struct Strip { grab: Option<slider::Grab>; }
+struct StripProps { channel: Channel; color: u32; range: p::ValueRange; }
+
+fn range(d: &Drawing, props: &StripProps) -> p::ValueRange { (*props).range }
+
+impl interact<StripProps, i64>(state: &mut Strip, props: &StripProps, e: &Interaction) {
+    slider::handle(&mut (*state).grab, slider::track((*e).bounds, false), (*props).range, 0, e)
+}
+
+impl draw_widget<StripProps>(state: &mut Strip, props: &StripProps, d: &Drawing, s: &mut p::Scene) {
+    let b = (*d).bounds;
+    let track = slider::track(b, false);
+    if (track.radius <= 0.0 || track.travel <= 0.0) { return; }
+    let middle = b.y + b.h * 0.5;
+    let height = math::min(b.h, 14.0);
+    let r = p::rect(b.x + track.radius, middle - height * 0.5, track.travel, height);
+    clip_gradient(&mut *s, r, height * 0.5);
+    match ((*props).channel) {
+        Channel::Hue => v::linear_gradient(&mut *s, r, v::GradientAxis::Horizontal, &[
+            0xffff0000, 0xffffff00, 0xff00ff00, 0xff00ffff, 0xff0000ff, 0xffff00ff, 0xffff0000,
+        ]),
+        Channel::Alpha => {
+            checks(&mut *s, r);
+            let rgb = (*props).color & 0xffffff;
+            v::linear_gradient(&mut *s, r, v::GradientAxis::Horizontal, &[rgb, rgb | 0xff000000]);
+        },
+    }
+    v::pop_clip(&mut *s);
+    let x = r.x + numbers::fraction((*props).range) * r.w;
+    marker(move s, x, middle, 8.0);
+}
+
+fn strip(label: &[u8], c: Hsva, channel: Channel) -> View<Hsva> {
+    let (suffix, limit, current) = match (channel) {
+        Channel::Hue => ("Hue", 360, math::round(c.hue) as i64),
+        Channel::Alpha => ("Alpha", 255, byte(c.alpha) as i64),
+    };
+    let title = name(label, suffix);
+    let props = StripProps { channel: channel, color: argb(c), range: numbers::limits(0, limit, current, 1) };
+    custom(&title[..], Strip { grab: Option::None }, props).range(range)
+        .width(layout::Length::Fill).height(24).clip().on_event(|n| {
+            let @next = c;
+            match (channel) {
+                Channel::Hue => { next.hue = n as f64; },
+                Channel::Alpha => { next.alpha = (n as f64) / 255.0; },
+            }
+            next
+        }).into_view()
+}
+
+fn sample<M>(color: u32, code: &[u8]) -> View<M> {
+    let preview: View<M> = color_swatch(color).into_view();
+    let value = text(code).theme(theme().monospace(true)).into_view();
+    row([move preview, move value]).spacing(9).align_y(layout::Align::Center).into_view()
+}
+
+export fn color_panel(label: &[u8], value: Hsva) -> View<Hsva> {
+    let c = normalized(value);
+    let title = name(label, "Saturation and value");
+    let plane = custom(&title[..], Plane { last: Option::None }, c).on_event(|next| next)
+        .width(layout::Length::Fill).height(152).clip().into_view();
+    let color = argb(c);
+    let code = hex(color);
+    column([
+        move plane,
+        strip(label, c, Channel::Hue),
+        strip(label, c, Channel::Alpha),
+        sample::<Hsva>(color, &code[..]).padding([2, 8]),
+    ]).width(layout::Length::Fill).spacing(5).into_view()
+}
+
+fn trigger(label: &[u8], color: u32) -> View<ColorEvent> {
+    let code = hex(color);
+    let title = name(label, &code[..]);
+    let body = row([
+        sample::<ColorEvent>(color, &code[..]).width(layout::Length::Fill),
+        icons::icon(icons::Icon::Down).into_view(),
+    ]).spacing(6).width(layout::Length::Fill).align_y(layout::Align::Center).into_view();
+    button(move body).label(&title[..]).style(secondary).padding([5, 9])
+        .width(layout::Length::Fill).on_press(ColorEvent::Open).into_view()
+}
+
+export fn color_picker(label: &[u8], value: Hsva, open: bool) -> View<ColorEvent> {
+    let c = normalized(value);
+    let anchor = trigger(label, argb(c));
+    if (!open) { return stack([move anchor]).width(layout::Length::Fill).into_view(); }
+    let actions = row([
+        button("Cancel").on_press(ColorEvent::Dismiss).style(themes::quiet).into_view(),
+        button("Apply").on_press(ColorEvent::Apply(c)).into_view(),
+    ]).spacing(8).width(layout::Length::Fill).align_x(layout::Align::End).into_view();
+    let body = column([color_panel(label, c).map(|next| ColorEvent::Change(next)), move actions])
+        .width(layout::Length::Fill).padding(10).spacing(8).into_view();
+    let viewport = scrollable(move body).flex(0.0, 1.0, 300.0).into_view();
+    let popup = row([move viewport]).align_y(layout::Align::Stretch).style(themes::card).into_view();
+    popover(move anchor, move popup).on_dismiss(ColorEvent::Dismiss).into_view().width(layout::Length::Fill)
+}

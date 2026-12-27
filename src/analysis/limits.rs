@@ -249,11 +249,12 @@ impl AnalysisLimits {
 
 impl Default for AnalysisLimits {
     fn default() -> Self {
-        // A single entry point that uses several stateful library APIs can
-        // retain millions of facts even after sharing block snapshots.
+        // A desktop entry with many callback combinations can retain
+        // about 47 million compressed facts and visit over 400 million.
+        // Allow growth while bounding both memory and repeated transfers.
         Self {
-            max_fact_visits: 512_000_000,
-            ..Self::new(64_000_000, 65_536, 4_000_000)
+            max_fact_visits: 768_000_000,
+            ..Self::new(96_000_000, 65_536, 4_000_000)
         }
     }
 }
@@ -266,8 +267,8 @@ mod tests {
     fn default_analysis_reports_the_first_excess() {
         let limits = AnalysisLimits::default();
         for (kind, limit) in [
-            (LimitKind::Facts, 64_000_000),
-            (LimitKind::FactVisits, 512_000_000),
+            (LimitKind::Facts, 96_000_000),
+            (LimitKind::FactVisits, 768_000_000),
             (LimitKind::WorkItems, 4_000_000),
         ] {
             limits.check(kind, limit, None, None).unwrap();

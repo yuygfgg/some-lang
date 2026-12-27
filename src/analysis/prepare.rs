@@ -327,6 +327,11 @@ pub struct PreparedBodyShape {
     pub local_types: BTreeMap<SlotId, TypeId>,
 }
 
+pub(super) struct InputLayout {
+    pub shape: ContextShape,
+    pub grants: Vec<(SlotId, SlotId, BorrowRoles)>,
+}
+
 impl PreparedBodyShape {
     /// Give a standalone function the initialized referents that an ordinary
     /// call imports from its caller. Referents outlive the entry frame.
@@ -343,6 +348,19 @@ impl PreparedBodyShape {
         if self.parameter_modes.iter().all(Option::is_none) {
             return Ok(());
         }
+        let inputs = self.input_layout(types, definitions, allocator)?;
+        entry.bind_root_inputs(&inputs.shape, inputs.grants);
+        std::sync::Arc::make_mut(schema).merge_foreign_field_schema(&inputs.shape);
+        entry.share_foreign_schema(schema.clone());
+        Ok(())
+    }
+
+    pub(super) fn input_layout(
+        &self,
+        types: &TypeInterner,
+        definitions: &Definitions,
+        allocator: &mut RoleAllocator,
+    ) -> Result<InputLayout, PrepareError> {
         let mut roles = allocator.begin_body();
         let mut builder = ContextShape::builder();
         builder.shape.closure_candidates = self.shape.closure_candidates.clone();
@@ -377,12 +395,16 @@ impl PreparedBodyShape {
             loans.push((holder, target, grant));
         }
         roles.finish();
-        let mut inputs = builder.build();
-        inputs.field_value_types.extend(layout);
-        entry.bind_root_inputs(&inputs, loans);
-        std::sync::Arc::make_mut(schema).merge_foreign_field_schema(&inputs);
-        entry.share_foreign_schema(schema.clone());
-        Ok(())
+        for (&slot, &ty) in &layout {
+            builder = slot_properties(builder, slot, ty, definitions, types);
+        }
+        let mut shape = builder.build();
+        shape.field_value_types.extend(layout);
+        super::thread::prepare(&mut shape, std::iter::empty(), definitions, types);
+        Ok(InputLayout {
+            shape,
+            grants: loans,
+        })
     }
 
     /// Blocks that can execute for an arbitrary entry to this body.
@@ -682,6 +704,29 @@ fn member_kind(types: &TypeInterner, definitions: &Definitions, ty: TypeId) -> M
     kind
 }
 
+/// Give a borrowed input the same properties as an ordinary local.
+fn slot_properties(
+    mut builder: ContextShapeBuilder,
+    slot: SlotId,
+    ty: TypeId,
+    definitions: &Definitions,
+    types: &TypeInterner,
+) -> ContextShapeBuilder {
+    if let Some(element) = sequence_element_type(types, definitions, ty) {
+        builder.shape.sequence_elements.insert(slot, element);
+    }
+    let copyable = crate::types::properties::is_copyable_shape(definitions, types, ty);
+    let convention =
+        if reference_mode(types, ty).is_some() || builder.shape.env_parameter() == Some(slot) {
+            OwnershipConvention::Reference
+        } else {
+            OwnershipConvention::OrdinaryValue
+        };
+    builder
+        .copyable(slot, copyable)
+        .convention(slot, convention)
+}
+
 /// Apply the same type properties to locals, structural fields and captures
 /// at preparation time and after generic substitution.
 fn finish_shape(
@@ -721,6 +766,7 @@ fn finish_shape(
     }
     let mut array_layouts = BTreeMap::new();
     for (&slot, &ty) in slot_types {
+        builder = slot_properties(builder, slot, ty, definitions, types);
         if let Some(TypeKind::Reference { target, mode }) = types.get(ty) {
             if *mode == RefMode::Exclusive
                 && nominal_builtin(types, definitions, *target) == Some(BuiltinType::Array)
@@ -751,16 +797,6 @@ fn finish_shape(
                 builder.shape.destructor_records.insert(slot, ty);
             }
         }
-        let copyable = crate::types::properties::is_copyable_shape(definitions, types, ty);
-        let convention =
-            if reference_mode(types, ty).is_some() || builder.shape.env_parameter() == Some(slot) {
-                OwnershipConvention::Reference
-            } else {
-                OwnershipConvention::OrdinaryValue
-            };
-        builder = builder
-            .copyable(slot, copyable)
-            .convention(slot, convention);
         if let Some((element, _)) = array_shape(types, definitions, ty) {
             let (depth, paths) = array_layouts.entry(ty).or_insert_with(|| {
                 let mut depth = 0;

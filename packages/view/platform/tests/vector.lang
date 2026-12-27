@@ -27,4 +27,14 @@ fn main() -> void {
             || s.commands[start + 3].rect.h != -2.0 || s.commands[start + 4].radius != -5.0
             || s.commands[start + 4].size != -3.0 || s.commands[start + 5].op != 24) { abort(); }
     }
+    let bounds = p::rect(3.0, 5.0, 60.0, 20.0);
+    let @colors: Array<u32> = [0xffff0000, 0xff00ff00, 0xff0000ff];
+    v::linear_gradient(&mut s, bounds, v::GradientAxis::Horizontal, &colors[..]);
+    colors[0] = 0;
+    v::linear_gradient(&mut s, bounds, v::GradientAxis::Vertical, &colors[..2]);
+    if (len(&s.commands[..]) != 28 || s.commands[21].op != 25 || s.commands[21].length != 3
+        || s.commands[21].flags != 0 || s.commands[21].rect.x != bounds.x
+        || s.commands[22].op != 26 || s.commands[22].color != 0xffff0000
+        || s.commands[24].color != 0xff0000ff || s.commands[25].length != 2
+        || s.commands[25].flags != 1 || s.commands[26].color != 0) { abort(); }
 }

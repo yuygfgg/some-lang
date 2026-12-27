@@ -31,6 +31,55 @@ fn a_returned_record_is_the_base_for_the_next_field_access() {
 }
 
 #[test]
+fn returned_views_track_vacancies_in_the_array_fields_coordinates() {
+    let source = r#"
+struct Data { items: Array<i64>; }
+fn view(data: &mut Data) -> &mut [i64] { &mut (*data).items[1..] }
+fn main() -> void {
+    let @data = Data { items: [10, 20, 30] };
+    let part = view(&mut data);
+    let item = move part[0];
+    if (data.items[0] != 10) { abort(); }
+    data.items[1] = item;
+    if (data.items[1] != 20) { abort(); }
+}
+"#;
+    program::run("field_view.lang", source);
+    for bad in [
+        source.replace("data.items[0]", "data.items[1]"),
+        source.replace("data.items[1] = item", "data.items[2] = item"),
+        source
+            .replace("fn view(", "fn start() -> usize { 0 } fn view(")
+            .replace("items[1..]", "items[start()..]"),
+    ] {
+        let errors = program::capability_rejection("vacant_field.lang", &bad);
+        assert_eq!(
+            errors[0].code,
+            DiagnosticCode::Capability(CapabilityCode::PartialInitialization)
+        );
+    }
+}
+
+#[test]
+fn a_column_index_cannot_identify_the_row_that_contains_a_hole() {
+    let source = r#"
+fn select(rows: &mut Array<Array<i64>>, i: usize) -> &mut Array<i64> {
+    &mut rows[i]
+}
+fn edit(i: usize) -> void {
+    let @rows = [[1, 2], [3, 4]];
+    let row = SELECT;
+    let item = move row[0];
+    let _ = rows[1][0];
+}
+fn main() -> void { edit(1); }
+"#;
+    for select in ["&mut rows[i]", "select(&mut rows, i)"] {
+        program::capability_rejection("row_hole.lang", &source.replace("SELECT", select));
+    }
+}
+
+#[test]
 fn a_nested_reborrow_keeps_the_entire_argument_suspended() {
     use CapabilityCode::{ConflictingBorrow, SurvivingDependency};
 
@@ -68,6 +117,65 @@ fn two_shared_projections_release_their_own_lenders() {
         "retained_owner.lang",
         &case.replace("&mut other.title", "&mut panel.title"),
     );
+}
+
+const SHARED_FIELDS: &str = r#"
+struct Leaf { value: i64; }
+struct Outer { leaf: Leaf; other: i64; }
+fn get(p: &Outer) -> &Leaf { &(*p).leaf }
+fn main() -> void {
+    let @a = Outer { leaf: Leaf { value: 3 }, other: 6 };
+    let @b = Outer { leaf: Leaf { value: 7 }, other: 9 };
+    let left = get(&a);
+    let right = get(&b);
+    EDIT
+}
+"#;
+
+#[test]
+fn captured_field_accessors_keep_their_callers_borrowed_until_join() {
+    let body = r#"
+    let child = spawn(|| with (x = left, y = right) (*x).value + (*y).value);
+    BEFORE
+    if (join(move child) != 10) { abort(); }
+    a.leaf.value = 0;
+    b.other = 1;
+    "#;
+    let source = SHARED_FIELDS.replace("EDIT", body);
+    program::run("shared_worker.lang", &source.replace("BEFORE", ""));
+    for change in ["a.leaf.value = 2;", "b.other = 5;"] {
+        let errors =
+            program::capability_rejection("live_capture.lang", &source.replace("BEFORE", change));
+        assert_eq!(
+            errors[0].code,
+            DiagnosticCode::Capability(CapabilityCode::ConflictingBorrow)
+        );
+    }
+}
+
+#[test]
+fn captured_projections_require_live_descriptors_and_copyable_fields() {
+    let read = r#"
+    let f = || with (pair = (left, right)) (*pair.0).value + (*pair.1).value;
+    let g = || with (x = boxed(left)) (**x).value;
+    if (f() != 10 || g() != 3) { abort(); }
+    "#;
+    program::run(
+        "projected_capture.lang",
+        &SHARED_FIELDS.replace("EDIT", read),
+    );
+
+    for read in [
+        "let @f = || with (x = left) { drop x; (*x).value }; let _ = f();",
+        "let @f = || with (x = boxed(left)) { let _ = move *x; (**x).value }; let _ = f();",
+    ] {
+        program::capability_rejection("vacant_capture.lang", &SHARED_FIELDS.replace("EDIT", read));
+    }
+    let owned = ACCESSORS.replace(
+        "EDIT",
+        "let f = || with (x = inspect(&panel)) move (*x).values; let _ = f();",
+    );
+    program::capability_rejection("move_captured_field.lang", &owned);
 }
 
 #[test]

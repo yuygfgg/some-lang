@@ -64,6 +64,10 @@ fn shapes() -> p::Scene {
     v::pop_transform(&mut s);
     v::pop_transform(&mut s);
     push(&mut s.commands, p::draw(1, p::rect(78.0, 4.0, 12.0, 12.0), 0xff0000ff));
+    v::linear_gradient(&mut s, p::rect(4.0, 64.0, 48.0, 12.0), v::GradientAxis::Horizontal,
+        &[0xffff0000, 0xff00ff00, 0xff0000ff]);
+    v::linear_gradient(&mut s, p::rect(76.0, 24.0, 16.0, 48.0), v::GradientAxis::Vertical,
+        &[0x00000000, 0xff0000ff]);
     move s
 }
 

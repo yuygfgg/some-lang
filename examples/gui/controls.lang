@@ -1,0 +1,343 @@
+// Each tab borrows the same model. Only the visible tab builds a view.
+import view;
+import view/controls as c;
+import view/qt as qt;
+import ./records as records;
+import /bytes as bytes;
+import /string as str;
+import /num as num;
+import /unwrap;
+
+export struct Model {
+    tab: i64;
+    dark: bool;
+    confirm: bool;
+    revision: i64;
+    notice: bool;
+    country: i64;
+    place: i64;
+    travel: i64;
+    popup: i64;
+    query: str::String;
+    layers: Array<i64>;
+    lower: i64;
+    upper: i64;
+    score: i64;
+    level: i64;
+    loading: bool;
+    hour: c::TimeOfDay;
+    day: c::Date;
+    year: i64;
+    month: i64;
+    section: Option<i64>;
+    records: records::Browser;
+    color: c::Hsva;
+    sample: c::Hsva;
+    entry: str::String;
+    reveal: bool;
+    help: bool;
+}
+
+export enum Msg {
+    Tab(i64), Theme, Reset, Confirm(bool), Notify, Hide(i64),
+    Choice(i64, c::ChoiceEvent), Travel(i64), Layer(i64),
+    Level(i64), Range(c::RangeChange), Score(i64), Loading,
+    Date(c::DateEvent), Time(c::TimeOfDay), Section(Option<i64>),
+    Browse(records::Action), Color(c::Hsva), Sample(c::ColorEvent),
+    Entry(str::String), Reveal, Help, Examples(bool), Fill(&[u8]),
+}
+
+export fn boot() -> Model {
+    Model {
+        tab: 1, dark: false, confirm: false, revision: 0, notice: false,
+        country: 2, place: 1, travel: 1, popup: 0, query: str::new(), layers: [1, 3],
+        lower: 20, upper: 80, score: 4, level: 65, loading: false,
+        hour: c::TimeOfDay { hour: 8, minute: 30 },
+        day: c::Date { year: 2028, month: 2, day: 29 }, year: 2028, month: 2,
+        section: Option::Some(1), records: records::initial(),
+        color: c::hsva(0xff28796a), sample: c::hsva(0xff28796a),
+        entry: str::from("Pine 2028").unwrap(), reveal: false, help: false,
+    }
+}
+
+fn toggle(ids: &mut Array<i64>, id: i64) -> void {
+    for (i in 0..len(&(*ids)[..])) {
+        if ((*ids)[i] == id) { let _ = remove(ids, i); return; }
+    }
+    push(move ids, id);
+}
+
+fn show(m: &mut Model) -> void {
+    (*m).revision += 1;
+    (*m).notice = true;
+}
+
+export fn update(m: &mut Model, msg: Msg) -> void {
+    match (move msg) {
+        Msg::Tab(id) => {
+            (*m).tab = id;
+            (*m).notice = false;
+            (*m).query = str::new();
+            (*m).reveal = false;
+        },
+        Msg::Theme => { (*m).dark = !(*m).dark; },
+        Msg::Reset => { (*m).confirm = true; },
+        Msg::Confirm(yes) => {
+            (*m).confirm = false;
+            if (yes) {
+                let @defaults = boot();
+                defaults.revision = (*m).revision;
+                *m = move defaults;
+                show(move m);
+            }
+        },
+        Msg::Notify => show(move m),
+        Msg::Hide(id) => { if (id == (*m).revision) { (*m).notice = false; } },
+        Msg::Choice(field, event) => match (move event) {
+            c::ChoiceEvent::Open => { (*m).popup = field; (*m).query = str::new(); },
+            c::ChoiceEvent::Dismiss => { (*m).popup = 0; },
+            c::ChoiceEvent::Search(value) => { (*m).query = move value; },
+            c::ChoiceEvent::Select(id) => {
+                if (field == 1) { (*m).country = id; } else { (*m).place = id; }
+                (*m).popup = 0;
+            },
+        },
+        Msg::Travel(id) => { (*m).travel = id; },
+        Msg::Layer(id) => toggle(&mut (*m).layers, id),
+        Msg::Level(n) => { (*m).level = n; },
+        Msg::Range(c::RangeChange::Lower(n)) => { (*m).lower = n; },
+        Msg::Range(c::RangeChange::Upper(n)) => { (*m).upper = n; },
+        Msg::Score(n) => { (*m).score = n; },
+        Msg::Loading => { (*m).loading = !(*m).loading; },
+        Msg::Date(event) => match (event) {
+            c::DateEvent::Open => { (*m).popup = 3; },
+            c::DateEvent::Dismiss => { (*m).popup = 0; },
+            c::DateEvent::Month(y, n) => { (*m).year = y; (*m).month = n; },
+            c::DateEvent::Select(date) => {
+                (*m).day = date;
+                (*m).year = date.year;
+                (*m).month = date.month;
+                (*m).popup = 0;
+            },
+        },
+        Msg::Time(value) => { (*m).hour = value; },
+        Msg::Section(id) => { (*m).section = id; },
+        Msg::Browse(action) => records::update(&mut (*m).records, action),
+        Msg::Color(value) => { (*m).color = value; },
+        Msg::Sample(event) => match (event) {
+            c::ColorEvent::Open => { (*m).sample = (*m).color; (*m).popup = 4; },
+            c::ColorEvent::Dismiss => { (*m).popup = 0; },
+            c::ColorEvent::Change(value) => { (*m).sample = value; },
+            c::ColorEvent::Apply(value) => { (*m).color = value; (*m).popup = 0; },
+        },
+        Msg::Entry(value) => { (*m).entry = move value; },
+        Msg::Reveal => { (*m).reveal = !(*m).reveal; },
+        Msg::Help => { (*m).help = !(*m).help; },
+        Msg::Examples(open) => { (*m).popup = if (open) { 5 } else { 0 }; },
+        Msg::Fill(value) => {
+            (*m).entry = str::from(value).unwrap();
+            (*m).popup = 0;
+        },
+    }
+}
+
+fn caption(label: &[u8]) -> View<Msg> {
+    text(label).size(14).bold().into_view()
+}
+
+fn field(label: &[u8], control: View<Msg>) -> View<Msg> {
+    column([caption(label), move control]).spacing(8).width(layout::Length::Fill).into_view()
+}
+
+fn panel(title: &[u8], body: Array<View<Msg>>) -> View<Msg> {
+    column([
+        text(title).bold().size(19).into_view(),
+        c::horizontal_rule().into_view(),
+        column(move body).spacing(18).width(layout::Length::Fill).into_view(),
+    ]).padding(22).spacing(16).style(c::card).width(layout::Length::Fill)
+        .constraints(0.0, 0.0, 396.0, -1.0).into_view()
+}
+
+fn pair(a: View<Msg>, b: View<Msg>) -> View<Msg> {
+    c::wrapping_row([move a, move b]).spacing(20).align_x(layout::Align::Center)
+        .align_y(layout::Align::Stretch).into_view()
+}
+
+fn destinations() -> Array<c::Choice> {
+    [c::choice(1, "North Beach"), c::choice(2, "Pine Valley"),
+        c::choice(3, "Cedar Grove"), c::choice(4, "Cloud Rest")]
+}
+
+fn options(m: &Model) -> View<Msg> {
+    let countries = [c::choice(1, "Canada"), c::choice(2, "Iceland"), c::choice(3, "Norway")];
+    let places = destinations();
+    let modes = [c::choice(1, "Walk"), c::choice(2, "Bike"), c::choice(3, "Drive")];
+    let left = panel("Trip planner", [
+        field("Country", c::pick_list("Country", &countries[..], Option::Some((*m).country),
+            (*m).popup == 1).map(|e| Msg::Choice(1, move e))),
+        field("Destination", c::combo_box("Destination", &places[..], Option::Some((*m).place),
+            (*m).popup == 2, str::as_bytes(&(*m).query)).map(|e| Msg::Choice(2, move e))),
+        field("Travel mode", c::segmented(&modes[..], Option::Some((*m).travel)).map(|id| Msg::Travel(id))),
+        button("Show notification").on_press(Msg::Notify).style(c::quiet).into_view(),
+    ]);
+    let layers = [c::choice(1, "Elevation"), c::choice(2, "Landmarks"),
+        c::choice(3, "Trail names"), c::choice(4, "Waypoints"), c::choice(5, "Water sources")];
+    let @chips = array::<View<Msg>>();
+    for (id in &(*m).layers[..]) {
+        let name = str::as_bytes(&layers[(*id - 1) as usize].label);
+        push(&mut chips, c::chip(name, Msg::Layer(*id)).key(*id).into_view());
+    }
+    if (len(&chips[..]) == 0) { push(&mut chips, text("No layers selected").size(14).into_view()); }
+    let right = panel("Map layers", [
+        c::multi_select(&layers[..], &(*m).layers[..]).height(188).map(|id| Msg::Layer(id)),
+        field("Selected layers", c::wrapping_row(move chips).spacing(8).into_view()),
+    ]);
+    pair(move left, move right)
+}
+
+fn percent(n: i64) -> Array<u8> {
+    let @value = num::format_radix(n, 10).unwrap();
+    bytes::append(&mut value, "%");
+    move value
+}
+
+fn values(m: &Model) -> View<Msg> {
+    let @range = percent((*m).lower);
+    bytes::append(&mut range, " to ");
+    let high = percent((*m).upper);
+    bytes::append(&mut range, &high[..]);
+    let left = panel("Adjustments", [
+        field("Level", c::formatted_stepper("Level", 0, 100, (*m).level, 5, percent)
+            .width(148).height(36).on_event(|n| Msg::Level(n)).into_view()),
+        field(&range[..], c::range_slider("Low", "High", 0, 100, (*m).lower, (*m).upper, 5)
+            .map(|e| Msg::Range(e))),
+        field("Rating", c::rating("Rating", 5, (*m).score).width(180).height(38)
+            .on_event(|n| Msg::Score(n)).into_view()),
+        c::switch("Indeterminate progress", (*m).loading).on_press(Msg::Loading).into_view(),
+    ]);
+    let value = percent((*m).level);
+    let indicator: View<Msg> = if ((*m).loading) { c::spinner("Loading") }
+        else { c::progress_ring("Level indicator", 0, 100, (*m).level) };
+    let display: View<Msg> = column([
+        (move indicator).width(122).height(122),
+        text(&value[..]).bold().size(24).into_view(),
+        c::progress("Level bar", 0, 100, (*m).level),
+    ]).width(188).spacing(18).align_x(layout::Align::Center).into_view();
+    let slider = c::vertical_slider("Level slider", 0, 100, (*m).level, 5)
+        .on_event(|n| Msg::Level(n)).height(212).into_view();
+    let right = panel("Linked values", [
+        row([move slider, move display]).spacing(36).width(layout::Length::Fill)
+            .align_x(layout::Align::Center).align_y(layout::Align::Center).into_view(),
+    ]);
+    pair(move left, move right)
+}
+
+fn schedule(m: &Model) -> View<Msg> {
+    let year = (*m).year;
+    let month = (*m).month;
+    let day = Option::Some((*m).day);
+    let left = panel("Calendar", [
+        c::calendar(year, month, day).width(layout::Length::Fill).into_view().map(|e| Msg::Date(e)),
+    ]);
+    let sections = [c::choice(1, "Date controls"), c::choice(2, "Time controls")];
+    let right = panel("Departure", [
+        field("Date", c::date_picker("Departure date", year, month, day, (*m).popup == 3)
+            .map(|e| Msg::Date(e))),
+        field("Time", c::time_picker("Departure", (*m).hour).map(|t| Msg::Time(t))),
+        c::accordion(&sections[..], (*m).section, |id| Msg::Section(id), |id| {
+            let note = if (id == 1) { "Use the arrow keys to move by day or week. Press Enter to select a date." }
+                else { "Use the plus and minus buttons to set the hour and minute separately." };
+            text(note).size(14).wrap().width(layout::Length::Fill).into_view()
+        }).into_view(),
+    ]);
+    pair(move left, move right)
+}
+
+fn colors(m: &Model) -> View<Msg> {
+    let ink = c::argb((*m).color);
+    let sample = if ((*m).popup == 4) { (*m).sample } else { (*m).color };
+    let left = panel("Color panel", [c::color_panel("Ink", (*m).color).map(|color| Msg::Color(color))]);
+    let right = panel("Preview", [
+        c::color_swatch(ink).rounded(10).width(layout::Length::Fill).height(146).into_view(),
+        field("Edit in a popup", c::color_picker("Sample", sample, (*m).popup == 4).map(|e| Msg::Sample(e))),
+    ]);
+    pair(move left, move right)
+}
+
+fn inputs(m: &Model) -> View<Msg> {
+    let places = destinations();
+    let list = c::searchable_list("Find a destination", &places[..],
+        Option::Some((*m).place), str::as_bytes(&(*m).query));
+    let left = panel("Destination list", [
+        (move list).map(|e| Msg::Choice(2, move e)),
+        text("The trip planner uses the same selection.").size(14).wrap().into_view(),
+    ]);
+    let @sample = text_input("Sample text", str::as_bytes(&(*m).entry)).on_input(|s| Msg::Entry(move s));
+    if (!(*m).reveal) { sample = (move sample).secure(); }
+    let presets = [
+        c::MenuItem::Action(1, "Two words", "", Msg::Fill("Pine Valley")),
+        c::MenuItem::Action(2, "Six digits", "", Msg::Fill("123456")),
+        c::MenuItem::Separator,
+        c::MenuItem::Action(3, "Clear field", "", Msg::Fill("")),
+    ];
+    let menu = c::menu_button(button("Examples").on_press(Msg::Examples(true)).style(c::quiet),
+        move presets, (*m).popup == 5, Msg::Examples(false));
+    let note = text("Each dot represents one character. You can paste text. Copy and cut are off while the text is hidden.")
+        .wrap().size(14).width(layout::Length::Fill).into_view();
+    let right = panel("Masked input", [
+        c::banner("Use sample text only.", c::Tone::Neutral, Option::None).into_view(),
+        field("Sample text", (move sample).into_view()),
+        row([
+            c::switch("Show text", (*m).reveal).on_press(Msg::Reveal).into_view(),
+            c::spacer().into_view(), move menu,
+        ]).width(layout::Length::Fill).align_y(layout::Align::Center).into_view(),
+        c::disclosure("Editing tips", (*m).help, Msg::Help, move note).into_view(),
+    ]);
+    pair(move left, move right)
+}
+
+fn header(m: &Model) -> View<Msg> {
+    let tabs = [c::choice(1, "Choices"), c::choice(2, "Values"), c::choice(3, "Calendar"),
+        c::choice(4, "Records"), c::choice(5, "Colors"), c::choice(6, "Inputs")];
+    let bar = row([
+        text("Control gallery").size(24).bold().width(layout::Length::Fill).into_view(),
+        c::switch("Dark mode", (*m).dark).on_press(Msg::Theme).into_view(),
+        c::vertical_rule().height(24).into_view(),
+        button("Reset").on_press(Msg::Reset).style(c::quiet).into_view().tooltip("Restore all defaults"),
+    ]).spacing(10).align_y(layout::Align::Center).width(layout::Length::Fill).into_view();
+    let strip = c::tabs(&tabs[..], Option::Some((*m).tab)).map(|id| Msg::Tab(id));
+    column([move bar, move strip]).width(layout::Length::Fill).padding([14, 16]).spacing(12)
+        .style(|t| paint().background((*t).surface)).into_view()
+}
+
+export fn screen(m: &Model) -> View<Msg> {
+    let t = if ((*m).dark) { c::dark() } else { c::light() };
+    let page = match ((*m).tab) {
+        1 => options(m),
+        2 => values(m),
+        3 => schedule(m),
+        4 => records::browser(&(*m).records).map(|action| Msg::Browse(action)),
+        5 => colors(m),
+        _ => inputs(m),
+    };
+    let content = container((move page).key((*m).tab)).padding(24)
+        .constraints(0.0, 0.0, 860.0, -1.0).width(layout::Length::Fill).into_view();
+    let viewport = scrollable(container(move content).align_x(layout::Align::Center)
+        .width(layout::Length::Fill).into_view())
+        .width(layout::Length::Fill).height(layout::Length::Fill).into_view();
+    let body = column([header(m), c::horizontal_rule().into_view(), move viewport])
+        .spacing(0).width(layout::Length::Fill).height(layout::Length::Fill).into_view();
+    let @layers = [move body];
+    if ((*m).notice) {
+        push(&mut layers, c::toast((*m).revision, "Changes saved for this session", c::Tone::Success,
+            3000, |id| Msg::Hide(id)));
+    }
+    let root = stack(move layers).width(layout::Length::Fill).height(layout::Length::Fill).into_view();
+    c::confirm_dialog(move root, (*m).confirm, "Reset controls?", "This restores all tabs to their initial values.",
+        "Reset all", |yes| Msg::Confirm(yes)).theme(t).fill(t.background)
+}
+
+fn main() -> void {
+    let b = qt::backend();
+    application(boot, update, screen).title("Control gallery").size(860, 620).min_size(420, 300).run(&b).unwrap();
+}

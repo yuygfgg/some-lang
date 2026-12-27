@@ -1,0 +1,71 @@
+import view;
+import view/platform as p;
+import view/platform/vector as v;
+import /math as math;
+import ./numeric as n;
+import ./marks;
+
+struct Ring { turn: f64; }
+
+export fn progress_ring<M>(label: &[u8], minimum: i64, maximum: i64, current: i64) -> View<M> {
+    if (minimum == maximum) { abort(); }
+    custom(label, Ring { turn: 0.0 }, n::limits(minimum, maximum, current, 1))
+        .width(40).height(40).range(n::read).role(Role::Progress).into_view()
+}
+
+export fn spinner<M>(label: &[u8]) -> View<M> {
+    custom(label, Ring { turn: 0.0 }, p::no_range()).width(24).height(24).role(Role::Progress).into_view()
+}
+
+impl interact<p::ValueRange, ()>(w: &mut Ring, range: &p::ValueRange, e: &Interaction) {
+    let @reply = idle::<()>();
+    if ((*range).step > 0.0 || (*e).reduced_motion) {
+        (*w).turn = 0.0;
+        return move reply;
+    }
+    // Sample time directly so a missed frame does not slow the rotation.
+    let now = (*e).input.time_ms;
+    (*w).turn = ((now % 1200) as f64) / 1200.0;
+    reply.effects.redraw = true;
+    if (now <= 0xffffffffffffffff - 32) { reply.effects.deadline = Option::Some(now + 32); }
+    move reply
+}
+
+// Cover at most a quarter turn with each cubic. The end tangents are
+// perpendicular to the two radii. A positive sweep starts clockwise at noon.
+fn arc(s: &mut p::Scene, x: f64, y: f64, radius: f64, start: f64, sweep: f64, ink: u32, width: f64) -> void {
+    let count = math::ceil(sweep * 4.0) as usize;
+    let angle = math::tau() * start;
+    let delta = math::tau() * sweep / (count as f64);
+    let factor = (4.0 / 3.0) * math::tan(delta * 0.25);
+    let @a = math::sin(angle) * radius;
+    let @b = -math::cos(angle) * radius;
+    let @path = [v::Segment::Move(x + a, y + b)];
+    for (i in 0..count) {
+        let next = angle + delta * ((i + 1) as f64);
+        let c = math::sin(next) * radius;
+        let d = -math::cos(next) * radius;
+        push(&mut path, v::Segment::Cubic(x + a - b * factor, y + b + a * factor,
+            x + c + d * factor, y + d - c * factor, x + c, y + d));
+        a = c;
+        b = d;
+    }
+    v::stroke(move s, &path[..], ink, width);
+}
+
+impl draw_widget<p::ValueRange>(w: &mut Ring, range: &p::ValueRange, d: &Drawing, s: &mut p::Scene) {
+    let b = (*d).bounds;
+    let size = math::min(b.w, b.h);
+    if (size <= 0.0) { return; }
+    let x = b.x + b.w * 0.5;
+    let y = b.y + b.h * 0.5;
+    let radius = size * 0.5;
+    let width = size * 0.1;
+    let t = (*d).theme;
+    let sweep = if ((*range).step > 0.0) { n::fraction(*range) } else { 0.28 };
+    let base = if (sweep == 1.0) { t.accent } else { t.outline };
+    shape(&mut *s, p::rect(x - radius, y - radius, size, size), radius, base, width);
+    if (sweep > 0.0 && sweep < 1.0) {
+        arc(move s, x, y, radius - width * 0.5, (*w).turn, sweep, t.accent, width);
+    }
+}

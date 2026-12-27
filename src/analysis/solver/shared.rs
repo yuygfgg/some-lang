@@ -1,11 +1,11 @@
-//! Model the callbacks that can reach a claim, including publications
+//! Model the resources that can reach a claim, including publications
 //! through other handles. An allocation site can run more than once.
-//! Distinguish the initial callback bindings of a generic factory without
-//! allocating a fresh analysis identity on every iteration.
+//! Distinguish the initial payloads of a generic factory without allocating
+//! a fresh analysis identity on every iteration.
 use super::*;
 use crate::analysis::facts::CompletionObligation;
 use crate::analysis::prepare::env_bearing_value_type;
-use crate::analysis::shape::{FieldStep, MemberStep};
+use crate::analysis::shape::{FieldStep, MemberStep, OwnershipConvention};
 use crate::analysis::transfer::{self, CheckedEdges};
 use crate::ids::{GroupOriginId, IdOverflow, PlaceId, TypeId};
 use crate::mir::CallArgument;
@@ -37,7 +37,7 @@ impl CallbackPath {
 
 #[derive(Default)]
 pub(super) struct SharedCalls {
-    origins: BTreeMap<(SlotId, TypeId, Targets), GroupOriginId>,
+    origins: BTreeMap<(SlotId, TypeId, Published), GroupOriginId>,
     payloads: BTreeMap<TypeId, Protocol>,
     next: IdCounter<GroupOriginId>,
 }
@@ -50,7 +50,7 @@ impl SharedCalls {
         value: &Published,
     ) -> Result<GroupOriginId, IdOverflow> {
         use std::collections::btree_map::Entry;
-        let key = (slot, ty, value.targets.clone());
+        let key = (slot, ty, value.clone());
         match self.origins.entry(key) {
             Entry::Occupied(e) => Ok(*e.get()),
             Entry::Vacant(e) => Ok(*e.insert(self.next.alloc()?)),
@@ -80,15 +80,25 @@ impl Protocol {
 
 /// Paths are relative to the payload. Slots in a constructor, a guard
 /// destructor and a new claim typically belong to different bodies.
-#[derive(Default)]
+#[derive(Clone, Default, Eq, PartialEq, Ord, PartialOrd)]
 struct Published {
     targets: Targets,
     captures: BTreeMap<(CallbackPath, usize), Capture>,
+    references: BTreeSet<Vec<MemberStep>>,
+    // None means no publication has been observed. An empty set means
+    // that no exclusion holds for every observed publication.
+    excluded: Option<BTreeSet<(Vec<MemberStep>, Exclusion)>>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+enum Exclusion {
+    EmptyArray,
+    InactivePayload,
 }
 
 /// Every implementation that uses this field must initialize it.
 /// A reference in any implementation keeps the lender borrowed.
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd)]
 struct Capture {
     full: bool,
     borrowed: bool,
@@ -120,6 +130,19 @@ impl Published {
         for (key, &value) in &incoming.captures {
             changed |= self.record_capture(key.clone(), value);
         }
+        for path in &incoming.references {
+            changed |= self.references.insert(path.clone());
+        }
+        if let Some(incoming) = &incoming.excluded {
+            if let Some(known) = &mut self.excluded {
+                let before = known.len();
+                known.retain(|fact| incoming.contains(fact));
+                changed |= known.len() != before;
+            } else {
+                self.excluded = Some(incoming.clone());
+                changed = true;
+            }
+        }
         changed
     }
 
@@ -127,6 +150,31 @@ impl Published {
         let BaseState::Reachable { may, must } = base else {
             return;
         };
+        // Only a known group supplies guarantees. An untracked input
+        // can still contain a value supplied outside this program.
+        if transfer::shared_origin(must, claim).is_some() {
+            for (path, exclusion) in self.excluded.iter().flatten() {
+                shape.visit_member_sources(payload, path, &mut |slot| match exclusion {
+                    Exclusion::EmptyArray => {
+                        must.insert(MustFact::EmptyArray(slot));
+                        transfer::empty_summary(shape, must, slot);
+                    }
+                    Exclusion::InactivePayload => {
+                        must.insert(MustFact::InactivePayload(slot));
+                    }
+                });
+            }
+        }
+        // Paths can cross bodies. Loan roles belong to the current
+        // handle and must never come from another constructor or claim.
+        if !self.references.is_empty() {
+            let grants = transfer::loans_held_by(may, claim);
+            for path in &self.references {
+                shape.visit_member_sources(payload, path, &mut |slot| {
+                    may.extend(grants.iter().map(|&loan| MayFact::held_by(loan, slot)));
+                });
+            }
+        }
         for (path, id) in &self.targets {
             path.visit(shape, payload, |slot| {
                 may.insert(MayFact::implementation(slot, *id));
@@ -163,21 +211,7 @@ impl Published {
 impl ProgramSolver<'_> {
     /// A constructor can know the indices of an array that has no fixed
     /// length at a later claim. Use the same paths as array member transfers.
-    fn callback_path(
-        &self,
-        shape: &ContextShape,
-        root: SlotId,
-        ty: TypeId,
-        slot: SlotId,
-    ) -> Option<CallbackPath> {
-        let field_ty = if slot == root {
-            ty
-        } else {
-            shape.field_value_type(slot)?
-        };
-        if !env_bearing_value_type(self.types, self.definitions, field_ty) {
-            return None;
-        }
+    fn member_path(shape: &ContextShape, root: SlotId, slot: SlotId) -> Option<Vec<MemberStep>> {
         let owner = shape.summary_owner(slot).unwrap_or(slot);
         let mut source = owner;
         let mut path = Vec::new();
@@ -197,7 +231,27 @@ impl ProgramSolver<'_> {
                 .find(|(_, field)| **field == slot)?;
             path.push(MemberStep::Each);
             path.extend(suffix);
-        } else if shape.is_owned_array_slot(slot) {
+        }
+        Some(path)
+    }
+
+    fn callback_path(
+        &self,
+        shape: &ContextShape,
+        root: SlotId,
+        ty: TypeId,
+        slot: SlotId,
+    ) -> Option<CallbackPath> {
+        let field_ty = if slot == root {
+            ty
+        } else {
+            shape.field_value_type(slot)?
+        };
+        if !env_bearing_value_type(self.types, self.definitions, field_ty) {
+            return None;
+        }
+        let mut path = Self::member_path(shape, root, slot)?;
+        if shape.summary_owner(slot).is_none() && shape.is_owned_array_slot(slot) {
             path.push(MemberStep::Each);
         }
         Some(CallbackPath {
@@ -217,10 +271,42 @@ impl ProgramSolver<'_> {
         let BaseState::Reachable { may, must } = base else {
             return value;
         };
+        let mut excluded = BTreeSet::new();
+        for slot in shape.value_slots(root) {
+            // Only empty resource families need a proof at the claim.
+            // Tracking the lengths of unrelated data buffers would split
+            // contexts whenever a worker fills or drains such a buffer.
+            let fact = if must.contains(&MustFact::EmptyArray(slot))
+                && (!shape.reference_paths(slot).is_empty()
+                    || !shape.callback_paths(slot).is_empty())
+            {
+                Exclusion::EmptyArray
+            } else if must.contains(&MustFact::InactivePayload(slot)) {
+                Exclusion::InactivePayload
+            } else {
+                continue;
+            };
+            // A fact about one concrete index cannot describe every
+            // element. This also applies to summaries below that index.
+            if shape.in_owned_array_payload(shape.summary_owner(slot).unwrap_or(slot)) {
+                continue;
+            }
+            if let Some(path) = Self::member_path(shape, root, slot) {
+                excluded.insert((path, fact));
+            }
+        }
+        value.excluded = Some(excluded);
         // A set of possible implementations shares one environment layout.
         // Visit each capture once, including in nested erased callbacks.
         let mut callbacks = BTreeMap::<SlotId, Vec<ImplementationId>>::new();
         for &fact in may {
+            if let MayFact::HeldBy(_, slot, _) = fact {
+                if shape.slot_convention(slot) == Some(OwnershipConvention::Reference) {
+                    if let Some(path) = Self::member_path(shape, root, slot) {
+                        value.references.insert(path);
+                    }
+                }
+            }
             if let MayFact::Implementation(slot, id) = fact {
                 callbacks.entry(slot).or_default().push(id);
             }
@@ -291,9 +377,12 @@ impl ProgramSolver<'_> {
                 for (_, base) in input.iter() {
                     initial.join(&self.published_value(shape, source, ty, base));
                 }
-                // A later publication can still supply a callback when
-                // the initial value has none. It uses the unknown origin.
-                if initial.targets.is_empty() {
+                // A later publication from an untracked constructor is
+                // visible through every handle with this payload type.
+                if initial.targets.is_empty()
+                    && initial.references.is_empty()
+                    && initial.excluded.as_ref().is_none_or(BTreeSet::is_empty)
+                {
                     return Ok(());
                 }
                 let id = self
@@ -321,10 +410,8 @@ impl ProgramSolver<'_> {
                     let Some(must) = base.must() else { continue };
                     let origin = transfer::shared_origin(must, claim);
                     let value = self.published_value(shape, *payload, ty, base);
-                    if !value.targets.is_empty() {
-                        let protocol = self.shared_calls.payloads.entry(ty).or_default();
-                        changed |= protocol.writes.entry(origin).or_default().join(&value);
-                    }
+                    let protocol = self.shared_calls.payloads.entry(ty).or_default();
+                    changed |= protocol.writes.entry(origin).or_default().join(&value);
                 }
             }
             IntrinsicCall::SharedTryClaim => {

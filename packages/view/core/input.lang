@@ -1,4 +1,5 @@
 import view/platform as p;
+import ./builder as b;
 import ./frame as f;
 import ./focus as traversal;
 import ./tree as t;
@@ -87,6 +88,11 @@ fn pointer<B: p::Display>(backend: &B, ui: &mut u::Surface, event: &Delivery,
     if ((*ui).status.hover != hit) {
         (*ui).status.hover = hit;
         u::invalidate(&mut *ui, 1);
+    }
+    if (down || up || (*ui).capture != 0) {
+        u::hint(&mut *ui, u::Hint::Hidden);
+    } else {
+        u::hint(&mut *ui, u::Hint::Pointer);
     }
     if (down) {
         u::cancel(&mut *ui);
@@ -226,6 +232,19 @@ fn activation_key(key: w::Key) -> bool {
     match (key) { w::Key::Enter => true, w::Key::Space => true, _ => false, }
 }
 
+// Keep editor motion, custom key handlers and input method composition local.
+fn navigation_key(node: &t::Node, key: w::Key) -> bool {
+    match ((*node).kind) {
+        b::Kind::Button => match (key) {
+            w::Key::Left => true, w::Key::Right => true, w::Key::Home => true, w::Key::End => true,
+            w::Key::Up => true, w::Key::Down => true, _ => false,
+        },
+        b::Kind::Field => len(&(*node).state.editor.preedit[..]) == 0 &&
+            match (key) { w::Key::Up => true, w::Key::Down => true, _ => false, },
+        _ => false,
+    }
+}
+
 fn widget_action(ui: &mut u::Surface, id: u64, role: w::Role, action: Action, repeat: bool) -> Option<w::Phase> {
     match (action) {
         Action::KeyDown(key) => {
@@ -272,6 +291,7 @@ fn keyboard<B: p::Display>(backend: &B, ui: &mut u::Surface, event: &Delivery,
             }
         },
         Action::KeyDown(w::Key::Escape) => {
+            u::hint(&mut *ui, u::Hint::Hidden);
             u::cancel(&mut *ui);
             if ((*ui).displayed.modal != 0) { dismiss(&*ui, move batch); return; }
         },
@@ -289,6 +309,13 @@ fn keyboard<B: p::Display>(backend: &B, ui: &mut u::Surface, event: &Delivery,
     if (id == 0) { return; }
     if (!u::valid_focus(&*ui, id)) { return; }
     let i = match (u::index(&*ui, id)) { Option::Some(j) => j, _ => { return; }, };
+    match (action) {
+        Action::KeyDown(key) => {
+            if (!input.shift && !input.control && !input.alt && !input.meta &&
+                navigation_key(&(*ui).tree.nodes[i], key) && u::navigate(&mut *ui, key)) { return; }
+        },
+        _ => {},
+    }
     // Printable keys have a separate text commit. A physical key report
     // must not clear preedit or advance the field's selection.
     let role = (*ui).tree.nodes[i].role;
@@ -435,12 +462,13 @@ export fn dispatch<B: p::Display, M>(backend: &B, ui: &mut u::Surface, event: &D
         Action::Leave => {
             (*ui).status.hover = 0;
             (*ui).pointer = false;
+            u::hint(&mut *ui, u::Hint::Hidden);
             u::invalidate(&mut *ui, 1);
         },
         Action::Close(_) => {}, Action::Error => {}, Action::Appearance => {}, Action::Ignore => {},
         _ => keyboard(backend, &mut *ui, event, &mut batch),
     }
-    let traverse = match (action) { Action::Presented => true, Action::KeyDown(w::Key::Tab) => true, _ => false, };
+    let traverse = match (action) { Action::Presented => true, Action::KeyDown(_) => true, _ => false, };
     if (traverse && (*ui).status.keyboard && (*ui).status.focus != previous) {
         reveal_focus(move ui, &mut batch);
     }

@@ -54,14 +54,156 @@ pub(super) struct OpenReceiver<'a> {
     pub(super) needs_context: bool,
 }
 
+enum Callee<'a> {
+    Declaration(&'a FnDef),
+    Value(Type),
+}
+
+impl<'a> Callee<'a> {
+    fn declaration(self) -> Option<&'a FnDef> {
+        match self {
+            Self::Declaration(f) => Some(f),
+            Self::Value(_) => None,
+        }
+    }
+
+    fn known_result(self) -> Option<Type> {
+        match self {
+            Self::Declaration(f) if f.generics.is_empty() => Some(f.result.clone()),
+            Self::Value(Type {
+                kind: TypeKind::Function { result, .. },
+                ..
+            }) => Some(*result),
+            _ => None,
+        }
+    }
+}
+
 impl Elaborator {
+    // A call can require context even when its result is a bare parameter
+    // with no nominal head for selector lookup.
+    pub(super) fn needs_context(&self, expr: &Expr, scope: &Scope) -> bool {
+        let call = match &strip_parens(expr).kind {
+            ExprKind::Block(b) | ExprKind::UnsafeBlock(b) => {
+                return self.block_needs_context(b, scope)
+            }
+            ExprKind::Array(parts) => {
+                return parts.iter().all(|part| self.needs_context(part, scope))
+            }
+            ExprKind::If(i) => return self.if_needs_context(i, scope),
+            ExprKind::Match(m) => return m.arms.iter().all(|a| self.needs_context(&a.body, scope)),
+            ExprKind::Call(call) => call,
+            _ => return false,
+        };
+        if let Some(input) = self.open_call(expr, scope) {
+            return input.needs_context;
+        }
+        self.callee(call, scope)
+            .and_then(Callee::declaration)
+            .is_some_and(|f| self.registry.needs_result_context(f, &[]))
+    }
+
+    // Planning and elaboration must agree on overloads and callable fields.
+    pub(super) fn lookup_selector(
+        &self,
+        field: &FieldExpr,
+        actual: Option<&Type>,
+        scope: &Scope,
+    ) -> Outcome<(Option<selectors::SelectorCall>, Option<Type>)> {
+        let member = actual.and_then(|ty| self.field_type(ty, &field.field, scope));
+        let receiver = actual
+            .map(selectors::Receiver::Known)
+            .or_else(|| self.open_receiver(&field.base, scope));
+        let Some(receiver) = receiver else {
+            return Ok((None, member));
+        };
+        let callable = member
+            .as_ref()
+            .is_some_and(|ty| matches!(ty.kind, TypeKind::Function { .. }));
+        let selected = selectors::resolve(
+            field,
+            receiver,
+            callable,
+            self.functions.values(),
+            &self.registry,
+        )?;
+        Ok((selected, member))
+    }
+
+    // Read an existing type without visiting a receiver's arguments or
+    // evaluating an index. Only the ordinary call pass lowers expressions.
+    fn known_receiver(&self, expr: &Expr, scope: &Scope) -> Option<Type> {
+        match &strip_parens(expr).kind {
+            ExprKind::Path(path) if path.segments.len() == 1 => {
+                scope.locals.get(&path.segments[0].name)?.ty.clone()
+            }
+            ExprKind::Call(call) => self.callee(call, scope)?.known_result(),
+            ExprKind::Field(field) => {
+                let base = self.known_receiver(&field.base, scope)?;
+                self.field_type(&base, &field.field, scope)
+            }
+            ExprKind::Index(index) => {
+                expressions::element_type(&self.known_receiver(&index.base, scope)?)
+            }
+            ExprKind::Unary(unary) => {
+                let base = self.known_receiver(&unary.expr, scope)?;
+                match unary.op {
+                    UnaryOp::Move => Some(base),
+                    UnaryOp::Deref => expressions::deref_type(base),
+                    UnaryOp::Ref | UnaryOp::RefMut => {
+                        Some(reference(unary.op == UnaryOp::RefMut, base))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn callee(&self, call: &CallExpr, scope: &Scope) -> Option<Callee<'_>> {
+        let function = if let ExprKind::Field(field) = &call.callee.kind {
+            let receiver = self.known_receiver(&field.base, scope);
+            let (selected, member) = self.lookup_selector(field, receiver.as_ref(), scope).ok()?;
+            let Some(selector) = selected else {
+                return member.map(Callee::Value);
+            };
+            self.functions.get(&selector.name)?
+        } else if let Some((function, supplied)) = self.function_item(&call.callee, scope) {
+            supplied.is_empty().then_some(function)?
+        } else {
+            return self.known_receiver(&call.callee, scope).map(Callee::Value);
+        };
+        (!self.generators.contains(&function.name)).then_some(Callee::Declaration(function))
+    }
+
+    fn if_needs_context(&self, i: &IfExpr, scope: &Scope) -> bool {
+        self.block_needs_context(&i.then_branch, scope)
+            && i.else_branch
+                .as_ref()
+                .is_some_and(|b| self.else_needs_context(b, scope))
+    }
+
+    fn else_needs_context(&self, branch: &ElseBranch, scope: &Scope) -> bool {
+        match branch {
+            ElseBranch::Block(b) => self.block_needs_context(b, scope),
+            ElseBranch::If(i) => self.if_needs_context(i, scope),
+        }
+    }
+
+    fn block_needs_context(&self, block: &Block, scope: &Scope) -> bool {
+        match block.stmts.last().map(|stmt| &stmt.kind) {
+            Some(StmtKind::Expr {
+                expr,
+                semicolon: false,
+            }) => self.needs_context(expr, scope),
+            Some(StmtKind::Block(block)) => self.block_needs_context(block, scope),
+            _ => false,
+        }
+    }
+
     // Lookup only needs the nominal head. The enclosing call can still
     // supply missing type arguments during ordinary inference.
-    pub(super) fn open_receiver(
-        &self,
-        expr: &Expr,
-        scope: &Scope,
-    ) -> Option<selectors::Receiver<'_>> {
+    fn open_receiver(&self, expr: &Expr, scope: &Scope) -> Option<selectors::Receiver<'_>> {
         use selectors::Receiver;
         let path = match &expr.kind {
             ExprKind::Paren(inner) => return self.open_receiver(inner, scope),
@@ -112,11 +254,14 @@ impl Elaborator {
         };
         let (f, input) = match &call.callee.kind {
             ExprKind::Field(field) => {
-                let (sel, input) = self.open_selector(field, scope)?;
-                (
-                    self.functions.get(&sel.name)?,
-                    sel.borrow.is_none().then_some((sel.parameter, input)),
-                )
+                if let Some((sel, input)) = self.open_selector(field, scope) {
+                    (
+                        self.functions.get(&sel.name)?,
+                        sel.borrow.is_none().then_some((sel.parameter, input)),
+                    )
+                } else {
+                    (self.callee(call, scope)?.declaration()?, None)
+                }
             }
             ExprKind::Path(path) if path.segments.len() == 1 => {
                 let name = &path.segments[0].name;
@@ -135,30 +280,39 @@ impl Elaborator {
         if self.generators.contains(&f.name) {
             return None;
         }
-        // A modifier returning its receiver preserves both the nominal head
-        // and any need for context that its other arguments cannot supply.
-        let passthrough = input.filter(|(i, _)| registry::same_type(&f.params[*i].ty, &f.result));
-        let (head, producer, arguments, open) = match passthrough {
-            Some((i, origin)) => (
-                origin.head,
-                origin.producer,
-                origin.arguments,
-                origin.needs_context.then_some(i),
-            ),
-            None => {
-                let args = if matches!(call.callee.kind, ExprKind::Path(_)) {
-                    call.args.as_slice()
-                } else {
-                    &[]
-                };
-                (self.open_result(&f.name)?, f, args, None)
-            }
+        let args = if matches!(call.callee.kind, ExprKind::Path(_)) {
+            call.args.as_slice()
+        } else {
+            &[]
         };
+        // A conversion can change the nominal head without determining all
+        // its arguments. A modifier returning its receiver also forwards
+        // the original producer for callback inference.
+        let passthrough = input.filter(|(i, _)| registry::same_type(&f.params[*i].ty, &f.result));
+        let (head, producer, arguments) = match passthrough {
+            Some((_, origin)) => (origin.head, origin.producer, origin.arguments),
+            None => (self.open_result(&f.name)?, f, args),
+        };
+        let mut open = Vec::new();
+        if let Some((index, origin)) = input {
+            if origin.needs_context {
+                open.push(index);
+            }
+        }
+        // A literal with no independently typed element cannot determine
+        // the result of a generic operation such as a collection builder.
+        for (i, arg) in args.iter().enumerate() {
+            if matches!(strip_parens(&arg.expr).kind, ExprKind::Array(_))
+                && self.needs_context(&arg.expr, scope)
+            {
+                open.push(i);
+            }
+        }
         Some(OpenReceiver {
             head,
             producer,
             arguments,
-            needs_context: self.registry.needs_result_context(f, open),
+            needs_context: self.registry.needs_result_context(f, &open),
         })
     }
 
@@ -170,6 +324,12 @@ impl Elaborator {
         scope: &Scope,
     ) -> Option<(selectors::SelectorCall, OpenReceiver<'a>)> {
         let receiver = self.open_call(&field.base, scope)?;
+        if field.qualifier.is_empty()
+            && !receiver.needs_context
+            && receiver.head.has_generic_field(&field.field)
+        {
+            return None;
+        }
         selectors::resolve(
             field,
             receiver.head,

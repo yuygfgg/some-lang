@@ -1,15 +1,27 @@
 # Controls for `view`
 
-Use `import view;` and `import view/controls as c;` to build a draggable
-palette, apply a theme or compose a [virtual list](virtual_list.md). The
-controls use public widget and drawing operations. They have no Qt dependency.
+Use `import view;` and `import view/controls as c;` to build forms, browse
+records or choose a date, time or color. The controls use public widget
+and drawing operations. They have no Qt dependency. Try the
+[control gallery](../../../examples/gui/README.md#explore-the-control-gallery)
+to compare the controls in the light and dark themes.
 
 ## Quick lookup
 
 | Module | Reference |
 | --- | --- |
+| `view/controls/icons` | [`Icon`](icons.md#icon-enum) · [`icon`](icons.md#icon) · [`icon_button`](icons.md#icon_button) · [`button_with_icon`](icons.md#button_with_icon) · [`draw_icon`](icons.md#draw_icon) · [Custom SVG](../builders.md#svg) |
+| `view/controls/choices` | [`choice`](choices.md#choice) · [`segmented`](choices.md#segmented) · [`tabs`](choices.md#tabs) · [`list_box`](choices.md#list_box) · [`searchable_list`](choices.md#searchable_list) · [`multi_select`](choices.md#multi_select) · [`pick_list`](choices.md#pick_list) · [`combo_box`](choices.md#combo_box) · [`menu_button`](choices.md#menu_button) |
+| `view/controls/aids` | [`search_input`](aids.md#search_input) · [`chip`](aids.md#chip) · [`badge`](aids.md#badge) · [`icon_badge`](aids.md#icon_badge) · [`disclosure`](aids.md#disclosure) · [`accordion`](aids.md#accordion) |
+| `view/controls/tones` | [`Tone`](aids.md#tone) · [`ink`](aids.md#ink) · [`tint`](aids.md#tint) |
 | `view/controls/forms` | [`checkbox`](forms.md#checkbox) · [`radio`](forms.md#radio) · [`switch`](forms.md#switch) · [`Slider`](forms.md#slider-state) · [`slider`](forms.md#slider) · [`progress`](forms.md#progress) |
-| `view/controls/grid` | [`grid`](#grid) |
+| `view/controls/values` | [`vertical_slider`](values.md#vertical_slider) · [`range_slider`](values.md#range_slider) · [`stepper`](values.md#stepper) · [`formatted_stepper`](values.md#formatted_stepper) · [`rating`](values.md#rating) · [`progress_ring`](values.md#progress_ring) · [`spinner`](values.md#spinner) |
+| `view/controls/calendar` | [`Date`](calendar.md#date) · [`valid_date`](calendar.md#valid_date) · [`calendar`](calendar.md#calendar) · [`date_picker`](calendar.md#date_picker) · [`TimeOfDay`](calendar.md#timeofday) · [`time_picker`](calendar.md#time_picker) |
+| `view/controls/colors` | [`Hsva`](colors.md#hsva-struct) · [`hsva`](colors.md#hsva) · [`argb`](colors.md#argb) · [`color_swatch`](colors.md#color_swatch) · [`color_panel`](colors.md#color_panel) · [`color_picker`](colors.md#color_picker) |
+| `view/controls/data` | [`table`](data.md#table) · [`tree_view`](data.md#tree_view) · [`breadcrumbs`](data.md#breadcrumbs) · [`pagination`](data.md#pagination) |
+| `view/controls/feedback` | [`banner`](feedback.md#banner) · [`toast`](feedback.md#toast) · [`confirm_dialog`](feedback.md#confirm_dialog) |
+| `view/controls/grid` | [`grid`](#grid) · [`wrapping_row`](#wrapping_row) |
+| `view/controls/panes` | [`split_pane`](panes.md#split_pane) · [`spacer`](panes.md#spacer) · [`horizontal_rule`](panes.md#horizontal_rule) · [`vertical_rule`](panes.md#vertical_rule) |
 | `view/controls/palette` | [`Swatch`](#swatch) · [`swatches`](#swatches) · [`Palette`](#palette-state) · [`PaletteEvent`](#paletteevent) · [`palette`](#palette) · [`selected_palette`](#selected_palette) · [`reorder`](#reorder) |
 | `view/controls/themes` | [`light`](#light) · [`dark`](#dark) · [`glass`](#glass) · [`card`](#card) · [`quiet`](#quiet) |
 | `view/controls/virtual_list` | [Fixed heights](virtual_list.md#fixed) · [Measured heights](virtual_list.md#rows) · [View composition](virtual_list.md#windowed) |
@@ -24,7 +36,7 @@ See the [widget extension boundary](../../../docs/gui-core.md#extension-boundary
 the [layout reference](../layout.md) and the
 [ownership tutorial](../../../skills/some-lang/references/02-ownership.md).
 
-## Equal cells
+## Grids and wrapping rows
 
 ### `grid`
 
@@ -78,6 +90,48 @@ fn main() -> void {
         key_view("One", 1), key_view("Two", 2), key_view("Three", 3),
     ]).spacing(8).padding(6).width(220).into_view();
     out::write_i64(len(&keys.bindings[..]) as i64);
+    out::write_bytes("\n");
+}
+```
+
+```output
+3
+```
+
+### `wrapping_row`
+
+Move children to the next line when they no longer fit across the row.
+
+`fn wrapping_row<M>(children: Array<View<M>>) -> Layout<M>`
+
+**Args**
+- `children` — Owned views in display order. A fragment contributes its
+  children in place. An inset child occupies no space on a line.
+
+**Returns** — A full-width layout. The tallest item determines the height
+of each line. Use `.spacing(n)` for both gaps. Use `.align_x(...)` to
+position each line and `.align_y(...)` to position items on that line.
+`Stretch` on the vertical axis expands automatic heights.
+The layout uses the measured width of an automatic child up to the
+line width. A child with fill width requests the entire line. A fixed
+width or minimum can overflow. Call `.clip()` to restrict the overflow.
+On an unbounded axis the layout uses natural sizes. An empty row
+requests zero content height.
+
+**Example — wrap removable filters**
+
+```some-lang
+import view;
+import view/controls as c;
+import /fmt/raw as out;
+
+fn main() -> void {
+    let filters = c::wrapping_row([
+        c::chip("Paved", 1).into_view(),
+        c::chip("No stairs", 2).into_view(),
+        c::chip("Shaded", 3).into_view(),
+    ]).spacing(6).width(180).into_view();
+    out::write_i64(len(&filters.bindings[..]) as i64);
     out::write_bytes("\n");
 }
 ```
@@ -422,6 +476,7 @@ on success.
 some-lang run --manifest-path packages/view/tests/some.toml --entry grid --instruction-limit 100000000
 some-lang run --manifest-path packages/view/some.toml --entry controls-palette
 some-lang run --manifest-path packages/view/some.toml --entry controls-drawing
+some-lang run --manifest-path packages/view/some.toml --entry controls-icons
 some-lang run --manifest-path packages/view/some.toml --entry controls-virtual_list
 some-lang run --manifest-path packages/view/some.toml --entry controls-scrollbar
 some-lang run --manifest-path packages/view/some.toml --entry controls-timeline

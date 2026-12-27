@@ -17,6 +17,23 @@ pub(super) enum Receiver<'a> {
     OpenRecord(&'a StructDef),
 }
 
+impl Receiver<'_> {
+    // A bare parameter can become a function when the producer's arguments
+    // determine the record type. Wait for that type before choosing a selector.
+    pub(super) fn has_generic_field(self, field: &FieldName) -> bool {
+        let (Self::OpenRecord(record), FieldName::Named { name, .. }) = (self, field) else {
+            return false;
+        };
+        let parameter = record
+            .fields
+            .iter()
+            .find(|f| f.name == *name)
+            .and_then(|f| super::registry::bare_name(&f.ty));
+        parameter
+            .is_some_and(|var| GenericParam::with_hidden(&record.generics).any(|p| p.name == var))
+    }
+}
+
 pub(super) fn resolve<'a>(
     field: &FieldExpr,
     receiver: Receiver<'_>,

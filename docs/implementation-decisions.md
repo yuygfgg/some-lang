@@ -320,6 +320,14 @@ its continuation. Loops and recursive calls can still revisit a point.
 Arguments with different possible lenders or callable implementations keep
 separate call mappings.
 
+For a direct call with one isolated [read-only record](../src/analysis/boundary/read_only.rs),
+the solver can name the lender and its loan by the formal parameter.
+Calls with the same input facts then share a context. Each return edge
+restores the caller's slot, storage and loan IDs before it applies the
+exit facts. A second loan, a partial record or a result that can borrow
+from the record keeps the caller's original IDs throughout the call.
+See the [call boundary tests](../tests/analysis_boundary_solver.rs).
+
 When a named function becomes a value, [lowering](../src/mir/lower.rs)
 constructs an empty environment at the use site. All uses of the same
 function share one forwarding body when both the function and the
@@ -355,6 +363,9 @@ its origin into the callee context. Two live results of the same slicing
 function can share a loan role and have different origins. Copying or
 moving the descriptor preserves its origin. The outer offset applies once.
 An index into a nested array starts at that array's own origin.
+When the solver gives a selected row its own slot, it discards the
+offset for the enclosing array. If a reference still targets the outer
+array, its column index cannot identify a row.
 An unknown outer index can select several rows. The checker retains
 the lenders from the selected field of each possible row. See the
 [nested array tests](../tests/native_nested_arrays.rs).
@@ -422,8 +433,9 @@ history can reconstruct that state on a later visit. A jump forwards
 the state without scanning its facts. A branch reads one condition per
 partition. The solver accounts for additional copies, joins and cleanup
 of an exhausted cursor. [Analysis measurements](../tests/analysis_measurements.rs)
-check deterministic results and [limit tests](../tests/resource_limits.rs)
-exercise both explicit budgets and the defaults.
+count storage and the expanded facts at program points separately.
+[Limit tests](../tests/resource_limits.rs) exercise both explicit budgets
+and the [defaults](cli.md#exit-codes).
 
 ## Last use and scalar path proofs
 
@@ -754,8 +766,10 @@ as described below.
   access through indexed boxes, surviving loans and thread markers.
 - A [shared payload](semantics.md#67-in-place-package-handoff) can receive
   a replacement callback through any retained handle. The checker groups
-  publications by payload type and by the original allocation site and
-  callback bindings. Repeated allocations at one site can share a summary.
+  publications by payload type, allocation site and initial resource facts.
+  These facts include callback bindings, borrowed fields, empty resource
+  arrays and inactive payloads. Repeated allocations at one site can share
+  a summary. See the [publication tests](../tests/analysis_shared_payload.rs).
   A claim inherits the handle's external loans as a set. When several
   lenders are possible, the checker can reject an operation that requires
   one definite target.

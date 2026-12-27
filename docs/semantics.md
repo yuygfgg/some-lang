@@ -1311,6 +1311,12 @@ for the extra fields. A call that consumes a capture must restore it before
 another call can use it. A borrowed capture keeps the lender borrowed while
 a handle or an active claim retains the dependency.
 
+For a known group, the checker keeps a resource array empty or a variant
+payload inactive only if every possible publication preserves that fact.
+A claim associates each borrowed field with the loans on the current handle.
+A publication that adds a borrowed field or makes a payload possible causes
+the checker to revisit earlier claims.
+
 Internal mutability uses this controlled access to an in-place package. A queue
 can publish a package for another execution. Mutual exclusion returns it to the
 same shared slot after use. These facilities compose the same transfer and access

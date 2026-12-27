@@ -34,6 +34,7 @@ export fn is_field(kind: b::Kind) -> bool {
 fn has_label(n: &t::Node) -> bool {
     match ((*n).kind) {
         b::Kind::Label => true,
+        b::Kind::Tooltip => true,
         b::Kind::Button => len(&(*n).label[..]) != 0,
         _ => false,
     }
@@ -93,12 +94,21 @@ fn measure<B: p::Display>(backend: &B, requests: &[p::TextRequest], data: &[u8])
 }
 
 // A popup gets the whole window as its constraint in both text passes.
-fn place(nodes: &[t::Node], specs: &[l::BoxSpec], viewport: p::Rect,
+fn place(nodes: &[t::Node], specs: &mut [l::BoxSpec], viewport: p::Rect,
     rules: &mut [fn(&l::Space, &mut [l::Child]) -> l::Size]) -> Array<l::Placement> {
-    let @places = l::layout_with(specs, viewport, &mut *rules);
+    let @places = l::layout_with(&*specs, viewport, &mut *rules);
     for (i in 0..len(nodes)) {
         if (frame::overlay(nodes[i].kind)) {
-            let popup = l::popup_layout_with(specs, i, viewport, &mut *rules);
+            // Measure anchored overlays after their anchor, including nested
+            // popups. Use the same width for line wrapping and placement.
+            match ((nodes[i].kind, specs[i].width)) {
+                (b::Kind::Overlay, l::Length::Fill) => {
+                    let anchor = (specs[i].parent as usize) + 1;
+                    specs[i].width = l::Length::Fixed(places[anchor].bounds.w);
+                },
+                _ => {},
+            }
+            let popup = l::popup_layout_with(&*specs, i, viewport, &mut *rules);
             for (j in 0..len(&popup[..])) { places[i+j] = popup[j]; }
         }
     }
@@ -144,7 +154,7 @@ export fn measure_text<B: p::Display>(backend: &B, tree: &mut t::Tree, viewport:
     if (!reflow) { return Result::Ok(move text); }
     clear(&mut requests);
     clear(&mut indices);
-    let natural = place(nodes, &specs[..], viewport, &mut (*tree).layouts[..]);
+    let natural = place(nodes, &mut specs[..], viewport, &mut (*tree).layouts[..]);
     for (i in 0..len(nodes)) {
         let run = text.runs[i];
         let @r = run.request;
@@ -172,7 +182,7 @@ export fn arrange(tree: &mut t::Tree, text: &mut Text, number: u64, viewport: p:
         spec.scroll_y = nodes[i].state.scroll_y;
         push(&mut specs, spec);
     }
-    let places = place(&*nodes, &specs[..], viewport, &mut (*tree).layouts[..]);
+    let places = place(&*nodes, &mut specs[..], viewport, &mut (*tree).layouts[..]);
     for (i in 0..len(&*nodes)) {
         nodes[i].state.scroll_x = places[i].scroll_x;
         nodes[i].state.scroll_y = places[i].scroll_y;

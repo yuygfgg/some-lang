@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::OnceLock;
 
+use crate::analysis::boundary::read_only;
 use crate::analysis::boundary::{
     apply_callable_exit, enter_call_with_suspended, enter_selected_callable,
 };
@@ -651,6 +652,8 @@ struct ProgramSolver<'a> {
     waiters: WaiterTable,
     roots: Vec<ContextId>,
     context_shapes: BTreeMap<ContextId, std::sync::Arc<ContextShape>>,
+    read_inputs: BTreeMap<BodyId, read_only::Input>,
+    caller_names: BTreeMap<WaiterId, read_only::Renaming>,
     shape_cache: BTreeMap<(SlotId, Vec<crate::ids::TypeId>), ContextShape>,
     field_allocator: super::prepare::RoleAllocator,
     constants: Option<&'a crate::mir::ConstantPool>,
@@ -708,6 +711,8 @@ impl<'a> ProgramSolver<'a> {
         constants: Option<&'a crate::mir::ConstantPool>,
         limits: &'a AnalysisLimits,
     ) -> Self {
+        let mut field_allocator = prepared.field_allocator.clone();
+        let mut read_inputs = BTreeMap::new();
         let mut field_schema = ContextShape::default();
         for (_, prepared) in prepared.iter() {
             field_schema.merge_foreign_field_schema(&prepared.shape);
@@ -718,6 +723,15 @@ impl<'a> ProgramSolver<'a> {
             // is needed to distinguish overwriting that value from writing a
             // single element represented by a coarse owner slot.
             field_schema.field_value_types.extend(&prepared.local_types);
+            if let Some(input) = read_only::Input::reserve(
+                prepared,
+                types,
+                definitions,
+                &mut field_allocator,
+                &mut field_schema,
+            ) {
+                read_inputs.insert(prepared.body, input);
+            }
         }
         Self {
             bodies,
@@ -732,7 +746,9 @@ impl<'a> ProgramSolver<'a> {
             roots: Vec::new(),
             context_shapes: BTreeMap::new(),
             shape_cache: BTreeMap::new(),
-            field_allocator: prepared.field_allocator.clone(),
+            field_allocator,
+            read_inputs,
+            caller_names: BTreeMap::new(),
             constants,
             activations: BTreeMap::new(),
             field_schema: field_schema.into(),
@@ -2364,7 +2380,7 @@ impl<'a> ProgramSolver<'a> {
                     ),
             );
             observations.extend(borrowed_tags);
-            let callee_entry = translate_partitions(
+            let mut callee_entry = translate_partitions(
                 &callee_entry,
                 &callee_shape.entry_partition_key(),
                 &observations,
@@ -2374,10 +2390,22 @@ impl<'a> ProgramSolver<'a> {
             // erase the suspended generator state before the continuation's
             // movement and exit decisions. The return edge re-keys each callee
             // exit component onto every saved caller partition instead.
+            let rename = self
+                .read_inputs
+                .get(&plan.body)
+                .filter(|_| callable_slot.is_none())
+                .and_then(|input| {
+                    input.enter(caller_shape, callee_shape, &mapping, &mut callee_entry)
+                });
             let mut key =
                 ContextKey::new(plan.body, plan.canonical_args.clone(), callee_entry.clone());
             key.shared_slices.clone_from(&mapping.shared_slices);
-            key.shared_modes.clone_from(&mapping.shared_loan_modes);
+            if let Some(names) = &rename {
+                key.shared_modes
+                    .insert(names.formal(), crate::types::RefMode::Shared);
+            } else {
+                key.shared_modes.clone_from(&mapping.shared_loan_modes);
+            }
             key.owns_environment = task_argument.is_some();
             if let Some(implementation) = plan.implementation {
                 key = key.with_implementations(vec![implementation]);
@@ -2386,17 +2414,16 @@ impl<'a> ProgramSolver<'a> {
                 .contexts
                 .intern(key)
                 .map_err(|error| self.internal(error.to_string(), caller_body, Some(point)))?;
-            self.context_shapes
-                .entry(callee_context)
-                .or_insert_with(|| {
-                    let mut shape = prepared.shape;
-                    shape.record_parameter_origins(&callee_entry, &prepared.parameter_slots);
-                    shape.shared_slices.clone_from(&mapping.shared_slices);
-                    for (loan, mode) in &mapping.shared_loan_modes {
-                        shape.record_loan_mode(*loan, *mode);
-                    }
-                    shape.into()
-                });
+            if is_new {
+                let key = self.contexts.get(callee_context).unwrap().key();
+                let mut shape = prepared.shape;
+                shape.record_parameter_origins(&callee_entry, &prepared.parameter_slots);
+                shape.shared_slices.clone_from(&key.shared_slices);
+                for (&loan, &mode) in &key.shared_modes {
+                    shape.record_loan_mode(loan, mode);
+                }
+                self.context_shapes.insert(callee_context, shape.into());
+            }
 
             let waiter = Waiter {
                 caller: context,
@@ -2426,6 +2453,9 @@ impl<'a> ProgramSolver<'a> {
                 .map_err(|error| self.internal(error.to_string(), caller_body, Some(point)))?;
             self.usage
                 .replace_size(previous_size, self.waiters.size(waiter_id).unwrap());
+            if let Some(names) = rename {
+                self.caller_names.insert(waiter_id, names);
+            }
             if let Some(data) = self.contexts.get_mut(callee_context) {
                 data.waiters.insert(waiter_id);
             }
@@ -3576,7 +3606,7 @@ impl<'a> ProgramSolver<'a> {
         let Some(waiter) = self.waiters.load(waiter_id) else {
             return Err(self.internal("work item names a missing waiter", None, None));
         };
-        for result in self.apply_summary(&waiter)? {
+        for result in self.apply_summary(&waiter, Some(waiter_id))? {
             self.join_node(
                 waiter.caller,
                 ProgramPoint::new(waiter.continuation, 0),
@@ -3588,7 +3618,11 @@ impl<'a> ProgramSolver<'a> {
 
     /// Keep each returned alternative separate until the caller has assigned
     /// its own tags, including the implementation of a returned closure.
-    fn apply_summary(&mut self, waiter: &Waiter) -> Result<Vec<AbstractState>, AnalysisFailure> {
+    fn apply_summary(
+        &mut self,
+        waiter: &Waiter,
+        waiter_id: Option<WaiterId>,
+    ) -> Result<Vec<AbstractState>, AnalysisFailure> {
         let Some(caller_body_id) = self.body_of(waiter.caller) else {
             return Err(self.internal(
                 "waiter names a missing caller context",
@@ -3651,7 +3685,17 @@ impl<'a> ProgramSolver<'a> {
                 waiter.mapping.callee_return_slot,
             )
         });
-        for (label, exit) in &callee_data.exits {
+        let mut translated;
+        let exits = if let Some(names) = waiter_id.and_then(|id| self.caller_names.get(&id)) {
+            translated = callee_data.exits.clone();
+            for state in translated.values_mut() {
+                names.apply(&callee_shape.shape, state);
+            }
+            &translated
+        } else {
+            &callee_data.exits
+        };
+        for (label, exit) in exits {
             if returned
                 .as_ref()
                 .is_some_and(|roots| super::thread::blocks_send(&callee_shape.shape, exit, roots))
@@ -3726,7 +3770,7 @@ impl<'a> ProgramSolver<'a> {
                 }
             }
         }
-        for (&label, exit) in &callee_data.exits {
+        for (&label, exit) in exits {
             // The callee exit is joined into one boundary component, but it is
             // installed under each caller partition rather than collapsed to
             // the caller's entry key. In particular a suspended generator

@@ -15,11 +15,7 @@ use some_lang::driver::{analyze_main, dump_analysis, CompiledProgram};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Measurement {
-    contexts: usize,
-    waiters: usize,
-    partition_entries: usize,
-    facts: usize,
-    processed_items: u64,
+    counts: MeasurementCounts,
     /// Context and waiter identities in solver table order.
     table_order: Vec<String>,
     /// The full deterministic analysis dump.
@@ -35,12 +31,14 @@ fn measure(program: &CompiledProgram) -> Result<Measurement, Vec<Diagnostic>> {
     } = table_counts(&report.analysis.contexts, &report.analysis.waiters);
 
     let mut partition_entries = 0_usize;
+    let mut point_facts = 0_usize;
     let mut table_order = Vec::new();
     for (id, data) in report.analysis.contexts.iter() {
         let key = data.key();
         partition_entries = partition_entries.saturating_add(key.entry.entry_count());
         for state in data.nodes.values() {
             partition_entries = partition_entries.saturating_add(state.entry_count());
+            point_facts += state.fact_count();
         }
         for state in data.exits.values() {
             partition_entries = partition_entries.saturating_add(state.entry_count());
@@ -68,11 +66,14 @@ fn measure(program: &CompiledProgram) -> Result<Measurement, Vec<Diagnostic>> {
     let mut dump = String::new();
     dump_analysis(&report, &mut dump).expect("analysis dump");
     Ok(Measurement {
-        contexts,
-        waiters,
-        partition_entries,
-        facts,
-        processed_items: report.analysis.processed_items,
+        counts: MeasurementCounts {
+            contexts,
+            waiters,
+            partition_entries,
+            stored_facts: facts,
+            point_facts,
+            processed_items: report.analysis.processed_items,
+        },
         table_order,
         dump,
     })
@@ -91,32 +92,31 @@ fn assert_repeatable(name: &str, source: &str) -> Measurement {
         first, second,
         "{name}: repeated analysis must produce identical counts, table order, and dump"
     );
+    let counts = first.counts;
     println!(
-        "measure {name}: contexts={} waiters={} partition-entries={} facts={} work-items={}",
-        first.contexts, first.waiters, first.partition_entries, first.facts, first.processed_items
+        "measure {name}: contexts={} waiters={} partition-entries={} stored-facts={} point-facts={} work-items={}",
+        counts.contexts, counts.waiters, counts.partition_entries, counts.stored_facts,
+        counts.point_facts, counts.processed_items
     );
     first
 }
 
 fn assert_counts(name: &str, actual: &Measurement, expected: MeasurementCounts) {
-    let actual = MeasurementCounts {
-        contexts: actual.contexts,
-        waiters: actual.waiters,
-        partition_entries: actual.partition_entries,
-        facts: actual.facts,
-        processed_items: actual.processed_items,
-    };
-    assert_eq!(actual, expected, "{name}: pinned measurement changed");
+    assert_eq!(
+        actual.counts, expected,
+        "{name}: pinned measurement changed"
+    );
 }
 
-// Fact counts include stored deltas and live cursors. A terminator releases
-// its cursor. Entry counts and work items describe the expanded analysis.
+// Pin storage and expanded program points separately. A change in the
+// encoding can save space without changing any point's input state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct MeasurementCounts {
     contexts: usize,
     waiters: usize,
     partition_entries: usize,
-    facts: usize,
+    stored_facts: usize,
+    point_facts: usize,
     processed_items: u64,
 }
 
@@ -186,7 +186,8 @@ fn arithmetic_and_loop_measurement_is_deterministic() {
             contexts: 1,
             waiters: 0,
             partition_entries: 53,
-            facts: 236,
+            stored_facts: 221,
+            point_facts: 1773,
             processed_items: 70,
         },
     );
@@ -202,7 +203,8 @@ fn closure_measurement_is_deterministic() {
             contexts: 3,
             waiters: 2,
             partition_entries: 79,
-            facts: 473,
+            stored_facts: 451,
+            point_facts: 2003,
             processed_items: 73,
         },
     );
@@ -218,7 +220,8 @@ fn generator_measurement_is_deterministic() {
             contexts: 2,
             waiters: 0,
             partition_entries: 225,
-            facts: 3093,
+            stored_facts: 2740,
+            point_facts: 18831,
             processed_items: 189,
         },
     );
@@ -234,7 +237,8 @@ fn recursion_measurement_is_deterministic() {
             contexts: 4,
             waiters: 5,
             partition_entries: 155,
-            facts: 693,
+            stored_facts: 680,
+            point_facts: 2995,
             processed_items: 164,
         },
     );
@@ -252,7 +256,8 @@ fn array_measurement_is_deterministic() {
             contexts: 1,
             waiters: 0,
             partition_entries: 47,
-            facts: 251,
+            stored_facts: 238,
+            point_facts: 1629,
             processed_items: 45,
         },
     );
@@ -261,16 +266,17 @@ fn array_measurement_is_deterministic() {
 #[test]
 fn row_pipeline_measurement_is_deterministic_and_sane() {
     let source = include_str!("../examples/row_pipeline.lang");
-    let measured = assert_repeatable("row_pipeline", source);
+    let measured = assert_repeatable("row_pipeline", source).counts;
     // The pipeline is large; only sanity bounds are pinned. Re-running must
     // still reproduce the exact counts, table order, and dump (checked above).
     assert!(measured.contexts > 0 && measured.contexts < 1_000);
     assert!(measured.waiters < 1_000);
     assert!(measured.partition_entries > 0);
-    assert!(measured.facts > 0);
+    assert!(measured.stored_facts > 0);
+    assert!(measured.point_facts > 0);
     assert!(measured.processed_items > 0);
     println!(
-        "measure row_pipeline bounds: contexts < 1000, waiters < 1000, partition-entries > 0, facts > 0, work-items > 0"
+        "measure row_pipeline bounds: contexts < 1000, waiters < 1000, partition-entries > 0, stored-facts > 0, point-facts > 0, work-items > 0"
     );
 }
 

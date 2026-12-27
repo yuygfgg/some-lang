@@ -4,6 +4,7 @@ import view/platform as p;
 export enum Flow { Leaf, Row, Column, Stack, Scroll, ScrollX, ScrollBoth, Fragment }
 export enum Length { Auto, Fill, Fixed(f64) }
 export enum Align { Start, Center, End, Stretch, Baseline }
+export enum Navigation { None, Horizontal, Vertical, Grid(usize) }
 
 export struct Size { w: f64; h: f64; }
 
@@ -51,6 +52,7 @@ export struct BoxSpec {
     spacing: f64;
     align: Align;
     justify: Align;
+    navigation: Navigation;
     insets: Edges;
     scroll_x: f64;
     scroll_y: f64;
@@ -85,6 +87,7 @@ export fn spec(flow: Flow, parent: i64, end: usize) -> BoxSpec {
         min_w: 0.0, min_h: 0.0, max_w: -1.0, max_h: -1.0,
         grow: -1.0, shrink: -1.0, basis: -1.0,
         padding: edges(0.0, 0.0), spacing: 0.0, align: Align::Start, justify: Align::Start,
+        navigation: Navigation::None,
         insets: edges(-1.0, -1.0), scroll_x: 0.0, scroll_y: 0.0, offset_x: 0.0, offset_y: 0.0,
         intrinsic_w: 0.0, intrinsic_h: 0.0, baseline: -1.0, center_text: false,
         clip: scroll(flow), hit: false, radius: 0.0,

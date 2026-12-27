@@ -239,20 +239,44 @@ impl ProgramSolver<'_> {
         };
         // Replacing a borrowed reference disconnects its former lender from
         // the receiver. Its restored access still belongs to the caller.
-        for fact in before.may().into_iter().flatten() {
+        let BaseState::Reachable {
+            may: old_may,
+            must: old_must,
+        } = &before
+        else {
+            unreachable!("reachable receiver")
+        };
+        for fact in old_may {
             if let MayFact::Targets(_, target) = *fact {
                 roots.insert(target);
             }
         }
+        // The projected receiver excludes unrelated holders of a literal
+        // or frame loan. These copies survive even when the hook replaces
+        // the receiver's field and disconnects the loan from the exit.
+        let retained: BTreeSet<_> = may
+            .difference(old_may)
+            .filter_map(|fact| match *fact {
+                MayFact::HeldBy(loan, _, _) => Some(loan),
+                _ => None,
+            })
+            .collect();
+        let saved = may.iter().filter(|fact| {
+            !old_may.contains(fact)
+                || crate::analysis::boundary::loan_extent(fact)
+                    .is_some_and(|loan| retained.contains(&loan))
+        });
         for (_, exit) in data.exits.values().flat_map(|states| states.iter()) {
             let after = crate::analysis::boundary::receiver_component(exit, shape, &roots);
-            let (Some(old_may), Some(old_must), Some(new_may), Some(new_must)) =
-                (before.may(), before.must(), after.may(), after.must())
+            let BaseState::Reachable {
+                may: new_may,
+                must: new_must,
+            } = after
             else {
                 continue;
             };
-            let may = may.difference(old_may).chain(new_may).copied().collect();
-            let must = must.difference(old_must).chain(new_must).copied().collect();
+            let may = saved.clone().copied().chain(new_may).collect();
+            let must = must.difference(old_must).copied().chain(new_must).collect();
             output = output.join(&BaseState::reachable(may, must));
         }
         Ok(output)

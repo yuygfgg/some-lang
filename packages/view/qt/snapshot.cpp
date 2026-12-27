@@ -93,6 +93,13 @@ bool Snapshot::prepare() {
         }
         if ((node.flags & Multiline) && node.role != TextField) return false;
         if ((node.flags & TextReplacement) && !(node.flags & Multiline)) return false;
+        if (node.flags & Password) {
+            if (node.role != TextField || (node.flags & Multiline)) return false;
+            const auto mask = QByteArrayView(scene.bytes).sliced(node.value_offset, node.value_length);
+            if (mask.size() % 3) return false;
+            for (qsizetype at = 0; at < mask.size(); at += 3)
+                if (mask.sliced(at, 3) != QByteArrayView("\xe2\x80\xa2")) return false;
+        }
         if (node.role != TextField) continue;
         if (node.value_length > limit) return false;
         if (!(node.flags & TextReplacement) && !validSelection(node, scene.bytes)) return false;

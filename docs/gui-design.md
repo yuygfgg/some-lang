@@ -357,7 +357,7 @@ entry's imports determine which targets the compiler builds.
 | [`view/platform`](../packages/view/platform/README.md) | None | Event and scene records, text requests, backend interface |
 | [`view`](../packages/view/README.md) | `view/platform` | Builders, message mapping, task ownership, state, carousel, layout, styles, input and semantics |
 | [`view/effects`](../packages/view/effects.md) | `view/platform` | Kernel sampling, mask grids and effect recording |
-| [`view/controls`](../packages/view/controls/README.md) | `view`, `view/platform` | Palette, themes, form controls, virtual lists, scrollbars and timeline |
+| [`view/controls`](../packages/view/controls/README.md) | `view`, `view/platform` | [Forms, data views, layouts, feedback and media controls](../packages/view/controls/README.md) |
 | [`view/headless`](../packages/view/headless/README.md) | `view/platform` | Scripted events, clock, approximate text metrics and scene inspection |
 | [`view/qt`](../packages/view/qt/README.md) | `view/platform` | Qt window services, text, editing, input, accessibility and CPU rendering |
 | [`view/qt/dialogs`](../packages/view/qt/dialogs/README.md) | `view/qt`, `view/platform` | Native file and directory choosers |
@@ -395,7 +395,7 @@ inside the backend. Share its source and CMake targets across both systems.
 | --- | --- |
 | Application, windows and wakeups | `QGuiApplication`, `QWindow` and queued `QMetaObject::invokeMethod` calls |
 | CPU drawing and presentation | `QPainter` on an independent `QImage`, followed by a copy to [`QBackingStore`](https://doc.qt.io/qt-6/qbackingstore.html) and a flush |
-| Images and paths | `QImage` and `QPainterPath` |
+| Images and paths | `QImage`, `QPainterPath` and `QSvgRenderer` for [static SVG](../packages/view/qt/README.md#static-svg) |
 | Fonts and shaping | `QFontDatabase`, `QFont` and [`QTextLayout`](https://doc.qt.io/qt-6/qtextlayout.html) |
 | System appearance | [`QPalette`](https://doc.qt.io/qt-6/qpalette.html) and `QEvent::ApplicationPaletteChange` |
 | Text input | `QInputMethod` and [`QInputMethodEvent`](https://doc.qt.io/qt-6/qinputmethodevent.html) |
@@ -408,7 +408,7 @@ window key. Closing an additional window leaves the main window active.
 An accepted main window close ends the run. See [Scoreboard](../examples/gui/score.lang)
 and the [window manager](../packages/view/core/desktop.lang).
 
-Desktop applications use Qt Core and Gui. They need neither Qt Widgets
+Desktop applications use Qt Core, Gui and Svg. They need neither Qt Widgets
 nor QML. Qt's offscreen plugin exercises the window and raster paths
 without a desktop window.
 
@@ -518,6 +518,7 @@ offscreen platform. The media suite needs a desktop, FFmpeg and a
 | Behavior | Reproduction |
 | --- | --- |
 | Shared state, independent focus, retired windows and close confirmation | [Headless windows](../packages/view/tests/windows.lang), [Qt windows](../examples/gui/tests/windows.lang) |
+| Browse controls, select dates and colors, and resize panes | [Control gallery](../examples/gui/README.md#explore-the-control-gallery), [window test](../examples/gui/tests/controls.lang) |
 | Select options and adjust a value with the pointer or keyboard | [Reading Room](../examples/gui/README.md#try-the-form-controls), [form tests](../packages/view/tests/forms.lang) |
 | Reveal keyboard focus and route scrolling on both axes | [Focus](../packages/view/tests/focus.lang), [nested scroll views](../packages/view/tests/scroll_axes.lang) |
 | Model ownership, key reuse, reorder and duplicate rejection | [Picker](../packages/view/tests/picker.lang), [tree](../packages/view/tests/tree.lang) |

@@ -16,38 +16,73 @@ use crate::mir::TypedBody;
 mod local;
 use local::LocalTransfer;
 
-/// The allocator gives a record's fields consecutive roles. Moving a large
-/// record changes the same guarantees for most of them. Store that sorted
+/// Keep the common one-role predicates inline. A full MustFact also has
+/// room for a domain mask, which would waste eight words on each run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RunHead {
+    ValidStorage(StorageRoleId),
+    Full(SlotId),
+    Vacant(SlotId),
+    FieldFull(SlotId),
+    FieldVacant(SlotId),
+    InactivePayload(SlotId),
+    CanRead(SlotId),
+    CanWrite(SlotId),
+    Owns(SlotId),
+    CaptureReady(SlotId),
+    EmptyArray(SlotId),
+    Single(Box<MustFact>),
+}
+
+impl From<MustFact> for RunHead {
+    fn from(fact: MustFact) -> Self {
+        match fact {
+            MustFact::ValidStorage(id) => Self::ValidStorage(id),
+            MustFact::Full(id) => Self::Full(id),
+            MustFact::Vacant(id) => Self::Vacant(id),
+            MustFact::FieldFull(id) => Self::FieldFull(id),
+            MustFact::FieldVacant(id) => Self::FieldVacant(id),
+            MustFact::InactivePayload(id) => Self::InactivePayload(id),
+            MustFact::CanRead(id) => Self::CanRead(id),
+            MustFact::CanWrite(id) => Self::CanWrite(id),
+            MustFact::Owns(id) => Self::Owns(id),
+            MustFact::CaptureReady(id) => Self::CaptureReady(id),
+            MustFact::EmptyArray(id) => Self::EmptyArray(id),
+            other => Self::Single(Box::new(other)),
+        }
+    }
+}
+
+/// The allocator gives a record's fields consecutive roles. Store a sorted
 /// run once. The active solver state and transfer budget still see each fact.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct GuaranteeRun {
-    first: MustFact,
+    first: RunHead,
     count: u32,
 }
 
 impl GuaranteeRun {
-    fn at(self, offset: u32) -> Option<MustFact> {
-        if offset == 0 {
-            return Some(self.first);
-        }
+    fn at(&self, offset: u32) -> Option<MustFact> {
         let next = |id: SlotId| SlotId::from_u64(id.raw_u64() + u64::from(offset));
-        use MustFact::*;
         Some(match self.first {
-            ValidStorage(id) => {
-                ValidStorage(StorageRoleId::from_u64(id.raw_u64() + u64::from(offset))?)
+            RunHead::ValidStorage(id) => {
+                MustFact::ValidStorage(StorageRoleId::from_u64(id.raw_u64() + u64::from(offset))?)
             }
-            Full(id) => Full(next(id)?),
-            FieldFull(id) => FieldFull(next(id)?),
-            FieldVacant(id) => FieldVacant(next(id)?),
-            CanRead(id) => CanRead(next(id)?),
-            CanWrite(id) => CanWrite(next(id)?),
-            Owns(id) => Owns(next(id)?),
-            CaptureReady(id) => CaptureReady(next(id)?),
-            _ => return None,
+            RunHead::Full(id) => MustFact::Full(next(id)?),
+            RunHead::Vacant(id) => MustFact::Vacant(next(id)?),
+            RunHead::FieldFull(id) => MustFact::FieldFull(next(id)?),
+            RunHead::FieldVacant(id) => MustFact::FieldVacant(next(id)?),
+            RunHead::InactivePayload(id) => MustFact::InactivePayload(next(id)?),
+            RunHead::CanRead(id) => MustFact::CanRead(next(id)?),
+            RunHead::CanWrite(id) => MustFact::CanWrite(next(id)?),
+            RunHead::Owns(id) => MustFact::Owns(next(id)?),
+            RunHead::CaptureReady(id) => MustFact::CaptureReady(next(id)?),
+            RunHead::EmptyArray(id) => MustFact::EmptyArray(next(id)?),
+            RunHead::Single(ref fact) => return (offset == 0).then_some(**fact),
         })
     }
 
-    fn encode(facts: impl IntoIterator<Item = MustFact>) -> Vec<Self> {
+    fn encode(facts: impl IntoIterator<Item = MustFact>) -> Box<[Self]> {
         let mut runs = Vec::<Self>::new();
         for fact in facts {
             if let Some(last) = runs.last_mut() {
@@ -57,11 +92,11 @@ impl GuaranteeRun {
                 }
             }
             runs.push(Self {
-                first: fact,
+                first: fact.into(),
                 count: 1,
             });
         }
-        runs
+        runs.into_boxed_slice()
     }
 
     fn facts(&self) -> impl Iterator<Item = MustFact> + '_ {
@@ -69,23 +104,44 @@ impl GuaranteeRun {
     }
 }
 
+/// A complete partition without the search trees needed for transfer.
+/// The same representation holds suspended callers and new block entries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StoredFacts {
+    may: Box<[MayFact]>,
+    must: Box<[GuaranteeRun]>,
+}
+
+impl StoredFacts {
+    fn capture(base: &BaseState) -> Option<Self> {
+        Some(Self {
+            may: base.may()?.iter().copied().collect(),
+            must: GuaranteeRun::encode(base.must()?.iter().copied()),
+        })
+    }
+
+    fn size(&self) -> usize {
+        self.may.len() + self.must.len()
+    }
+
+    fn load(&self) -> BaseState {
+        BaseState::Reachable {
+            may: self.may.iter().copied().collect(),
+            must: self.must.iter().flat_map(GuaranteeRun::facts).collect(),
+        }
+    }
+}
+
 /// A suspended caller only needs its entire state when the callee exits.
 /// Encode each partition independently. No guard or callable label is lost.
 #[derive(Clone, Debug)]
-pub(super) struct Snapshot(Vec<(PartitionKey, Vec<MayFact>, Vec<GuaranteeRun>)>);
+pub(super) struct Snapshot(Vec<(PartitionKey, StoredFacts)>);
 
 impl Snapshot {
     pub(super) fn take(state: &mut AbstractState) -> Option<Self> {
         let mut entries = Vec::with_capacity(state.entry_count());
         for (key, base) in state.iter() {
-            let BaseState::Reachable { may, must } = base else {
-                return None;
-            };
-            entries.push((
-                key.clone(),
-                may.iter().copied().collect(),
-                GuaranteeRun::encode(must.iter().copied()),
-            ));
+            entries.push((key.clone(), StoredFacts::capture(base)?));
         }
         let result = Self(entries);
         if result.size().0 >= state.fact_count() {
@@ -96,21 +152,14 @@ impl Snapshot {
     }
 
     pub(super) fn size(&self) -> (usize, usize) {
-        let facts = self
-            .0
-            .iter()
-            .map(|(_, may, must)| may.len() + must.len())
-            .sum();
+        let facts = self.0.iter().map(|(_, facts)| facts.size()).sum();
         (facts, self.0.len())
     }
 
     pub(super) fn load(&self) -> AbstractState {
         let mut result = AbstractState::new();
-        for (key, may, must) in &self.0 {
-            *result.entry_or_insert_reachable(key) = BaseState::Reachable {
-                may: may.iter().copied().collect(),
-                must: must.iter().flat_map(GuaranteeRun::facts).collect(),
-            };
+        for (key, facts) in &self.0 {
+            *result.entry_or_insert_reachable(key) = facts.load();
         }
         result
     }
@@ -119,11 +168,12 @@ impl Snapshot {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Change {
     Remove(PartitionKey),
-    Create(PartitionKey, BaseState),
+    // None records an explicit unreachable entry. Remove deletes its key.
+    Create(PartitionKey, Option<StoredFacts>),
     FromCommon(PartitionKey, Arc<BaseState>),
     // A transfer often makes the same change under many branch guards.
     // Store the delta once without merging their path-specific states.
-    Toggle(Vec<PartitionKey>, Vec<MayFact>, Vec<GuaranteeRun>),
+    Toggle(Box<[PartitionKey]>, Box<[MayFact]>, Box<[GuaranteeRun]>),
 }
 
 impl Change {
@@ -158,7 +208,7 @@ impl Change {
                     toggles.entry((may, must)).or_default().push(key.clone());
                 }
             } else if old != new {
-                changes.push(Self::Create(key.clone(), new.clone()));
+                changes.push(Self::Create(key.clone(), StoredFacts::capture(new)));
             }
         }
         for (key, new) in after.iter() {
@@ -182,13 +232,15 @@ impl Change {
                     }
                 }
             }
-            changes.push(Self::Create(key.clone(), new.clone()));
+            changes.push(Self::Create(key.clone(), StoredFacts::capture(new)));
         }
-        changes.extend(
-            toggles
-                .into_iter()
-                .map(|((may, must), keys)| Self::Toggle(keys, may, GuaranteeRun::encode(must))),
-        );
+        changes.extend(toggles.into_iter().map(|((may, must), keys)| {
+            Self::Toggle(
+                keys.into_boxed_slice(),
+                may.into_boxed_slice(),
+                GuaranteeRun::encode(must),
+            )
+        }));
         changes
     }
 
@@ -198,7 +250,9 @@ impl Change {
                 state.remove(key);
             }
             Self::Create(key, base) => {
-                *state.entry_or_insert_reachable(key) = base.clone();
+                *state.entry_or_insert_reachable(key) = base
+                    .as_ref()
+                    .map_or(BaseState::Unreachable, StoredFacts::load);
             }
             Self::FromCommon(key, common) => {
                 *state.entry_or_insert_reachable(key) = common.as_ref().clone();
@@ -218,7 +272,7 @@ impl Change {
     fn facts(&self) -> usize {
         match self {
             Self::Remove(_) | Self::FromCommon(..) => 0,
-            Self::Create(_, base) => base.fact_count(),
+            Self::Create(_, base) => base.as_ref().map_or(0, StoredFacts::size),
             Self::Toggle(_, may, must) => may.len() + must.len(),
         }
     }
@@ -298,9 +352,9 @@ impl PointStates {
         };
         for change in self.records.values().flat_map(|r| &r.changes) {
             match change {
-                Change::Create(_, state) => state.may().into_iter().flatten().for_each(&mut record),
+                Change::Create(_, Some(state)) => state.may.iter().for_each(&mut record),
                 Change::Toggle(_, may, _) => may.iter().for_each(&mut record),
-                Change::Remove(_) | Change::FromCommon(..) => {}
+                Change::Remove(_) | Change::Create(_, None) | Change::FromCommon(..) => {}
             }
         }
         candidates
@@ -588,8 +642,15 @@ mod tests {
             facts.extend([
                 MustFact::ValidStorage(StorageRoleId::from_u32(i)),
                 MustFact::Full(slot),
+                MustFact::Vacant(slot),
+                MustFact::InactivePayload(slot),
                 MustFact::FieldFull(slot),
                 MustFact::CanRead(slot),
+                MustFact::CanWrite(slot),
+                MustFact::CaptureReady(slot),
+                MustFact::EmptyArray(slot),
+                MustFact::FieldVacant(slot),
+                MustFact::Owns(slot),
                 MustFact::BoolValue(slot, true),
             ]);
         }
@@ -598,6 +659,38 @@ mod tests {
         assert!(runs.len() < facts.len());
         let decoded: Vec<_> = runs.iter().flat_map(GuaranteeRun::facts).collect();
         assert_eq!(decoded, facts);
+    }
+
+    #[test]
+    fn a_block_entry_without_a_common_base_uses_lossless_runs() {
+        let key = PartitionKey::empty();
+        let point = ProgramPoint::new(BlockId::from_u32(0), 0);
+        let mut input = AbstractState::reachable(key.clone());
+        let base = input.get_mut(&key).unwrap();
+        for i in 0..1024 {
+            base.insert_must(MustFact::valid_storage(StorageRoleId::from_u32(i)));
+            base.insert_must(MustFact::vacant(SlotId::from_u32(i)));
+        }
+        let slot = SlotId::from_u32(1024);
+        let implementation = ImplementationId::from_u32(1);
+        base.insert_may(MayFact::Implementation(slot, implementation));
+        let mut history = PointStates::default();
+        history.insert(point, input.clone());
+        // Release the live cursor. This forces the next read to replay the entry.
+        history.latest = None;
+        assert_eq!(history.fact_count(), 3);
+        assert_eq!(history.load(&point), Some(input));
+        assert_eq!(
+            history.callable_candidates()[&slot],
+            BTreeSet::from([implementation])
+        );
+        let mut unreachable = AbstractState::new();
+        *unreachable.entry_or_insert_reachable(&key) = BaseState::Unreachable;
+        history.insert(point, unreachable.clone());
+        history.latest = None;
+        assert_eq!(history.load(&point), Some(unreachable));
+        assert_eq!(history.fact_count(), 0);
+        assert!(history.callable_candidates().is_empty());
     }
 
     #[test]

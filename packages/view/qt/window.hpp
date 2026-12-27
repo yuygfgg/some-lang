@@ -23,7 +23,7 @@ enum EventKind : int32_t {
 enum NodeRole : int32_t { Label = 1, Button, TextField, Group, Slider, CheckBox, RadioButton, Switch, ProgressBar };
 enum NodeFlags : uint32_t {
     Focused = 1, Disabled = 2, Checked = 4, Editable = 8, Focusable = 16, Activatable = 32,
-    Multiline = 64, TextReplacement = 128, CanUndo = 256, CanRedo = 512
+    Multiline = 64, TextReplacement = 128, CanUndo = 256, CanRedo = 512, Password = 1024
 };
 
 uint64_t nowMs();

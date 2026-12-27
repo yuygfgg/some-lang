@@ -3,10 +3,10 @@ import view/headless as h;
 import view/platform as p;
 import /unwrap;
 
-enum Msg { Open, Close, Pick(i64), Under, Appearance }
-struct Model { open: bool; chosen: i64; dismissed: i64; dark: bool; }
+enum Msg { Open, Close, Pick(i64), Under, Appearance, Nested(bool) }
+struct Model { open: bool; nested: bool; chosen: i64; dismissed: i64; dark: bool; }
 
-fn boot() -> Model { Model { open: false, chosen: 0, dismissed: 0, dark: false } }
+fn boot() -> Model { Model { open: false, nested: false, chosen: 0, dismissed: 0, dark: false } }
 
 fn observe(m: &Model, e: &p::Event) -> Option<Msg> {
     if ((*m).open && (*e).input.kind == 15) { return Option::Some(Msg::Appearance); }
@@ -17,7 +17,8 @@ fn update(m: &mut Model, message: Msg) -> void {
     match (message) {
         Msg::Open => { (*m).open = true; },
         Msg::Close => { (*m).open = false; (*m).dismissed += 1; },
-        Msg::Pick(i) => { (*m).chosen = i; (*m).open = false; },
+        Msg::Pick(i) => { (*m).chosen = i; (*m).open = false; (*m).nested = false; },
+        Msg::Nested(open) => { (*m).nested = open; },
         Msg::Under => abort(),
         Msg::Appearance => { (*m).dark = true; },
     }
@@ -43,7 +44,50 @@ fn screen(m: &Model) -> View<Msg> {
     ]).into_view()
 }
 
+fn dialog_with_menu(m: &Model) -> View<Msg> {
+    let body = row([
+        button("Earlier").on_press(Msg::Under).into_view(),
+        button("Launch").on_press(Msg::Open).into_view(),
+    ]).into_view();
+    if (!(*m).open) { return stack([move body]).into_view(); }
+    let trigger = button("Options").on_press(Msg::Nested(true)).into_view();
+    let panel = if ((*m).nested) {
+        let choice = button("Apply").on_press(Msg::Pick(3)).into_view();
+        popover(move trigger, move choice).on_dismiss(Msg::Nested(false)).into_view()
+    } else { stack([move trigger]).into_view() };
+    dialog(move body, move panel, Msg::Close)
+}
+
+fn nested() -> void {
+    let b = h::backend([
+        h::key(7, 1, 0), h::key(7, 1, 0),
+        h::key(7, 2, 0), h::key(8, 2, 0), h::key(7, 2, 0), h::key(8, 2, 0),
+        // Close the menu and dialog separately. Enter must reopen Launch.
+        h::key(7, 4, 0), h::key(7, 4, 0),
+        h::key(7, 2, 0), h::key(8, 2, 0), h::key(7, 2, 0), h::key(8, 2, 0),
+        // Applying the choice closes both layers in the same frame.
+        h::key(7, 2, 0), h::key(8, 2, 0),
+    ]);
+    let result = application(boot, update, dialog_with_menu).size(360, 230).run_model(&b).unwrap();
+    if (result.open || result.nested || result.dismissed != 1 || result.chosen != 3) { abort(); }
+    let last = h::last_scene(&b);
+    if (len(&last.nodes[..]) != 2 || (last.nodes[1].flags & 1) == 0) { abort(); }
+}
+
+fn right_edge(m: &Model) -> View<Msg> {
+    row([
+        stack([]).width(layout::Length::Fill).into_view(),
+        menu(true).width(80).height(34),
+    ]).width(layout::Length::Fill).padding(16).into_view()
+}
+
 fn main() -> void {
+    nested();
+    let edge = h::backend([]);
+    let _ = application(boot, update, right_edge).size(360, 230).run_model(&edge).unwrap();
+    let popup = h::last_scene(&edge);
+    // Keep the trigger's 16-unit outer inset and the menu's 8-unit padding.
+    if (len(&popup.nodes[..]) != 2 || popup.nodes[0].rect.x != 144.0) { abort(); }
     let b = h::backend([
         h::pointer(4, 30.0, 16.0), h::pointer(5, 30.0, 16.0),
         // The popup is wider and taller than the clipped scroll port.

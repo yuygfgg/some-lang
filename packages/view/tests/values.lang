@@ -1,0 +1,204 @@
+import view;
+import view/controls/values as v;
+import view/headless as h;
+import view/controls/forms as f;
+import view/platform as p;
+import /unwrap;
+import /math as math;
+
+fn slider_event(w: &mut Instance<f::Slider>, phase: Phase, left: f64) -> Option<i64> {
+    let @input = widget_input();
+    input.x = 59.0;
+    input.y = 14.0;
+    let e = Interaction { phase: phase, bounds: p::rect(left, 0.0, 118.0, 28.0), input: input,
+        region: Option::None, displayed_range: p::no_range(), inside: true, focused: true, reduced_motion: false };
+    let reply = interact(&mut (*w).state, &(*w).props, &e);
+    reply.event
+}
+
+fn stationary_release() -> void {
+    // A rebuild can move the track while the pointer stays in place.
+    let @b = f::slider::<i64>("Level", 0, 100, 15, 1);
+    if (slider_event(&mut b.widget, Phase::Down, 0.0).unwrap() != 50) { abort(); }
+    let next = f::slider::<i64>("Level", 0, 100, 50, 1);
+    b.widget.props = next.widget.props;
+    match (slider_event(&mut b.widget, Phase::Up, 10.0)) {
+        Option::None => {},
+        _ => abort(),
+    }
+}
+
+fn compact_track() -> void {
+    // A narrow slider still reserves half of its track for motion.
+    let @b = f::slider::<i64>("Small", 0, 10, 0, 1);
+    let @input = widget_input();
+    input.x = 9.0;
+    let e = Interaction { phase: Phase::Down, bounds: p::rect(0.0, 0.0, 12.0, 28.0), input: input,
+        region: Option::None, displayed_range: p::no_range(), inside: true, focused: true, reduced_motion: false };
+    let down = interact(&mut b.widget.state, &b.widget.props, &e);
+    if (down.event.unwrap() != 10) { abort(); }
+}
+
+fn displayed_score() -> void {
+    // The application accepted three stars while the screen still shows
+    // two. Pressing the third star must not clear the new rating.
+    let @b = v::rating::<i64>("Score", 5, 3);
+    let @input = widget_input();
+    input.x = 70.0;
+    let @e = Interaction { phase: Phase::Down, bounds: p::rect(0.0, 0.0, 140.0, 28.0), input: input,
+        region: Option::None, inside: true, focused: true, reduced_motion: false,
+        displayed_range: p::ValueRange { minimum: 0.0, maximum: 5.0, current: 2.0, step: 1.0 } };
+    let _ = interact(&mut b.widget.state, &b.widget.props, &e);
+    e.phase = Phase::Up;
+    let up = interact(&mut b.widget.state, &b.widget.props, &e);
+    match (up.event) { Option::None => {}, _ => abort(), }
+}
+
+struct Model {
+    lower: i64; upper: i64; gain: i64; count: i64; score: i64;
+    changes: i64; reduced: bool;
+}
+enum Msg { Range(v::RangeChange), Gain(i64), Count(i64), Score(i64) }
+
+fn update(m: &mut Model, msg: Msg) -> void {
+    match (msg) {
+        Msg::Range(action) => match (action) {
+            v::RangeChange::Lower(x) => { (*m).lower = x; },
+            v::RangeChange::Upper(x) => { (*m).upper = x; },
+        },
+        Msg::Gain(n) => { (*m).gain = n; },
+        Msg::Count(n) => { (*m).count = n; },
+        Msg::Score(n) => { (*m).score = n; },
+    }
+    (*m).changes += 1;
+}
+
+fn screen(m: &Model) -> View<Msg> {
+    let sliders = v::range_slider("Start", "End", 0, 100, (*m).lower, (*m).upper, 10)
+        .map(|action| Msg::Range(action));
+    let gain = v::vertical_slider("Gain", 0, 100, (*m).gain, 10).on_event(|x| Msg::Gain(x)).into_view();
+    let count = v::stepper("Count", -20, 95, (*m).count, 10).on_event(|x| Msg::Count(x))
+        .width(140).height(34).into_view();
+    let score = v::rating("Score", 5, (*m).score).on_event(|x| Msg::Score(x)).into_view();
+    let progress: View<Msg> = row([
+        v::progress_ring("Level", 0, 100, (*m).gain), v::spinner("Loading"),
+    ]).into_view();
+    let controls = column([move count, move score, move progress]).into_view();
+    column([
+        move sliders, row([move gain, move controls]).height(118).into_view(),
+    ]).theme(theme().reduced_motion((*m).reduced)).into_view()
+}
+
+fn exercise(low: i64, high: i64, reduced: bool, events: Array<p::Event>) -> (Model, p::Scene, h::Stats) {
+    let b = h::backend(move events);
+    let initial = Model { lower: low, upper: high, gain: 20, count: 30, score: 2, changes: 0, reduced: reduced };
+    let m = application(|| initial, update, screen).size(218, 146).run_model(&b).unwrap();
+    (m, h::last_scene(&b), h::stats(&b))
+}
+
+fn action(id: u64, key: i32, value: f64) -> p::Event {
+    let @event = p::event(17);
+    event.input.target = id;
+    event.input.key = key;
+    event.input.x = value;
+    move event
+}
+
+fn keyboard() -> p::Scene {
+    // Each thumb owns a tab stop. Tab skips the two progress indicators.
+    let (m, scene, _) = exercise(20, 80, true, [
+        h::key(7, 1, 0), h::key(7, 6, 0), h::key(7, 1, 0), h::key(7, 5, 0),
+        h::key(7, 1, 0), h::key(7, 7, 0),
+        h::key(7, 1, 0), h::key(7, 19, 0), h::key(7, 8, 0),
+        h::key(7, 1, 0), h::key(7, 53, 0), h::key(7, 57, 0), h::key(7, 1, 0),
+    ]);
+    if (m.lower != 30 || m.upper != 70 || m.gain != 30 || m.count != 90 || m.score != 5 || m.changes != 6) { abort(); }
+    let nodes = &scene.nodes[..];
+    if (len(nodes) != 7 || nodes[0].role != 5 || nodes[0].flags != 1 ||
+        nodes[0].range.maximum != 70.0 || nodes[1].range.minimum != 30.0 ||
+        nodes[2].rect.h != 118.0 || nodes[2].range.current != 30.0 ||
+        nodes[3].range.step != 10.0 || nodes[4].range.maximum != 5.0 ||
+        nodes[5].role != 9 || nodes[5].range.current != 30.0 ||
+        nodes[6].role != 9 || nodes[6].range.step != 0.0) { abort(); }
+    move scene
+}
+
+fn accessibility(scene: &p::Scene) -> void {
+    let controls = &(*scene).nodes[..];
+    let (m, _, _) = exercise(23, 78, true, [
+        // The upper thumb uses the original grid even when the lower
+        // thumb is off the grid. The endpoint itself is a valid stop.
+        action(controls[1].id, 4, 0.0), action(controls[0].id, 2, 98.0),
+        action(controls[2].id, 2, 89.0), action(controls[2].id, 3, 0.0),
+        action(controls[3].id, 2, math::infinity()), action(controls[3].id, 4, 0.0),
+        action(controls[4].id, 2, 3.5), action(controls[5].id, 2, 0.0),
+    ]);
+    if (m.upper != 70 || m.lower != 70 || m.gain != 100 ||
+        m.count != 20 || m.score != 4 || m.changes != 6) { abort(); }
+}
+
+fn drag() -> void {
+    // Two logical units per stop unit. A grab six units from the center
+    // must stay six units away after a rebuild.
+    let (m, _, _) = exercise(20, 80, true, [
+        h::pointer(4, 55.0, 14.0), h::pointer(3, 95.0, 14.0), h::pointer(5, 95.0, 14.0),
+        h::pointer(4, 149.0, 14.0), h::pointer(5, 149.0, 14.0),
+        h::pointer(4, 14.0, 122.0), h::pointer(3, 14.0, 82.0), h::pointer(5, 14.0, 82.0),
+        h::pointer(4, 151.0, 45.0), h::pointer(5, 151.0, 45.0),
+        h::pointer(4, 42.0, 76.0), h::pointer(3, 126.0, 76.0), h::pointer(5, 126.0, 76.0),
+    ]);
+    if (m.lower != 40 || m.upper != 70 || m.gain != 60 ||
+        m.count != 40 || m.score != 4 || m.changes != 5) { abort(); }
+}
+
+fn cancel() -> void {
+    let (m, _, _) = exercise(0, 80, true, [
+        h::pointer(4, 49.0, 14.0), h::pointer(5, 49.0, 14.0),
+        h::pointer(4, 14.0, 117.0), p::event(11), h::pointer(5, 14.0, 50.0),
+        h::pointer(4, 151.0, 45.0), h::pointer(5, 45.0, 45.0),
+        h::pointer(4, 126.0, 76.0), p::event(11), h::pointer(5, 126.0, 76.0),
+        h::pointer(4, 70.0, 76.0), h::pointer(5, 70.0, 76.0),
+    ]);
+    if (m.lower != 20 || m.upper != 80 || m.gain != 20 ||
+        m.count != 30 || m.score != 0 || m.changes != 2) { abort(); }
+}
+
+fn coincident() -> void {
+    // A fixed thumb at either end must leave the other thumb reachable.
+    let (right, _, _) = exercise(100, 100, true, [
+        h::pointer(4, 214.0, 14.0), h::pointer(5, 154.0, 14.0),
+    ]);
+    if (right.lower != 70 || right.upper != 100 || right.changes != 1) { abort(); }
+    let (left, _, _) = exercise(0, 0, true, [
+        h::pointer(4, 4.0, 14.0), h::pointer(5, 64.0, 14.0),
+    ]);
+    if (left.lower != 0 || left.upper != 30 || left.changes != 1) { abort(); }
+}
+
+fn at(kind: i32, ms: u64) -> p::Event {
+    let @e = h::pointer(kind, 151.0, 45.0);
+    e.input.time_ms = ms;
+    move e
+}
+
+fn timers() -> void {
+    // Holding the plus button repeats at 400, 480 and 560 ms. Release
+    // suppresses both the next tick and an extra single-click increment.
+    let (m, _, _) = exercise(20, 80, true, [at(4, 0), at(5, 570), at(13, 720)]);
+    if (m.count != 60 || m.changes != 3) { abort(); }
+    let (_, _, live) = exercise(20, 80, false, [at(13, 110)]);
+    let (_, _, still) = exercise(20, 80, true, [at(13, 110)]);
+    if (live.ticks < 3 || live.submitted <= still.submitted || still.ticks != 0) { abort(); }
+}
+
+fn main() -> void {
+    stationary_release();
+    compact_track();
+    displayed_score();
+    let scene = keyboard();
+    accessibility(&scene);
+    drag();
+    cancel();
+    coincident();
+    timers();
+}

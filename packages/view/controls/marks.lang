@@ -1,0 +1,8 @@
+import view/platform as p;
+
+export fn shape(s: &mut p::Scene, rect: p::Rect, radius: f64, color: u32, stroke: f64) -> void {
+    let @cmd = p::draw(if (stroke > 0.0) { 2 } else { 1 }, rect, color);
+    cmd.radius = radius;
+    cmd.size = stroke;
+    push(&mut (*s).commands, cmd);
+}

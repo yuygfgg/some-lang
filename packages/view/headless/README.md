@@ -400,8 +400,12 @@ fn main() -> void {
 Call `p::measure` before or during a run. The backend assigns a cell width
 of `0.6 * size`, a line height of `1.25 * size` and a baseline of `size`.
 CJK characters and common emoji occupy two cells. Tabs occupy four.
-The model groups common combining marks, emoji modifiers, regional pairs
-and joined emoji. Cursor and hit positions are byte offsets relative to
+The model uses the same Unicode 16.0 extended grapheme clusters as
+[secure fields](../builders.md#secure). The
+[table generator](../../../tools/generate-view-graphemes.py) lists the
+input files and verifies the Unicode boundary tests. See the
+[Unicode license](../core/Unicode.LICENSE).
+Cursor and hit positions are byte offsets relative to
 the request's text. A cursor inside a cell moves to the start of the cell.
 
 Explicit line breaks include CRLF. Flag 16 wraps text at the last space,
@@ -413,8 +417,8 @@ pointer and the word under the pointer. The word model groups letters
 and digits, spaces and ASCII punctuation separately.
 The test model places every cell from left to right. It sets `left` to
 `prev` and `right` to `next`. The recorded scene retains logical UTF-8
-selection and preedit ranges. These fixed metrics omit font shaping,
-bidirectional ordering and complete Unicode grapheme segmentation.
+selection and preedit ranges. These fixed metrics omit font shaping
+and bidirectional ordering.
 Test those behaviors on the native backend.
 
 Each request needs a finite width and finite hit coordinates. The font

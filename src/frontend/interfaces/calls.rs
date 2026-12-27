@@ -6,6 +6,7 @@ use crate::frontend::check::strip_parens;
 // The propagated error must agree exactly. A success value can coerce
 // to the expected type, so use it only to fill missing type arguments.
 fn infer_return(
+    registry: &Registry,
     function: &FnDef,
     operation: bool,
     context: Expectation<'_>,
@@ -33,7 +34,20 @@ fn infer_return(
     if let Some(hint) = context.nominal {
         hint.constrain(&function.result, vars, env);
     }
-    Bindings::new()
+    // A caller can know the result of an operation before the operation
+    // knows its receiver. Match the producer's result against each head
+    // before specializing the producer. Its actual inputs still win.
+    let mut hints = Bindings::new();
+    if let Some((op, known)) = context.operation {
+        if unbound(&function.result, vars, env) {
+            if let Some(hint) = registry.receiver_hint(op, known, |ty, params| {
+                registry::overlapping(ty, params, &function.result, &function.generics)
+            }) {
+                registry::match_type(&function.result, &hint, vars, &mut hints);
+            }
+        }
+    }
+    hints
 }
 
 pub(super) fn with_hints(env: &Bindings, hints: &Bindings) -> Option<Bindings> {
@@ -74,11 +88,9 @@ impl DeferredArguments<'_> {
             let _ = elab
                 .registry
                 .check_bounds_in(&f.generics, env, &scope.assumptions, call.span);
-            if self.receivers.is_empty() {
-                return Ok(self.callbacks.pop_front());
-            }
-            // An annotation can select a coercion for an explicit parameter.
-            // A hidden output comes from the receiver's implementation.
+            // Even without a receiver, the result of a later callback can
+            // determine the input of an earlier one. A hidden output must
+            // still come from the receiver's implementation.
             let hidden: BTreeSet<_> = GenericParam::with_hidden(&f.generics)
                 .skip(f.generics.len())
                 .map(|p| p.name.clone())
@@ -92,6 +104,9 @@ impl DeferredArguments<'_> {
                     .is_some()
             }) {
                 return Ok(self.callbacks.remove(ready));
+            }
+            if self.receivers.is_empty() {
+                return Ok(self.callbacks.pop_front());
             }
             if self.prepared.is_some() {
                 return Ok(self.receivers.pop_front());
@@ -186,26 +201,8 @@ impl Elaborator {
                 Some(sel)
             } else {
                 let actual = self.expr(&mut f.base, s, None)?;
-                field_type = actual
-                    .as_ref()
-                    .and_then(|t| self.field_type(t, &f.field, s));
-                let callable = field_type
-                    .as_ref()
-                    .is_some_and(|t| matches!(t.kind, TypeKind::Function { .. }));
-                let lookup = actual
-                    .as_ref()
-                    .map(selectors::Receiver::Known)
-                    .or_else(|| self.open_receiver(&f.base, s));
-                let selected = match lookup {
-                    Some(lookup) => selectors::resolve(
-                        f,
-                        lookup,
-                        callable,
-                        self.functions.values(),
-                        &self.registry,
-                    )?,
-                    None => None,
-                };
+                let (selected, member) = self.lookup_selector(f, actual.as_ref(), s)?;
+                field_type = member;
                 if let Some(sel) = &selected {
                     let ty = actual.map(|t| match sel.borrow {
                         Some(mutable) => reference(mutable, t),
@@ -342,7 +339,7 @@ impl Elaborator {
         let result_hints = if generator {
             Bindings::new()
         } else {
-            infer_return(&fun, operation, context, &vars, &mut env)
+            infer_return(&self.registry, &fun, operation, context, &vars, &mut env)
         };
         // Callbacks and generic interface views can depend on a type
         // supplied by a later argument. Preserve evaluation order in the AST.
@@ -455,30 +452,12 @@ impl Elaborator {
             let mut argument = Expectation::from(hint.as_ref());
             argument.inputs = delayed.inputs(&fun, i);
             if argument.value.is_none() {
+                argument.operation = (operation && i == 0).then_some((&fun, known));
                 argument.nominal = formal.and_then(|ty| {
                     NominalHint::parameter(ty, &fun.result, &vars, known, context.nominal)
                 });
             }
             let actual = self.argument(&mut a.expr, s, argument, formal, checked)?;
-            // A selector has now been lowered to its ordinary function.
-            // Its result can have a known head but unresolved type arguments.
-            let actual = actual.or_else(|| {
-                if !operation || i != 0 {
-                    return None;
-                }
-                let ExprKind::Call(call) = &a.expr.kind else {
-                    return None;
-                };
-                let [producer] = expr_name(&call.callee)?.segments.as_slice() else {
-                    return None;
-                };
-                if s.locals.contains_key(&producer.name) {
-                    return None;
-                }
-                self.open_result(&producer.name)?;
-                self.registry
-                    .receiver_hint(&fun, known, self.functions.get(&producer.name)?)
-            });
             if actual.is_none() {
                 if let (Some(p), ExprKind::Unary(u)) = (p, &a.expr.kind) {
                     if u.op == UnaryOp::RefMut {
@@ -535,6 +514,11 @@ impl Elaborator {
             if !unbound(target, &vars, &env) {
                 s.locals
                     .insert(name, Local::new(Some(substitute(target, &env))));
+            }
+        }
+        if !operation {
+            if let Some(combined) = with_hints(&env, &result_hints) {
+                env = combined;
             }
         }
         if self.specializations.reference(&fun, operation) {

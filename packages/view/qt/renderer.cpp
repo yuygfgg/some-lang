@@ -2,16 +2,22 @@
 #include "renderer_filter.hpp"
 
 #include <QCache>
+#include <QFile>
+#include <QFileInfo>
 #include <QFontDatabase>
 #include <QGuiApplication>
 #include <QImageReader>
+#include <QLinearGradient>
 #include <QPainterPath>
 #include <QStringDecoder>
 #include <QStringView>
 #include <QSet>
+#include <QSvgRenderer>
 #include <QTextBoundaryFinder>
 #include <QTextLayout>
 #include <QTransform>
+#include <QXmlStreamReader>
+#include <QXmlStreamWriter>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -26,19 +32,24 @@ enum Op {
     TextMark = 14,
     FillPath = 15, StrokePath = 16, ClipPath = 17, PushTransform = 18, PopTransform = 19,
     PathMove = 20, PathLine = 21, PathQuad = 22, PathCubic = 23, PathClose = 24,
+    LinearGradient = 25, GradientStop = 26, Svg = 27,
 };
 enum Flag : uint32_t {
     Bold = 1, Center = 2, Right = 4, VerticalCenter = 8, Wrap = 16, Cover = 32, Stretch = 64,
     Monospace = 128, Upstream = 256,
 };
 
-QString decode(const QByteArray &bytes, size_t offset, size_t length) {
+QByteArrayView byteRange(const QByteArray &bytes, size_t offset, size_t length) {
     const size_t n = size_t(bytes.size());
     if (offset > n || length > n - offset || length > std::numeric_limits<int>::max())
         throw std::invalid_argument("Invalid scene byte range");
+    return QByteArrayView(bytes.constData() + offset, qsizetype(length));
+}
+
+QString decode(const QByteArray &bytes, size_t offset, size_t length) {
     using Flag = QStringConverter::Flag;
     QStringDecoder decode(QStringDecoder::Utf8, Flag::Stateless | Flag::ConvertInitialBom);
-    QString text = decode(QByteArrayView(bytes.constData() + offset, qsizetype(length)));
+    QString text = decode(byteRange(bytes, offset, length));
     if (decode.hasError())
         throw std::invalid_argument("Invalid UTF-8");
     return text;
@@ -63,17 +74,58 @@ struct TextKey {
 };
 
 struct ImageKey {
-    QString path;
+    enum Format { Raster, SvgData, SvgFile };
+    QString source;
     uint64_t resource;
+    Format format = Raster;
+    QRgb ink = 0;
 
     bool operator==(const ImageKey &other) const {
-        return resource == other.resource && path == other.path;
+        return resource == other.resource && format == other.format
+            && ink == other.ink && source == other.source;
     }
 
     friend size_t qHash(const ImageKey &key, size_t seed) noexcept {
-        return qHashMulti(seed, key.path, key.resource);
+        return qHashMulti(seed, key.source, key.resource, int(key.format), key.ink);
     }
 };
+
+// Set the inherited color once. The SVG can still override it on any
+// element. Keep literal colors, gradients and local references intact.
+QByteArray staticSvg(const QByteArray &source, QRgb ink) {
+    QXmlStreamReader input(source);
+    QByteArray bytes;
+    QXmlStreamWriter output(&bytes);
+    bool root = true;
+    while (!input.atEnd()) {
+        input.readNext();
+        if (input.isDTD() || input.isEntityReference() || input.isProcessingInstruction() || input.hasError())
+            return {};
+        if (input.isStartElement()) {
+            const auto name = input.name();
+            if ((root && name != u"svg") || name == u"image" || name == u"feImage"
+                || name == u"script" || name == u"foreignObject" || name == u"set"
+                || name.startsWith(u"animate"))
+                return {};
+            for (const auto &attr : input.attributes()) {
+                if (attr.name() == u"href" && !attr.value().startsWith(u'#'))
+                    return {};
+            }
+        }
+        output.writeCurrentToken(input);
+        if (root && input.isStartElement()) {
+            root = false;
+            if (!input.attributes().hasAttribute(u"color")) {
+                output.writeAttribute(QStringLiteral("color"), QColor::fromRgb(ink).name());
+                // Qt Svg reads the alpha of currentColor separately. Group
+                // opacity would dim literal fills in a multicolor symbol.
+                if (qAlpha(ink) < 255 && !input.attributes().hasAttribute(u"color-opacity"))
+                    output.writeAttribute(QStringLiteral("color-opacity"), QString::number(qAlpha(ink) / 255.0));
+            }
+        }
+    }
+    return root || input.hasError() ? QByteArray{} : bytes;
+}
 
 // Qt can include a break space beyond the line edge. Keep the visible
 // spaces and the full advance of a glyph wider than the available width.
@@ -350,6 +402,18 @@ QPainterPath readPath(const Frame &frame, size_t &next, size_t length) {
     return path;
 }
 
+QLinearGradient readGradient(const Frame &frame, size_t &next, const Draw &cmd, const QRectF &area) {
+    QLinearGradient gradient(area.topLeft(), cmd.flags ? area.bottomLeft() : area.topRight());
+    QGradientStops stops;
+    stops.reserve(qsizetype(cmd.length));
+    for (size_t i = 0; i < cmd.length; ++i) {
+        const qreal position = qreal(i) / qreal(cmd.length - 1);
+        stops.append({position, QColor::fromRgba(frame.commands[next++].color)});
+    }
+    gradient.setStops(stops);
+    return gradient;
+}
+
 QPainterPath rounded(const QRectF &rect, qreal radius) {
     QPainterPath path;
     if (rect.isEmpty())
@@ -428,6 +492,7 @@ QFont textFont(double size, uint32_t flags) {
 struct Renderer::Resources {
     QCache<TextKey, TextRun> text{8192};
     QCache<ImageKey, QImage> images{65536};
+    QCache<ImageKey, QSvgRenderer> vectors{4096};
     QHash<uint64_t, VideoPaint> video;
 
     template<class Use>
@@ -457,23 +522,68 @@ struct Renderer::Resources {
     QSet<ImageKey> missing;
     QSet<ImageKey> previous;
 
+    void unavailable(ImageKey key, const QString &reason) {
+        // A hovered button can change ink while the same asset is missing.
+        key.ink = 0;
+        if (!missing.contains(key) && !previous.contains(key)) {
+            const auto name = key.format == ImageKey::SvgData ? QStringLiteral("Inline SVG") : key.source;
+            errors.push_back({key.resource, (name + ": " + reason).toUtf8()});
+        }
+        missing.insert(key);
+    }
+
     QImage image(const Frame &frame, const Draw &cmd) {
         const ImageKey key{decode(frame.bytes, cmd.offset, cmd.length), cmd.resource};
         if (const auto cached = images.object(key))
             return *cached;
-        QImageReader reader(key.path);
+        QImageReader reader(key.source);
         reader.setAutoTransform(true);
         auto loaded = reader.read();
         if (loaded.isNull()) {
-            if (!missing.contains(key) && !previous.contains(key))
-                errors.push_back({cmd.resource, (key.path + ": " + reader.errorString()).toUtf8()});
-            missing.insert(key);
+            unavailable(key, reader.errorString());
             return {};
         }
         const auto cost = (loaded.sizeInBytes() + 1023) / 1024;
         if (cost <= images.maxCost())
             images.insert(key, new QImage(loaded), cost);
         return loaded;
+    }
+
+    void svg(QPainter &p, const Frame &frame, const Draw &cmd, const QRectF &rect) {
+        const ImageKey key{decode(frame.bytes, cmd.offset, cmd.length), cmd.resource,
+                           cmd.flags ? ImageKey::SvgFile : ImageKey::SvgData, cmd.color};
+        if (rect.isEmpty())
+            return;
+        auto *document = vectors.object(key);
+        std::unique_ptr<QSvgRenderer> loaded;
+        if (!document) {
+            QByteArray source;
+            if (key.format == ImageKey::SvgFile) {
+                QFile file(key.source);
+                if (!QFileInfo(file).isFile() || !file.open(QIODevice::ReadOnly)) {
+                    unavailable(key, QStringLiteral("Cannot open SVG file"));
+                    return;
+                }
+                source = file.readAll();
+            } else {
+                source = key.source.toUtf8();
+            }
+            const auto bytes = staticSvg(source, key.ink);
+            loaded = std::make_unique<QSvgRenderer>();
+            if (bytes.isEmpty() || !loaded->load(bytes) || loaded->animated()
+                || loaded->viewBoxF().isEmpty()) {
+                unavailable(key, QStringLiteral("Expected a self-contained static SVG"));
+                return;
+            }
+            document = loaded.get();
+            // Estimate cost by source size. Oversized drawings live for one draw.
+            const auto cost = 16 + bytes.size() / 1024;
+            if (cost <= vectors.maxCost())
+                vectors.insert(key, loaded.release(), cost);
+        }
+        QRectF dst(QPointF(), document->viewBoxF().size().scaled(rect.size(), Qt::KeepAspectRatio));
+        dst.moveCenter(rect.center());
+        document->render(&p, dst);
     }
 
     void picture(QPainter &p, const Frame &frame, const Draw &cmd, const QRectF &rect) {
@@ -484,6 +594,8 @@ struct Renderer::Resources {
             const auto paint = video.constFind(cmd.resource);
             if (paint != video.cend())
                 paint.value()(p, rect, fit);
+        } else if (cmd.op == Svg) {
+            svg(p, frame, cmd, rect);
         } else {
             const auto src = image(frame, cmd);
             if (!src.isNull()) {
@@ -518,6 +630,11 @@ struct Renderer::Resources {
                 else
                     p.fillPath(rounded(rect, cmd.radius), color);
                 break;
+            case LinearGradient: {
+                const auto area = p.worldTransform().isIdentity() ? snap(rect, scale) : rect;
+                p.fillRect(area, readGradient(frame, next, cmd, area));
+                break;
+            }
             case Stroke: {
                 const qreal inset = cmd.size / 2;
                 const QRectF inner = rect.adjusted(inset, inset, -inset, -inset);
@@ -559,6 +676,7 @@ struct Renderer::Resources {
                 break;
             }
             case Image:
+            case Svg:
             case Video:
                 picture(p, frame, cmd, rect);
                 break;
@@ -607,6 +725,7 @@ Renderer::~Renderer() = default;
 void Renderer::clearCache() {
     resources->text.clear();
     resources->images.clear();
+    resources->vectors.clear();
     resources->missing.clear();
     resources->previous.clear();
 }
@@ -670,7 +789,7 @@ static bool valid(const Frame &frame, QSize pixels, qreal scale, RasterUsage &us
     for (size_t i = 0; i < frame.commands.size(); ++i) {
         const auto &cmd = frame.commands[i];
         const auto &r = cmd.rect;
-        if (cmd.op < Fill || cmd.op > PopTransform || !finiteCoordinates(cmd))
+        if (!finiteCoordinates(cmd))
             return false;
         if (cmd.op == PushTransform) {
             transforms.push_back(world);
@@ -682,6 +801,26 @@ static bool valid(const Frame &frame, QSize pixels, qreal scale, RasterUsage &us
             continue;
         }
         if (cmd.radius < 0 || cmd.size < 0 || (cmd.op != Line && (r.w < 0 || r.h < 0)))
+            return false;
+        if (cmd.op == LinearGradient) {
+            if (cmd.flags > 1 || cmd.length < 2 || cmd.length > frame.commands.size() - i - 1)
+                return false;
+            for (size_t n = 0; n < cmd.length; ++n) {
+                if (frame.commands[++i].op != GradientStop)
+                    return false;
+            }
+            continue;
+        }
+        // Check byte-backed commands before painting opens a clip or layer.
+        if ((cmd.op == Image || cmd.op == Svg || cmd.op == Text)
+            && !byteRange(frame.bytes, cmd.offset, cmd.length).isValidUtf8())
+            return false;
+        if (cmd.op == Svg) {
+            if (cmd.flags > 1)
+                return false;
+            continue;
+        }
+        if (cmd.op < Fill || cmd.op > PopTransform)
             return false;
         if (cmd.op == FillPath || cmd.op == StrokePath || cmd.op == ClipPath) {
             if (!validPath(frame, i + 1, cmd.length) || (cmd.op == StrokePath && !cmd.size))

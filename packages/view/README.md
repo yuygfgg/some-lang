@@ -20,6 +20,7 @@ at the call site. The core and scripted windows run without Qt.
 | Run and stop | [`.run`](#run) · [`.run_model`](#run_model) · [`RunError`](#runerror) · [`BuildError`](#builderror) |
 | Edit documents | [Continuous editor](builders.md#text_editor) · [Document storage](document.md) · [Confirmation dialog](builders.md#dialog) · [File dialogs](qt/dialogs/README.md) |
 | Compose | [Builders and selectors](builders.md) · [Geometry and flex layout](layout.md) · [Themes and styles](styles.md) |
+| Add icons | [Built-in icons and buttons](controls/icons.md) · [Inline SVG](builders.md#svg) · [SVG file](builders.md#svg_file) · [Icon gallery](../../examples/gui/README.md#try-the-icon-gallery) |
 | Filter a layer | [Custom kernels and masks](effects.md) · [Content](builders.md#filter) · [Backdrop](builders.md#backdrop_filter) |
 | Extend | [Widget protocol](widget.md) · [Custom containers](custom_layout.md) · [Controls](controls/README.md) · [Platform protocol](platform/README.md) |
 | Verify | [Tests](#verification) · [Ownership](../../skills/some-lang/references/02-ownership.md) · [Tasks](../../skills/some-lang/references/10-tasks.md) |
@@ -42,10 +43,10 @@ components that the program imports, including indirect imports.
 | Import | Purpose |
 | --- | --- |
 | `import view;` | Build views and run the application. |
-| `import view/controls as c;` | Add [controls and themes](controls/README.md). |
+| `import view/controls as c;` | Add [controls and themes](controls/README.md). Try the [control gallery](../../examples/gui/README.md#explore-the-control-gallery). |
 | `import view/controls/timeline as seek;` | Build a [timeline](controls/timeline.md) without a decoder. |
 | `import view/effects as fx;` | Define [filters and opacity masks](effects.md) in some-lang. |
-| `import view/qt as qt;` | Host desktop windows with [Qt Core and Gui](qt/README.md). |
+| `import view/qt as qt;` | Host desktop windows with [Qt Core, Gui and Svg](qt/README.md). |
 | `import view/qt/dialogs as dialogs;` | Open [system file dialogs](qt/dialogs/README.md). |
 | `import view/qt/media as media;` | Play video with [Qt Multimedia](qt/media/README.md). |
 | `import view/headless as h;` | Test with [scripted events](headless/README.md) without a display. |
@@ -610,5 +611,6 @@ python3 tools/test-gui.py --media --native --only media
 
 The first command needs no Qt installation. The second uses the offscreen
 Qt plugin. The third needs Qt Multimedia and the [media test tools](qt/media/README.md).
-Use `--list` to inspect the cases. The timeout is 600 seconds per command.
-Use `--timeout 900` on slower machines.
+Use `--list` to inspect the cases. The timeout is 900 seconds per command.
+Interpreting the control gallery includes analysis and all 11 screen captures.
+Use `--timeout 1200` on slower machines.

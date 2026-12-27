@@ -6,6 +6,53 @@ pub mod program;
 use program::{capability_rejection as rejects, run};
 
 #[test]
+fn matching_an_array_member_restores_the_selected_boxed_fields() {
+    let source = r#"
+struct Item { data: Array<u8>; }
+fn size(value: &Option<Box<Item>>) -> usize {
+    match (value) {
+        Option::Some(v) => len(&(**v).data[..]),
+        Option::None => 0,
+    }
+}
+fn total(rows: Array<Option<Box<Item>>>) -> usize {
+    let @n: usize = 0;
+    for (value in move rows) { n += size(&value); }
+    n
+}
+fn main() -> void {
+    if (total([Option::None]) != 0) { abort(); }
+    let x = Option::Some(boxed(Item { data: [1, 2, 3] }));
+    if (total([Option::None, move x]) != 3) { abort(); }
+}
+"#;
+    run("boxed_member.lang", source);
+}
+
+#[test]
+fn a_move_from_a_matched_boxed_record_leaves_the_field_vacant() {
+    let errors = rejects(
+        "moved_boxed_field.lang",
+        r#"
+struct Item { data: Array<u8>; }
+fn main() -> void {
+    let rows = [Option::Some(boxed(Item { data: [3] }))];
+    for (value in move rows) {
+        match (move value) {
+            Option::Some(item) => {
+                let data = move (*item).data;
+                let _ = len(&(*item).data[..]);
+            },
+            Option::None => {},
+        }
+    }
+}
+"#,
+    );
+    assert!(errors.iter().any(|e| e.code.code() == "C007"), "{errors:?}");
+}
+
+#[test]
 fn replacing_a_boxed_reference_releases_only_the_old_grant() {
     for (access, destination) in [
         ("", "*x"),

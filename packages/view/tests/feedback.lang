@@ -1,0 +1,108 @@
+import view;
+import view/controls/feedback as c;
+import view/controls/tones as colors;
+import view/headless as h;
+import /bytes as bytes;
+import /unwrap;
+
+struct Model { open: bool; result: i64; notice: i64; clicks: i64; }
+enum Msg { Open, Decide(bool), Click, Hide(i64), Show, Dismiss }
+fn boot() -> Model { Model { open: false, result: 0, notice: 0, clicks: 0 } }
+
+fn update(m: &mut Model, msg: Msg) -> void {
+    match (msg) {
+        Msg::Open => { (*m).open = true; },
+        Msg::Decide(yes) => {
+            (*m).open = false;
+            (*m).result = 10 * (*m).result + if (yes) { 1 } else { 2 };
+        },
+        Msg::Hide(id) => {
+            if (id != (*m).notice) { abort(); }
+            (*m).result += id;
+            (*m).notice = 0;
+        },
+        Msg::Show => { (*m).notice += 1; },
+        Msg::Click => { (*m).clicks += 1; },
+        Msg::Dismiss => { (*m).clicks += 10; },
+    }
+}
+
+fn screen(m: &Model) -> View<Msg> {
+    let action = button("Open").on_press(Msg::Open).width(84).height(40).into_view()
+        .tooltip("Show confirmation");
+    let bar = row([
+        button("Notify").width(80).height(40).on_press(Msg::Show).into_view(),
+        move action,
+        button("Click").width(80).height(40).on_press(Msg::Click).into_view(),
+    ]).spacing(8).into_view();
+    let body = column([
+        move bar,
+        c::banner("Check the settings", colors::Tone::Warning, Option::Some(Msg::Dismiss)).into_view(),
+        text("Help").width(60).height(30).into_view().tooltip("Extra information"),
+        text("Footer").height(140).into_view(),
+    ]).width(layout::Length::Fill).spacing(12).into_view();
+    let @layers = [scrollable(move body).width(layout::Length::Fill).height(layout::Length::Fill).into_view()];
+    if ((*m).notice != 0) {
+        push(&mut layers, c::toast((*m).notice, "Saved", colors::Tone::Success, 100, |id| Msg::Hide(id)));
+    }
+    let root = stack(move layers).width(layout::Length::Fill).height(layout::Length::Fill).into_view();
+    c::confirm_dialog(move root, (*m).open, "Proceed?", "You can undo this action.", "Continue",
+        |yes| Msg::Decide(yes))
+}
+
+fn visible(scene: &platform::Scene, name: &[u8]) -> bool {
+    for (item in &(*scene).nodes[..]) {
+        let start = (*item).offset;
+        if (bytes::equal(&(*scene).bytes[start..start+(*item).length], name)) { return true; }
+    }
+    false
+}
+
+fn run_script(events: Array<platform::Event>) -> (Model, platform::Scene) {
+    let b = h::backend(move events);
+    let model = application(boot, update, screen).size(380, 220).run_model(&b).unwrap();
+    (model, h::last_scene(&b))
+}
+
+fn at(ms: u64, @event: platform::Event) -> platform::Event {
+    event.input.time_ms = ms;
+    move event
+}
+
+fn main() -> void {
+    let (_, hover) = run_script([h::pointer(3, 120.0, 20.0)]);
+    if (!visible(&hover, "Show confirmation")) { abort(); }
+    // The tooltip can cover the banner. A wheel over its rectangle
+    // belongs to the scroller regardless of whether the hint is visible.
+    let @wheel = h::pointer(6, 112.0, 56.0);
+    wheel.input.dy = 90.0;
+    let (_, scrolled) = run_script([h::pointer(3, 120.0, 20.0), move wheel]);
+    if (visible(&scrolled, "Open") || visible(&scrolled, "Show confirmation")) { abort(); }
+    let (_, passive) = run_script([h::pointer(3, 20.0, 130.0)]);
+    if (!visible(&passive, "Extra information")) { abort(); }
+    let (_, keyboard) = run_script([h::key(7, 1, 0), h::key(7, 1, 0)]);
+    if (!visible(&keyboard, "Show confirmation")) { abort(); }
+    let (_, hidden) = run_script([h::pointer(3, 120.0, 20.0), h::key(7, 4, 0)]);
+    if (visible(&hidden, "Show confirmation")) { abort(); }
+
+    let (dialog, done) = run_script([
+        h::pointer(4, 125.0, 18.0), h::pointer(5, 125.0, 18.0), h::key(7, 4, 0),
+        // Focus returns to Open, even inside the scroll port.
+        h::key(7, 2, 0), h::key(8, 2, 0), h::key(7, 6, 0), h::key(7, 2, 0), h::key(8, 2, 0),
+    ]);
+    if (dialog.open || dialog.result != 21 || dialog.notice != 0 || !visible(&done, "Open")) { abort(); }
+
+    let (timer, expired) = run_script([
+        at(10, h::pointer(4, 35.0, 17.0)), at(11, h::pointer(5, 35.0, 17.0)),
+        // Refresh the same toast without restarting the deadline.
+        at(90, h::pointer(4, 210.0, 17.0)), at(91, h::pointer(5, 210.0, 17.0)),
+        at(112, platform::event(13)),
+    ]);
+    if (timer.result != 1 || timer.clicks != 1 || visible(&expired, "Saved")) { abort(); }
+    let (closed, _) = run_script([
+        h::pointer(4, 35.0, 17.0), h::pointer(5, 35.0, 17.0),
+        h::pointer(4, 335.0, 180.0), h::pointer(5, 335.0, 180.0),
+        h::pointer(4, 350.0, 72.0), h::pointer(5, 350.0, 72.0),
+    ]);
+    if (closed.result != 1 || closed.notice != 0 || closed.clicks != 10) { abort(); }
+}

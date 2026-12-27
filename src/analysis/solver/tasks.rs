@@ -156,7 +156,7 @@ impl ProgramSolver<'_> {
                             current.clone()
                         },
                     };
-                    for result in self.apply_summary(&observer)? {
+                    for result in self.apply_summary(&observer, None)? {
                         let result = self.partition_callables(context, point, result)?;
                         applied = applied.join(&result);
                     }

@@ -7,6 +7,7 @@
 #include <QGuiApplication>
 #include <QInputMethodEvent>
 #include <QKeyEvent>
+#include <QKeySequence>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <algorithm>
@@ -34,6 +35,77 @@ int position(QByteArrayView bytes, size_t offset) {
 }
 
 } // namespace
+
+extern "C" bool some_qt_password_state(int32_t count, int32_t anchor, int32_t cursor) {
+    return view_qt::test::query([=](QWindow &window) {
+        auto *root = window.accessibleRoot();
+        auto *field = root ? root->focusChild() : nullptr;
+        auto *text = field ? field->textInterface() : nullptr;
+        if (!text || !field->state().passwordEdit || !field->state().editable ||
+            field->state().multiLine || field->text(QAccessible::Name) != "Password") return false;
+        const QString mask(count, QChar(0x2022));
+        if (field->text(QAccessible::Value) != mask || text->text(0, -1) != mask ||
+            text->characterCount() != count || text->cursorPosition() != cursor ||
+            text->selectionCount() != (anchor != cursor)) return false;
+        if (anchor != cursor) {
+            int start, end;
+            text->selection(0, &start, &end);
+            if (start != std::min(anchor, cursor) || end != std::max(anchor, cursor)) return false;
+        }
+        QInputMethodQueryEvent query(Qt::ImQueryAll);
+        QCoreApplication::sendEvent(&window, &query);
+        const auto required = Qt::ImhHiddenText | Qt::ImhSensitiveData |
+                              Qt::ImhNoPredictiveText | Qt::ImhNoAutoUppercase;
+        return query.value(Qt::ImEnabled).toBool() &&
+               (query.value(Qt::ImHints).toInt() & int(required)) == int(required) &&
+               query.value(Qt::ImSurroundingText).toString() == mask &&
+               query.value(Qt::ImCurrentSelection).toString() == mask.mid(std::min(anchor, cursor), std::abs(anchor - cursor)) &&
+               query.value(Qt::ImTextBeforeCursor).toString() == mask.left(cursor) &&
+               query.value(Qt::ImTextAfterCursor).toString() == mask.mid(cursor) &&
+               query.value(Qt::ImCursorPosition).toInt() == cursor &&
+               query.value(Qt::ImAnchorPosition).toInt() == anchor &&
+               !query.value(Qt::ImCursorRectangle).toRectF().isEmpty();
+    });
+}
+
+extern "C" bool some_qt_password_clipboard() {
+    return view_qt::test::query([](QWindow &window) {
+        if (QGuiApplication::platformName() != "offscreen") return false;
+        auto *clipboard = QGuiApplication::clipboard();
+        const auto sample = QStringLiteral("X\U0001f680Y\nZ");
+        clipboard->setText(sample);
+        for (const auto command : {QKeySequence::Copy, QKeySequence::Cut, QKeySequence::Paste}) {
+            const QKeySequence sequence(command);
+            if (sequence.isEmpty()) return false;
+            const auto key = sequence[0];
+            for (auto type : {QEvent::KeyPress, QEvent::KeyRelease}) {
+                QKeyEvent event(type, key.key(), key.keyboardModifiers());
+                QCoreApplication::sendEvent(&window, &event);
+            }
+            if (clipboard->text() != sample) return false;
+        }
+        return true;
+    });
+}
+
+extern "C" bool some_qt_password_replace(bool select) {
+    return view_qt::test::query([=](QWindow &window) {
+        auto *root = window.accessibleRoot();
+        auto *field = root ? root->focusChild() : nullptr;
+        auto *text = field ? field->textInterface() : nullptr;
+        if (!text || !field->state().passwordEdit) return false;
+        if (select) {
+            text->setSelection(0, 1, 2);
+            return true;
+        }
+        // Remove the emoji, preserve Y and put the caret before Q.
+        // UTF-16 position 5 maps to four bullets, or twelve UTF-8 bytes.
+        QInputMethodEvent event({}, {{QInputMethodEvent::Selection, 5, 0}});
+        event.setCommitString(QStringLiteral("e\u0301\u03b1Q"), 1, 1);
+        QCoreApplication::sendEvent(&window, &event);
+        return event.isAccepted();
+    });
+}
 
 extern "C" bool some_qt_document_state(const uint8_t *data, size_t length, size_t anchor, size_t cursor) {
     if (length > size_t(std::numeric_limits<int>::max())) return false;

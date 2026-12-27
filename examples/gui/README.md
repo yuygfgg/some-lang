@@ -1,5 +1,7 @@
-# Swatches, Counter, Scoreboard and Reading Room
+# Desktop examples
 
+[Control gallery](controls.lang) groups interactive controls into six tabs.
+[Icon gallery](icons.lang) shows scalable symbols and custom SVG buttons.
 [Swatches](swatches.lang) opens a palette with 24 colors. [Counter](counter.lang)
 shows the same application loop with three buttons and one integer.
 [Scoreboard](scoreboard.lang) shares a counter between two windows.
@@ -36,6 +38,55 @@ target/release/some-lang build --manifest-path examples/gui/some.toml --entry co
 
 Use **+** and **-** to change the count. Select **Reset** to return to zero.
 Use Tab and Shift+Tab to move focus. Press Enter or Space to activate a button.
+
+## Explore the control gallery
+
+```sh
+target/release/some-lang build --manifest-path examples/gui/some.toml --entry controls -O2 -o /tmp/control-gallery
+/tmp/control-gallery
+```
+
+1. On **Choices**, open **Destination** and type `pine`.
+   Press Enter to select Pine Valley. Remove a map layer with its chip.
+2. On **Values**, adjust **Level**. The vertical slider and both progress
+   indicators follow the same value. Turn on **Indeterminate progress**
+   to replace the ring with a spinner.
+3. On **Calendar**, choose a day. The date picker shows the same date.
+4. On **Records**, drag the divider, open a collection or sort the table by distance.
+5. On **Colors**, adjust the hue or transparency. Use the popup to preview
+   another color. Select **Cancel** to keep the previous color.
+6. On **Inputs**, filter the destinations. The list and trip planner share
+   the same selection.
+7. Select **Examples** to fill the masked field. Use sample text only.
+   Select **Show text** to see the characters.
+8. Switch to **Dark mode**. Select **Reset** to restore the initial settings.
+
+The gallery keeps changes in memory until the window closes.
+[controls.lang](controls.lang) contains the model and pages.
+[records.lang](records.lang) implements filtering, sorting and paging.
+See the [control reference](../../packages/view/controls/README.md)
+for individual imports and examples.
+
+## Try the icon gallery
+
+The gallery loads 35 bundled [SVG files](../../packages/view/controls/icons/)
+and one inline drawing with [Qt Svg](../../packages/view/qt/README.md#static-svg).
+
+```sh
+target/release/some-lang build --manifest-path examples/gui/some.toml --entry icons -O2 -o /tmp/icon-gallery
+/tmp/icon-gallery
+```
+
+1. Select a symbol to see it at five sizes.
+2. Use the arrow keys to move focus in the grid. Press Enter to select.
+3. Select **Download** to preview the arrow. The example transfers no files.
+4. Select **Custom SVG** to preview a layered symbol.
+5. Toggle **Dark mode**. The foreground changes. The orange and green parts
+   keep their colors.
+
+[icons.lang](icons.lang) contains the button examples and the inline SVG.
+See the [icon reference](../../packages/view/controls/icons.md) to use the
+same buttons in another application.
 
 ## Share a score between two windows
 
@@ -78,7 +129,7 @@ button activation, canvas drawing and custom widgets.
 ## Build a macOS application
 
 Install the Xcode Command Line Tools. Put `qtpaths6` on `PATH`. Its Qt
-installation must include `macdeployqt6`, Cocoa and JPEG support. The
+installation must include `macdeployqt6`, Qt Svg, Cocoa and JPEG support. The
 [player](../gui_player/) also needs Qt Multimedia and its Darwin plugin.
 Build the release compiler as shown above. Run this command from the
 repository root.
@@ -91,7 +142,7 @@ Double-click `/tmp/gui-apps/Counter.app` in Finder. The tool compiles with
 `-O2`, bundles the required libraries and plugins, and verifies the ad hoc
 signature. Use the app locally. The tool does not notarize it.
 
-Choose `counter`, `scoreboard`, `forms`, `swatches`, `gallery`, `effects`, `archive`, `player` or `editor`.
+Choose `counter`, `scoreboard`, `forms`, `controls`, `icons`, `swatches`, `gallery`, `effects`, `archive`, `player` or `editor`.
 Omit `--output` to use the example's `build` directory. The tool refuses
 to replace an existing app. To reuse a binary built with the same Qt
 version, add `--binary /tmp/counter` to the counter command.
@@ -115,3 +166,10 @@ verify the captured frames. They also exercise [bidirectional text](tests/bidi.l
 [background work](tests/jobs.lang) and [two readers with a timer](tests/subscription.lang)
 with one worker. Add `--captures /tmp/gui-frames` to keep the example
 images under a new directory for each test and execution mode.
+
+To compare the 11 gallery frames across the interpreter and both native
+builds, run the following command.
+
+```sh
+python3 tools/test-gui.py --qt --only qt/gui/controls --native --captures /tmp/control-frames
+```

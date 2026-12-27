@@ -5335,9 +5335,9 @@ fn switch_tag_edges(
     edges.into_iter().collect()
 }
 
-/// A join can retain a complete enum without knowing which payload is
-/// present. Selecting the tag establishes its inline record and tuple fields
-/// too. It says nothing about nested tags or the contents of an owner.
+/// A complete enum can reach a match without a known tag. Its selected
+/// payload includes the fields of a boxed record. Stop at nested tags,
+/// claims and arrays. A tag does not determine which members they contain.
 fn refine_variant_payload(
     shape: &ContextShape,
     state: &mut BaseState,
@@ -5381,7 +5381,6 @@ fn refine_variant_payload(
             );
         }
         if !has_variant_fields(shape, field)
-            && !shape.is_box_slot(field)
             && !shape.is_claim_slot(field)
             && !shape.is_owned_array_slot(field)
         {
@@ -6718,12 +6717,7 @@ fn apply_operation_to_slot(
                     member_moves::restore(body, &mut may, root, *destination);
                     let prefix = write_projection(shape, body, &may, *destination, root);
                     members::weaken_indexed_fields(
-                        shape,
-                        slot_for_place(shape, body, *source),
-                        root,
-                        &prefix,
-                        input_must,
-                        &mut must,
+                        shape, body, *source, root, &prefix, input_must, &mut must,
                     );
                 }
             }
@@ -7320,15 +7314,23 @@ fn constant(
     true
 }
 
-/// A capture's hidden environment prefix selects its own storage slot.
-fn indirect_value_place(shape: &ContextShape, body: &TypedBody, id: PlaceId) -> bool {
-    let prefix = if shape.capture_field_slot(id).is_some() {
-        2
+/// Preparation resolves `env.*.i` to the capture's slot. Only projections
+/// after that prefix access the value, exactly as for an ordinary local.
+fn value_projections<'a>(
+    shape: &ContextShape,
+    id: PlaceId,
+    place: &'a crate::mir::Place,
+) -> &'a [Projection] {
+    if shape.capture_field(id).is_some() {
+        &place.projections[2..]
     } else {
-        0
-    };
+        &place.projections
+    }
+}
+
+fn indirect_value_place(shape: &ContextShape, body: &TypedBody, id: PlaceId) -> bool {
     body.place(id).is_some_and(|place| {
-        place.iter_projections().skip(prefix).any(|step| {
+        value_projections(shape, id, place).iter().any(|step| {
             matches!(
                 step,
                 Projection::Index(_)
@@ -12886,28 +12888,11 @@ pub(super) fn place_slot(
             }
         }
     }
-    if let Some(field) = shape.capture_field_slot(place) {
-        // Preparation resolves structural fields inside a capture. A further
-        // dereference needs the target of the captured loan at this point.
-        if let [Projection::Dereference, Projection::TupleField(_), tail @ ..] =
-            place_data.projections.as_slice()
-        {
-            if tail.contains(&Projection::Dereference) {
-                // The family operations select the element relative to the
-                // view, including its offset when the view is a subslice.
-                if let Some(family) = final_family {
-                    return Some(family);
-                }
-                return resolve_place_path(shape, may, must, place_data).ok();
-            }
-        }
-        return Some((field, None));
-    }
     let base = shape.slot_for_place(place, place_data)?;
+    let projections = value_projections(shape, place, place_data);
     // A stored reference starts another access path. Resolve through the
     // intermediate field to its loan before checking the final projection.
-    if place_data
-        .projections
+    if projections
         .windows(2)
         .any(|pair| pair[1] == Projection::Dereference && pair[0] != Projection::Dereference)
     {
@@ -12920,8 +12905,7 @@ pub(super) fn place_slot(
             Err(UnresolvedPlace::Unknown) => {}
         }
     }
-    let Some(first) = place_data
-        .projections
+    let Some(first) = projections
         .iter()
         .position(|step| *step == Projection::Dereference)
     else {
@@ -12929,7 +12913,7 @@ pub(super) fn place_slot(
     };
     let mut holder = base;
     let mut target = base;
-    let mut tail = &place_data.projections[first..];
+    let mut tail = &projections[first..];
     while let [Projection::Dereference, rest @ ..] = tail {
         let index = place_data.projections.len() - tail.len();
         let kind = dereference_kind(shape, place_data, index);

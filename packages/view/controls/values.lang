@@ -1,0 +1,87 @@
+// Each handle is a complete control with its own keyboard focus, label
+// and accessible range. The application owns all values.
+import view;
+import view/platform as p;
+import /unwrap;
+import ./numeric as n;
+import ./slider_track as bar;
+export import ./stepper;
+export import ./rating;
+export import ./ring;
+
+export struct VerticalSlider { private grab: Option<bar::Grab>; }
+
+export fn vertical_slider<M>(label: &[u8], minimum: i64, maximum: i64, current: i64,
+    step: i64) -> Custom<VerticalSlider, M> {
+    custom(label, VerticalSlider { grab: Option::None }, n::limits(minimum, maximum, current, step))
+        .width(28).height(layout::Length::Fill).rounded(8).range(n::read)
+}
+
+impl interact<p::ValueRange, i64>(w: &mut VerticalSlider, range: &p::ValueRange, e: &Interaction) {
+    bar::handle(&mut (*w).grab, bar::track((*e).bounds, true), *range, (*range).minimum as i64, e)
+}
+
+impl draw_widget<p::ValueRange>(w: &mut VerticalSlider, range: &p::ValueRange, d: &Drawing, s: &mut p::Scene) {
+    bar::draw(move s, d, bar::track((*d).bounds, true), *range, (*w).grab, true);
+}
+
+export enum RangeChange { Lower(i64), Upper(i64) }
+
+struct Thumb { grab: Option<bar::Grab>; }
+struct Stops { range: p::ValueRange; origin: i64; }
+
+fn read(d: &Drawing, stops: &Stops) -> p::ValueRange { (*stops).range }
+
+impl interact<Stops, i64>(w: &mut Thumb, stops: &Stops, e: &Interaction) {
+    bar::handle(&mut (*w).grab, bar::interval_track((*e).bounds), (*stops).range, (*stops).origin, e)
+}
+
+impl draw_widget<Stops>(w: &mut Thumb, stops: &Stops, d: &Drawing, s: &mut p::Scene) {
+    let r = (*stops).range;
+    if (r.minimum == r.maximum && r.minimum != (*stops).origin as f64) { return; }
+    bar::draw(move s, d, bar::interval_track((*d).bounds), r, (*w).grab, false);
+}
+
+// The upper slider starts at the lower thumb and sits on top. Leave
+// the first half of the distance between the thumbs to the lower one.
+fn upper_area(bounds: p::Rect, clip: p::Rect, stops: &Stops) -> Array<Region> {
+    let r = (*stops).range;
+    if (r.current == (*stops).origin as f64) { return [region(0, bounds, 0.0)]; }
+    if (r.minimum == r.maximum) { return array(); }
+    let t = bar::interval_track(bounds);
+    let skip = t.radius + n::fraction(r) * t.travel * 0.5;
+    [region(0, p::rect(bounds.x + skip, bounds.y, bounds.w - skip, bounds.h), 0.0)]
+}
+
+// Each slider spans its permitted travel plus one thumb diameter.
+// Changing one endpoint leaves that slider's own coordinate system fixed.
+fn arrange(space: &layout::Space, items: &mut [layout::Child], low: f64, high: f64) -> layout::Size {
+    let w = (*space).width.unwrap_or(160.0);
+    let h = (*space).height.unwrap_or(28.0);
+    let bounds = p::rect(0.0, 0.0, w, h);
+    let travel = bar::interval_track(bounds).travel;
+    items[0].bounds = bounds;
+    items[1].bounds = p::rect(0.0, 0.0, w - (1.0 - high) * travel, h);
+    items[2].bounds = p::rect(low * travel, 0.0, w - low * travel, h);
+    layout::Size { w: w, h: h }
+}
+
+export fn range_slider(lower_label: &[u8], upper_label: &[u8], minimum: i64, maximum: i64,
+    lower: i64, upper: i64, step: i64) -> View<RangeChange> {
+    if (lower > upper) { abort(); }
+    let left = n::limits(minimum, maximum, lower, step);
+    let right = n::limits(minimum, maximum, upper, step);
+    let low = n::fraction(left);
+    let high = n::fraction(right);
+    let rail: View<RangeChange> = canvas(|d, s| {
+        bar::rail(s, bar::interval_track((*d).bounds), low, high, false, (*d).theme);
+    }).into_view();
+    let left_stops = Stops { range: n::limits(minimum, right.current as i64, lower, step), origin: minimum };
+    let right_stops = Stops { range: n::limits(left.current as i64, maximum, upper, step), origin: minimum };
+    let a = custom(lower_label, Thumb { grab: Option::None }, left_stops).range(read)
+        .on_event(|x| RangeChange::Lower(x)).rounded(8).into_view();
+    let b = custom(upper_label, Thumb { grab: Option::None }, right_stops).range(read)
+        .on_event(|x| RangeChange::Upper(x)).rounded(8).regions(upper_area).into_view();
+    custom_layout([move rail, move a, move b], |space, items| arrange(space, items, low, high))
+        .width(layout::Length::Fill).height(28).into_view()
+}

@@ -30,6 +30,7 @@ QAccessible::State semanticState(const Semantic &item) {
                       (item.role == Group && (item.flags & (Focusable | Activatable)));
     state.selectableText = item.role == TextField && !state.disabled;
     state.editable = state.selectableText && (item.flags & Editable);
+    state.passwordEdit = bool(item.flags & Password);
     state.readOnly = item.role == ProgressBar || (item.role == TextField && !state.editable);
     state.multiLine = item.flags & Multiline ? 1 : 0;
     return state;
@@ -350,7 +351,7 @@ void Accessibility::committed(const Snapshot &previous) {
             QAccessibleEvent event(proxyFor(item.id), QAccessible::LocationChanged);
             QAccessible::updateAccessibility(&event);
         }
-        const auto stateFlags = Focused | Disabled | Checked | Editable | Focusable | Activatable | Multiline;
+        const auto stateFlags = Focused | Disabled | Checked | Editable | Focusable | Activatable | Multiline | Password;
         if (((old->flags ^ item.flags) & stateFlags) || old->role != item.role || disabled(*old) != disabled(item)) {
             const auto before = semanticState(*old);
             const auto after = semanticState(item);
@@ -362,6 +363,7 @@ void Accessibility::committed(const Snapshot &previous) {
             state.checkable = before.checkable != after.checkable;
             state.selectableText = before.selectableText != after.selectableText;
             state.editable = before.editable != after.editable;
+            state.passwordEdit = before.passwordEdit != after.passwordEdit;
             state.readOnly = before.readOnly != after.readOnly;
             state.multiLine = before.multiLine != after.multiLine;
             QAccessibleStateChangeEvent event(proxyFor(item.id), state);

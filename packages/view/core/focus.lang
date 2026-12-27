@@ -1,8 +1,41 @@
 import ./frame as f;
 import ./geometry as g;
 import ./layout as l;
+import ./widget as w;
 
 export struct Step { handle: u64; x: f64; y: f64; }
+
+// Work in displayed preorder. Rebuilding a keyed list can change both
+// the order and the enclosing group before this frame is replaced.
+export struct Walk { first: usize; end: usize; reverse: bool; count: usize; }
+
+export fn navigation(frame: &f::Snapshot, at: usize, key: w::Key) -> Option<Walk> {
+    let specs = &(*frame).specs[..];
+    let @parent = specs[at].parent;
+    while (parent >= 0) {
+        let root = parent as usize;
+        parent = specs[root].parent;
+        let (across, down): (usize, usize) = match (specs[root].navigation) {
+            l::Navigation::Horizontal => (1, 0),
+            l::Navigation::Vertical => (0, 1),
+            l::Navigation::Grid(columns) => (1, columns),
+            l::Navigation::None => { continue; },
+        };
+        let first = root + 1;
+        let end = specs[root].end;
+        let walk = match (key) {
+            w::Key::Home => Walk { first: first, end: end, reverse: false, count: 1 },
+            w::Key::End => Walk { first: first, end: end, reverse: true, count: 1 },
+            w::Key::Left => Walk { first: first, end: at, reverse: true, count: across },
+            w::Key::Right => Walk { first: at + 1, end: end, reverse: false, count: across },
+            w::Key::Up => Walk { first: first, end: at, reverse: true, count: down },
+            w::Key::Down => Walk { first: at + 1, end: end, reverse: false, count: down },
+            _ => { return Option::None; },
+        };
+        if (walk.count != 0) { return Option::Some(walk); }
+    }
+    Option::None
+}
 
 fn offset(value: f64, limit: f64, start: f64, size: f64, extent: f64) -> f64 {
     let end = start + size;

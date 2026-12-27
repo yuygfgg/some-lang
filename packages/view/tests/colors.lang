@@ -1,0 +1,137 @@
+import view;
+import view/controls/colors as c;
+import view/headless as h;
+import view/platform as p;
+import /bytes as bytes;
+import /unwrap;
+
+struct Model {
+    saved: c::Hsva;
+    draft: c::Hsva;
+    picker: bool;
+    open: bool;
+    edits: i64;
+    applied: i64;
+    dismissed: i64;
+}
+
+fn boot(color: u32, picker: bool) -> Model {
+    let value = c::hsva(color);
+    Model { saved: value, draft: value, picker: picker, open: false, edits: 0, applied: 0, dismissed: 0 }
+}
+
+fn update(m: &mut Model, event: c::ColorEvent) -> void {
+    match (event) {
+        c::ColorEvent::Open => { (*m).draft = (*m).saved; (*m).open = true; },
+        c::ColorEvent::Change(value) => { (*m).draft = value; (*m).edits += 1; },
+        c::ColorEvent::Apply(value) => { (*m).saved = value; (*m).open = false; (*m).applied += 1; },
+        c::ColorEvent::Dismiss => { (*m).open = false; (*m).dismissed += 1; },
+    }
+}
+
+fn screen(m: &Model) -> View<c::ColorEvent> {
+    let control = if ((*m).picker) {
+        let value = if ((*m).open) { (*m).draft } else { (*m).saved };
+        c::color_picker("Accent", value, (*m).open)
+    } else {
+        c::color_panel("Accent", (*m).draft).map(|color| c::ColorEvent::Change(color))
+    };
+    column([move control]).theme(dark_theme()).into_view()
+}
+
+fn exercise(color: u32, picker: bool, b: &h::Headless) -> Model {
+    application(|| boot(color, picker), update, screen).size(318, 410).run_model(b).unwrap()
+}
+
+fn find(scene: &p::Scene, label: &[u8]) -> p::Semantic {
+    for (node in &(*scene).nodes[..]) {
+        let first = (*node).offset;
+        if (bytes::equal(&(*scene).bytes[first..first + (*node).length], label)) { return *node; }
+    }
+    abort()
+}
+
+fn set_value(node: p::Semantic, value: f64) -> p::Event {
+    let @e = p::event(17);
+    e.input.target = node.id;
+    e.input.key = 2;
+    e.input.x = value;
+    move e
+}
+
+fn conversions() -> void {
+    let values: Array<u32> = [
+        0xff000000, 0xffffffff, 0xff808080, 0x00ff00ff, 0x1200ffff, 0x80ff8000,
+        0xff00ff00, 0x3b00a8ff, 0x204050aa, 0xb7fe0491, 0x01010102, 0xfffeffff,
+    ];
+    for (color in move values) { if (c::argb(c::hsva(color)) != color) { abort(); } }
+    let red = c::Hsva { hue: 360.0, saturation: 1.0, value: 1.0, alpha: 0.5 };
+    let black = c::Hsva { hue: -30.0, saturation: 1.5, value: -1.0, alpha: 8.0 };
+    if (c::argb(red) != 0x80ff0000 || c::argb(black) != 0xff000000) { abort(); }
+}
+
+fn panel() -> void {
+    // The center of the plane gives 50% saturation and value. One third
+    // along the hue strip selects green. Half alpha rounds to 128.
+    let b = h::backend([
+        h::pointer(4, 159.0, 76.0), h::pointer(5, 159.0, 76.0),
+        h::pointer(4, 109.0, 169.0), h::pointer(5, 109.0, 169.0),
+        h::pointer(4, 159.0, 198.0), h::pointer(5, 159.0, 198.0),
+    ]);
+    let m = exercise(0xffff0000, false, &b);
+    if (m.edits != 3 || c::argb(m.draft) != 0x80408040) { abort(); }
+    let scene = h::last_scene(&b);
+    let _ = find(&scene, "#80408040");
+    let hue = find(&scene, "Accent, Hue");
+    let alpha = find(&scene, "Accent, Alpha");
+    if (hue.range.maximum != 360.0 || hue.range.current != 120.0 ||
+        alpha.range.maximum != 255.0 || alpha.range.current != 128.0) { abort(); }
+    let @gradients = array::<p::Draw>();
+    for (command in &scene.commands[..]) {
+        if ((*command).op == 25) { push(&mut gradients, *command); }
+    }
+    if (len(&gradients[..]) != 4 || gradients[0].flags != 0 || gradients[1].flags != 1 ||
+        gradients[2].length != 7 || gradients[3].length != 2) { abort(); }
+
+    // Hue remains editable through black. The range actions reach only
+    // their own channel. Restore brightness after changing saturation.
+    let keys = h::backend([
+        h::key(7, 1, 0), h::key(7, 20, 0), set_value(hue, 240.0),
+        h::key(7, 1, 1), h::key(7, 10, 0), h::key(7, 19, 0), set_value(alpha, 64.0),
+    ]);
+    let changed = exercise(0xffffffff, false, &keys);
+    if (changed.edits != 5 || c::argb(changed.draft) != 0x400000ff) { abort(); }
+}
+
+fn pointer_capture() -> void {
+    let b = h::backend([
+        h::pointer(4, 159.0, 76.0), h::pointer(3, 410.0, -12.0), h::pointer(5, 410.0, -12.0),
+        h::pointer(4, 159.0, 76.0), p::event(11), h::pointer(5, 410.0, -12.0),
+        h::key(7, 6, 1), h::key(7, 8, 0),
+    ]);
+    let m = exercise(0xff00ff00, false, &b);
+    if (m.edits != 5 || m.draft.saturation != 0.6 || m.draft.value != 0.49) { abort(); }
+}
+
+fn popup() -> void {
+    // Escape drops the tentative white. Reopen on the restored trigger,
+    // lower the value and use reverse traversal to choose Apply.
+    let keys = h::backend([
+        h::key(7, 1, 0), h::key(7, 2, 0), h::key(8, 2, 0), h::key(7, 9, 0), h::key(7, 4, 0),
+        h::key(7, 2, 0), h::key(8, 2, 0), h::key(7, 8, 1),
+        h::key(7, 1, 1), h::key(7, 3, 0), h::key(8, 3, 0),
+    ]);
+    let m = exercise(0xffff0000, true, &keys);
+    if (m.open || m.applied != 1 || m.dismissed != 1 || m.edits != 2 || c::argb(m.saved) != 0xffe60000) {
+        abort();
+    }
+    let scene = h::last_scene(&keys);
+    if (find(&scene, "Accent, #FFE60000").flags != 1) { abort(); }
+}
+
+fn main() -> void {
+    conversions();
+    panel();
+    pointer_capture();
+    popup();
+}

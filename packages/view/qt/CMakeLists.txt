@@ -1,4 +1,7 @@
-find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Svg)
+# List the SVG files as shim inputs so an edit invalidates the build cache.
+set(icon_dir "${CMAKE_CURRENT_SOURCE_DIR}/../controls/icons")
+file(GLOB icons CONFIGURE_DEPENDS "${icon_dir}/*.svg")
 if(APPLE)
     enable_language(OBJCXX)
     find_library(VIEW_QT_APPKIT AppKit REQUIRED)
@@ -11,10 +14,12 @@ some_add_c_shim(view_qt
     cocoa.hpp ${cocoa_sources}
     accessibility.cpp accessibility.hpp
     renderer.cpp renderer.hpp renderer_media.hpp
-    renderer_filter.cpp renderer_filter.hpp)
+    renderer_filter.cpp renderer_filter.hpp
+    ${icons})
+qt6_add_resources(view_qt view_icons PREFIX "/view/icons" BASE "${icon_dir}" FILES ${icons})
 target_compile_features(view_qt PUBLIC cxx_std_17)
 target_include_directories(view_qt PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(view_qt PUBLIC Qt6::Core Qt6::Gui)
+target_link_libraries(view_qt PUBLIC Qt6::Core Qt6::Gui PRIVATE Qt6::Svg)
 if(APPLE)
     set_target_properties(view_qt PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED YES)
     target_link_libraries(view_qt PRIVATE "${VIEW_QT_APPKIT}")

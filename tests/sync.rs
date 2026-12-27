@@ -561,6 +561,36 @@ fn mutex_guards_allow_map_growth_and_transfer_deque_items_between_tasks() {
 }
 
 #[test]
+fn a_guard_can_publish_an_array_after_restoring_the_moved_element() {
+    let source = r#"
+        import /sync;
+        fn main() -> void {
+            let m = mutex(array::<Array<i64>>());
+            {
+                let @g = m.lock();
+                push(g.value(), [4, 5]);
+                push(g.value(), [6]);
+            }
+            {
+                let @g = m.lock();
+                let rows = g.value();
+                let row = move rows[0];
+                rows[0] = move row;
+            }
+            let @g = m.lock();
+            if (g.value()[0][1] != 5) { abort(); }
+        }
+    "#;
+    returns(source, b"");
+    for edit in [
+        "let other = move rows[0]; rows[0] = move row;",
+        "rows[1] = move row;",
+    ] {
+        rejects(&source.replace("rows[0] = move row;", edit), "C007");
+    }
+}
+
+#[test]
 fn a_guard_cannot_publish_an_incomplete_payload_or_release_a_live_entry() {
     rejects(
         r#"

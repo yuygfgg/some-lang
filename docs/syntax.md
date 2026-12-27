@@ -549,6 +549,12 @@ parameters with `fn identity<T>`. Expression parsing never treats `f<T>(x)` as a
 generic call. Explicit specialization also applies to function values and record
 constructors, such as `identity::<i64>` and `Pair::<i64, bool> { ... }`.
 
+The compiler can use a later argument to infer the parameter types of
+an earlier callback. Array elements and the result expressions of branches
+can also supply a shared expected type. Each branch keeps its own local
+bindings during inference. Expressions still execute in the specified
+order. See the [inference tests](../tests/interface_expression_inference.rs).
+
 References have the same dependency rules in parameters, results, and stored
 fields. A completed flow summary records which input loans survive in the result
 or updated environment. A call does not assume that all input loans end at return.

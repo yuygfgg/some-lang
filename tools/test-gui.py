@@ -30,7 +30,11 @@ BACKENDS = ("run", "O0", "O2")
 CAPTURES = {
     "qt/gui/smoke": ("counter.png",),
     "qt/gui/windows": ("controls.png", "board.png"),
+    "qt/gui/controls": ("choices.png", "search.png", "values.png", "calendar.png", "records.png",
+                        "colors.png", "presets.png", "inputs.png", "reset.png", "compact.png", "layers.png"),
+    "qt/gui/icons": ("settings.png", "download.png", "custom.png"),
     "qt/gui/forms": ("light.png", "dark.png"),
+    "qt/gui/password": ("masked.png", "composing.png", "edited.png"),
     "qt/gui/showcase": ("palette.png", "selected.png", "menu.png", "dark.png", "scroll.png", "compact.png"),
     "qt/gui/interaction": ("selection.png", "preedit.png", "rename.png"),
     "qt/gui/multiline": ("selected.png", "composition.png", "wrapped.png", "scrolled.png", "replacement.png"),
@@ -164,7 +168,7 @@ def main():
     parser.add_argument("--media", action="store_true", help="Include Qt Multimedia tests on the desktop.")
     parser.add_argument("--low-rate", action="store_true", help="Use smaller clips in the media tests.")
     parser.add_argument("--captures", type=Path, help="Save example PNGs under a new directory per test and mode.")
-    parser.add_argument("--timeout", type=int, default=600, help="Seconds per command.")
+    parser.add_argument("--timeout", type=int, default=900, help="Seconds per command (default: 900).")
     parser.add_argument("--only", action="append", default=[], help="Match a test name, group or glob. Repeat to combine.")
     parser.add_argument("--list", action="store_true", help="List selected tests and exit.")
     args = parser.parse_args()

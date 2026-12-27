@@ -1,4 +1,3 @@
-import /bytes as bytes;
 import /string as str;
 import /utf8 as utf8;
 import view/platform as p;
@@ -7,17 +6,7 @@ import ./actions as a;
 import ./geometry as g;
 import ./widget as w;
 import ./protocol;
-
-fn replace(value: &[u8], start: usize, end: usize, insertion: &[u8]) -> Option<a::Edit> {
-    let @out = array::<u8>();
-    bytes::append(&mut out, &value[..start]);
-    bytes::append(&mut out, insertion);
-    bytes::append(&mut out, &value[end..]);
-    match (str::from_utf8(move out)) {
-        Result::Ok(s) => Option::Some(a::Edit::Input(move s)),
-        Result::Err(_) => Option::None,
-    }
-}
+import ./masked as masked;
 
 // The preedit cursor counts bytes in the original text. Keep its position
 // relative to the retained characters when removing line separators.
@@ -85,6 +74,7 @@ export fn edit<B: p::Display>(backend: &B, nodes: &mut [t::Node], i: usize,
     if (input.target != 0 && input.target != nodes[i].id) { return Option::None; }
     let count = len(&nodes[i].value[..]);
     let (first, last) = g::selection(&nodes[i].state.editor);
+    let secure = masked::enabled(&nodes[i].password);
     let @start = first;
     let @end = last;
     let preedit = match (action) { Action::Preedit => true, _ => false, };
@@ -95,23 +85,28 @@ export fn edit<B: p::Display>(backend: &B, nodes: &mut [t::Node], i: usize,
             Option::Some(pair) => move pair,
             _ => { return Option::None; },
         };
-        nodes[i].state.editor.preedit = move preedit;
-        nodes[i].state.editor.composition_cursor = at;
+        let (visible, position) = if (secure) { masked::composition(&preedit[..], at) }
+            else { (move preedit, at) };
+        nodes[i].state.editor.preedit = move visible;
+        nodes[i].state.editor.composition_cursor = position;
         return Option::None;
     }
     let range = match (action) { Action::Commit(_) => true, Action::Selection(_) => true, _ => false, };
+    let compact = match (action) { Action::Commit(Commit::AfterSelection) => true, _ => false, };
+    if (compact && (!secure || input.start < 0)) { return Option::None; }
+    let limit = if (compact) { count - (last - first) } else { count };
     if (range && input.start >= 0) {
         // IME selections follow the commit and refer to its resulting text.
         let frame = nodes[i].state.editor.value_frame;
         if (uses_displayed_text(action) && input.frame != 0
             && (frame == 0 || frame > input.frame)) { return Option::None; }
         let first = input.start as usize;
-        if (first > count || input.length > count - first) { return Option::None; }
+        if (first > limit || input.length > limit - first) { return Option::None; }
         start = t::boundary(&nodes[i].value[..], first);
         end = t::boundary(&nodes[i].value[..], first + input.length);
     }
     let cut = match (action) { Action::Commit(Commit::Cut) => true, _ => false, };
-    if (cut && (first == last || start != first || end != last)) {
+    if (cut && (secure || first == last || start != first || end != last)) {
         return Option::None;
     }
     clear(&mut nodes[i].state.editor.preedit);
@@ -184,16 +179,17 @@ export fn edit<B: p::Display>(backend: &B, nodes: &mut [t::Node], i: usize,
         _ => { return Option::None; },
     }
     if (change) {
-        if (end > count || start > end) { return Option::None; }
-        let message = replace(&nodes[i].value[..], start, end, &insertion[..]);
-        match (&message) {
-            Option::Some(_) => {
-                nodes[i].state.editor.anchor = start + len(&insertion[..]);
-                nodes[i].state.editor.cursor = start + len(&insertion[..]);
-            },
-            _ => {},
-        }
-        return move message;
+        if (end > limit || start > end) { return Option::None; }
+        let (a, b) = if (compact) { (first, last) } else { (first, first) };
+        let (bytes, at) = masked::replace(&nodes[i].password, &nodes[i].value[..], a, b,
+            start, end, &insertion[..]);
+        let value = match (str::from_utf8(move bytes)) {
+            Result::Ok(value) => move value,
+            _ => { return Option::None; },
+        };
+        nodes[i].state.editor.anchor = at;
+        nodes[i].state.editor.cursor = at;
+        return Option::Some(a::Edit::Input(move value));
     }
     cursor = t::boundary(&nodes[i].value[..], cursor);
     nodes[i].state.editor.cursor = cursor;

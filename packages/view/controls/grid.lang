@@ -28,12 +28,15 @@ fn fit(length: layout::Length, measured: f64, low: f64, high: f64,
     };
     let size = max(low, if (high < 0.0) { wanted } else { min(high, wanted) });
     let free = max(0.0, span - size);
-    let start = match (align) {
+    (aligned(align, free), size)
+}
+
+fn aligned(align: layout::Align, free: f64) -> f64 {
+    match (align) {
         layout::Align::Center => free * 0.5,
         layout::Align::End => free,
         _ => 0.0,
-    };
-    (start, size)
+    }
 }
 
 fn arrange(columns: usize, space: &layout::Space, children: &mut [layout::Child]) -> layout::Size {
@@ -71,4 +74,52 @@ fn arrange(columns: usize, space: &layout::Space, children: &mut [layout::Child]
 export fn grid<M>(columns: usize, children: Array<View<M>>) -> Layout<M> {
     let count = if (columns == 0) { 1 } else { columns };
     custom_layout(move children, |space, items| arrange(count, space, items))
+}
+
+// Measure one line before aligning it. The engine calls this again after
+// wrapping text at the width allocated by the first pass.
+fn flow(space: &layout::Space, children: &mut [layout::Child]) -> layout::Size {
+    let gap = max(0.0, (*space).spacing);
+    let @first: usize = 0;
+    let @width = 0.0;
+    let @height = 0.0;
+    while (first < len(&*children)) {
+        let @end = first;
+        let @used = 0.0;
+        let @tallest = 0.0;
+        while (end < len(&*children)) {
+            let item = children[end];
+            let left = if (end == first) { 0.0 } else { used + gap };
+            let w = match ((*space).width) {
+                Option::Some(limit) => {
+                    let (_, size) = fit(item.width, item.bounds.w, item.min_w, item.max_w,
+                        layout::Align::Start, limit);
+                    if (end > first && left + size > limit) { break; }
+                    size
+                },
+                _ => item.bounds.w,
+            };
+            children[end].bounds.x = left;
+            children[end].bounds.w = w;
+            used = left + w;
+            tallest = max(tallest, item.bounds.h);
+            end += 1;
+        }
+        if (first > 0) { height += gap; }
+        let free = match ((*space).width) { Option::Some(w) => max(0.0, w - used), _ => 0.0, };
+        let x = aligned((*space).align_x, free);
+        for (i in first..end) {
+            let item = children[i];
+            let (y, h) = fit(item.height, item.bounds.h, item.min_h, item.max_h, (*space).align_y, tallest);
+            children[i].bounds = platform::rect(x + item.bounds.x, height + y, item.bounds.w, h);
+        }
+        first = end;
+        width = max(width, used);
+        height += tallest;
+    }
+    layout::Size { w: width, h: height }
+}
+
+export fn wrapping_row<M>(children: Array<View<M>>) -> Layout<M> {
+    custom_layout(move children, flow).width(layout::Length::Fill)
 }

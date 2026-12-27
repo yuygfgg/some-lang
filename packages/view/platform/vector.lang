@@ -8,6 +8,8 @@ export enum Segment {
     Close,
 }
 
+export enum GradientAxis { Horizontal, Vertical }
+
 export struct Affine {
     xx: f64;
     yx: f64;
@@ -54,6 +56,16 @@ export fn fill(scene: &mut p::Scene, parts: &[Segment], color: u32) -> void {
 
 export fn stroke(scene: &mut p::Scene, parts: &[Segment], color: u32, width: f64) -> void {
     path(move scene, 16, parts, color, width);
+}
+
+export fn linear_gradient(scene: &mut p::Scene, bounds: p::Rect, axis: GradientAxis, colors: &[u32]) -> void {
+    let @header = p::draw(25, bounds, 0);
+    header.flags = match (axis) { GradientAxis::Horizontal => 0, GradientAxis::Vertical => 1, };
+    header.length = len(colors);
+    push(&mut (*scene).commands, header);
+    for (color in colors) {
+        push(&mut (*scene).commands, p::draw(26, p::rect(0.0, 0.0, 0.0, 0.0), *color));
+    }
 }
 
 export fn push_clip(scene: &mut p::Scene, parts: &[Segment]) -> void {

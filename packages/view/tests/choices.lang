@@ -1,0 +1,202 @@
+import view;
+import view/controls/choices as c;
+import view/headless as h;
+import view/platform as p;
+import /algorithm as algorithm;
+import /bytes as bytes;
+import /string as str;
+import /unwrap;
+
+enum Control { Segments, Tabs, List, Filter, Pick, Combo, Empty, Duplicate }
+
+struct Model {
+    control: Control;
+    items: Array<c::Choice>;
+    selected: Option<i64>;
+    open: bool;
+    query: str::String;
+    opened: i64;
+    dismissed: i64;
+    edits: i64;
+    picks: Array<i64>;
+}
+
+fn start(control: Control) -> Model {
+    let @items = [
+        c::choice(-8, "Lake"),
+        c::choice(2, "Milky Way"),
+        c::choice(41, "Milky light"),
+        c::choice(0, "North"),
+    ];
+    items[1].enabled = false;
+    match (control) {
+        Control::Empty => clear(&mut items),
+        Control::Duplicate => { items[2].id = -8; },
+        _ => {},
+    }
+    Model { control: control, items: move items, selected: Option::Some(41),
+        open: false, query: str::new(), opened: 0, dismissed: 0, edits: 0, picks: array() }
+}
+
+fn update(m: &mut Model, msg: c::ChoiceEvent) -> void {
+    match (move msg) {
+        c::ChoiceEvent::Open => { (*m).opened += 1; (*m).open = true; (*m).query = str::new(); },
+        c::ChoiceEvent::Dismiss => { (*m).dismissed += 1; (*m).open = false; },
+        c::ChoiceEvent::Search(value) => { (*m).edits += 1; (*m).query = move value; },
+        c::ChoiceEvent::Select(id) => {
+            (*m).selected = Option::Some(id);
+            (*m).open = false;
+            push(&mut (*m).picks, id);
+            match ((*m).control) {
+                Control::Segments => algorithm::reverse(&mut (*m).items[..]),
+                _ => {},
+            }
+        },
+    }
+}
+
+fn choose(id: i64) -> c::ChoiceEvent { c::ChoiceEvent::Select(id) }
+
+fn screen(m: &Model) -> View<c::ChoiceEvent> {
+    let items = &(*m).items[..];
+    let id = (*m).selected;
+    let body = match ((*m).control) {
+        Control::Segments => c::segmented(items, id).map(choose),
+        Control::Tabs => c::tabs(items, id).map(choose),
+        Control::List => c::list_box(items, id).height(82).map(choose),
+        Control::Filter => c::searchable_list("Scene", items, id, str::as_bytes(&(*m).query)),
+        Control::Pick => c::pick_list("Scene", items, id, (*m).open),
+        Control::Combo => c::combo_box("Scene", items, id, (*m).open, str::as_bytes(&(*m).query)),
+        Control::Empty => column([
+            c::pick_list("Scene", items, id, (*m).open),
+            c::list_box(items, id).map(choose),
+        ]).into_view(),
+        Control::Duplicate => c::tabs(items, id).map(choose),
+    };
+    column([move body]).into_view()
+}
+
+fn exercise(control: Control, backend: &h::Headless) -> Model {
+    application(|| start(control), update, screen).size(360, 320).run_model(backend).unwrap()
+}
+
+fn down(key: i32) -> p::Event { h::key(7, key, 0) }
+fn up(key: i32) -> p::Event { h::key(8, key, 0) }
+
+fn check_node(s: &p::Scene, index: usize, role: i32, flags: u32, label: &[u8]) -> void {
+    let n = (*s).nodes[index];
+    if (n.role != role || n.flags != flags ||
+        !bytes::equal(&(*s).bytes[n.offset..n.offset+n.length], label)) { abort(); }
+}
+
+fn segments() -> void {
+    let b = h::backend([
+        // Cancel a press on the first item, then click the disabled item.
+        h::pointer(4, 20.0, 20.0), p::event(11), h::pointer(5, 20.0, 20.0),
+        h::pointer(4, 128.0, 20.0), h::pointer(5, 128.0, 20.0),
+        // Each activation reverses the row. Focus follows the ID.
+        h::pointer(4, 300.0, 20.0), h::pointer(5, 300.0, 20.0),
+        down(2), up(2),
+        down(9), down(6), down(3), up(3),
+    ]);
+    let m = exercise(Control::Segments, &b);
+    if (len(&m.picks[..]) != 3 || m.picks[0] != 0 || m.picks[1] != 0 || m.picks[2] != 41) { abort(); }
+    let scene = h::last_scene(&b);
+    if (len(&scene.nodes[..]) != 4) { abort(); }
+    check_node(&scene, 1, 7, 5, "Milky light");
+    check_node(&scene, 2, 7, 2, "Milky Way");
+}
+
+fn traverse() -> void {
+    let b = h::backend([down(1), down(10), down(2), up(2), down(9), down(6), down(2), up(2)]);
+    let m = exercise(Control::Tabs, &b);
+    if (len(&m.picks[..]) != 2 || m.picks[0] != 0 || m.picks[1] != 41) { abort(); }
+
+    // Only two complete rows fit. Down skips the disabled row and
+    // reveals the next one before accepting Enter.
+    let list = h::backend([down(1), down(8), down(2), up(2), down(10), down(3), up(3)]);
+    let selected = exercise(Control::List, &list);
+    if (len(&selected.picks[..]) != 2 || selected.picks[0] != 41 || selected.picks[1] != 0) { abort(); }
+    let scene = h::last_scene(&list);
+    let last = len(&scene.nodes[..]) - 1;
+    check_node(&scene, last, 7, 5, "North");
+    if (scene.nodes[last].rect.h < 30.0) { abort(); }
+}
+
+fn pick() -> void {
+    let b = h::backend([
+        // Initial focus goes to the selected row. Up skips Milky Way.
+        down(1), down(2), up(2), down(7), down(2), up(2),
+        // Dismiss with Escape, then with a press outside the popup.
+        down(3), up(3), down(4),
+        down(2), up(2), h::pointer(4, 320.0, 265.0), h::pointer(5, 320.0, 265.0),
+        // The disabled row ignores clicks. The fourth row selects ID 0.
+        h::pointer(4, 32.0, 20.0), h::pointer(5, 32.0, 20.0),
+        h::pointer(4, 54.0, 100.0), h::pointer(5, 54.0, 100.0),
+        h::pointer(4, 54.0, 170.0), h::pointer(5, 54.0, 170.0),
+    ]);
+    let m = exercise(Control::Pick, &b);
+    if (m.open || m.opened != 4 || m.dismissed != 2 || len(&m.picks[..]) != 2 ||
+        m.picks[0] != -8 || m.picks[1] != 0) { abort(); }
+    let scene = h::last_scene(&b);
+    if (len(&scene.nodes[..]) != 1) { abort(); }
+    check_node(&scene, 0, 2, 1, "Scene, North");
+}
+
+fn search() -> void {
+    let inline = h::backend([
+        down(1), h::commit("MILK"), down(2), up(2),
+        // The first enabled result follows the field. Up returns to it.
+        down(8), down(7), down(13), h::commit("xyz"), down(2), up(2),
+    ]);
+    let result = exercise(Control::Filter, &inline);
+    if (result.opened != 0 || result.edits != 2 || len(&result.picks[..]) != 1
+        || result.picks[0] != 41) { abort(); }
+    let state = h::last_scene(&inline);
+    check_node(&state, 0, 3, 9, "Scene");
+    check_node(&state, 1, 1, 0, "No matches");
+
+    let b = h::backend([
+        down(1), down(2), up(2), h::commit("ilkY"), down(2), up(2),
+        down(2), up(2), h::commit("absent"), down(2), up(2),
+        // Replace all text with the Kelvin sign. It matches K even though
+        // their UTF-8 encodings have different lengths.
+        down(13), h::commit(&[0xe2, 0x84, 0xaa]), down(8), down(2), up(2),
+    ]);
+    let m = exercise(Control::Combo, &b);
+    if (m.open || m.opened != 2 || m.edits != 3 || len(&m.picks[..]) != 2 ||
+        m.picks[0] != 41 || m.picks[1] != -8) { abort(); }
+
+    let no_result = h::backend([down(1), down(2), up(2), h::commit("xyz"), down(2), up(2)]);
+    let filtered = exercise(Control::Combo, &no_result);
+    if (!filtered.open || len(&filtered.picks[..]) != 0) { abort(); }
+    let scene = h::last_scene(&no_result);
+    if (len(&scene.nodes[..]) != 2) { abort(); }
+    // The popup follows the full-width trigger with five units of padding.
+    if (scene.nodes[0].rect.x != 5.0 || scene.nodes[0].rect.w != 350.0) { abort(); }
+    check_node(&scene, 0, 3, 9, "Scene");
+    check_node(&scene, 1, 1, 0, "No matches");
+}
+
+fn limits() -> void {
+    let b = h::backend([down(1), down(2), up(2)]);
+    let empty = exercise(Control::Empty, &b);
+    if (empty.open || len(&empty.picks[..]) != 0) { abort(); }
+    let scene = h::last_scene(&b);
+    check_node(&scene, 0, 2, 2, "Scene");
+    check_node(&scene, 1, 1, 0, "No choices");
+
+    let duplicate = h::backend([]);
+    match (application(|| start(Control::Duplicate), update, screen).run(&duplicate)) {
+        Result::Err(RunError::View(BuildError::DuplicateKey(-8))) => {},
+        _ => abort(),
+    }
+}
+
+fn main() -> void {
+    segments();
+    traverse();
+    pick();
+    search();
+    limits();
+}

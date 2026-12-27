@@ -521,6 +521,14 @@ key 15 and the selection in the displayed frame. Apply the cut only if
 that nonempty range still matches the field's selection. A Paste commit
 carries key 16 and uses the live selection.
 
+For a [secure field](../builders.md#secure), disable Copy and Cut.
+Use the masked UTF-8 text to address the selection and replacements.
+Pass the insertion as ordinary UTF-8. An input method can remove a
+selection and replace a separate range with one edit. For that case,
+send Commit with key 1 and a nonnegative start. Count the replacement
+range in the mask after removing the selected bullets. The UI task
+applies both changes to the original text.
+
 An explicit replacement or accessibility selection addresses the text
 in the named frame. The view ignores that range if the value has changed.
 Ordinary typing uses the live selection. An input method can also send a
@@ -669,7 +677,8 @@ extern "C" struct Semantic {
   checkbox (6), radio button (7), switch (8) or progress bar (9).
 - `flags` — Focused (1), disabled (2), checked (4), editable (8),
   focusable group (16), activatable group (32), multiline field (64),
-  text replacement (128), can undo (256) and can redo (512). An
+  text replacement (128), can undo (256), can redo (512) and
+  password (1024). An
   activatable group also accepts focus. At most one node can have focus.
   A text field with both disabled and editable bits clear permits
   selection and copy but rejects changes.
@@ -678,7 +687,9 @@ extern "C" struct Semantic {
 - `offset`, `length` — Accessible name in the scene byte pool.
 - `value_offset`, `value_length` — Committed value in that pool, or the
   inserted bytes of a replacement. Keep placeholder and preedit text
-  separate from this value.
+  separate from this value. A password field is single-line. Its value
+  contains one U+2022 per committed grapheme cluster. Mask its preedit
+  separately. Supply only masked field content for measurement and drawing.
 - `anchor`, `cursor` — Selection endpoints relative to the start of the
   value. Each endpoint must be a UTF-8 character boundary. Equal endpoints
   describe a caret with no selection.
@@ -808,10 +819,11 @@ extern "C" struct Draw {
 - `size` — Stroke width or font size in logical units, or a dimensionless
   opacity. Supply finite nonnegative values.
 - `color` — Straight alpha and RGB in `0xAARRGGBB` form.
-- `flags` — Text style, text decoration or media fitting bits.
-- `offset`, `length` — UTF-8 text or image path in `Scene.bytes`. A text
+- `flags` — Text style, text decoration, media fitting bits, SVG source or gradient axis.
+- `offset`, `length` — UTF-8 text, SVG markup or image path in `Scene.bytes`. A text
   mark uses byte offsets relative to the next text command. The length
-  of a vector path counts segment records. Operations 6 and 12 use
+  of a vector path counts segment records. The length of a gradient
+  counts color stops. Operations 6 and 12 use
   `offset` as the index in `Scene.effects`.
 - `resource` — Text node ID, video stream ID or image resource ID. A field
   uses the same ID for its text draw and its semantic node. A video command
@@ -863,8 +875,16 @@ fields before adding it to a scene.
 | 22 | Quadratic curve | Use `(x, y)` as the control point and `(w, h)` as the endpoint. |
 | 23 | Cubic curve | Use `(x, y)` and `(w, h)` as control points and `(radius, size)` as the endpoint. |
 | 24 | Close | Connect the last point to the start of the contour. |
+| 25 | Linear gradient | Fill `rect` from left to right (flag 0) or top to bottom (flag 1). Read `length` equally spaced color stops. |
+| 26 | Color stop | Supply one gradient color in `color`. |
+| 27 | Static SVG | Center the view box in `rect` and preserve its aspect ratio. Read inline markup (flag 0) or a file path (flag 1). Supply `color` as the inherited `currentColor`. |
+
+For operation 27, resolve paths under `:/view/icons/` to the bundled
+[SVG files](../controls/icons/). Other file paths refer to local files.
 
 Use [the vector module](vector.md) to record paths and transforms.
+Use [`linear_gradient`](vector.md#linear_gradient) for two or more
+color stops. Only a gradient can contain code 26.
 For operations 18 and 23, `radius` and `size` are signed coordinates.
 Codes 20 through 24 are valid only inside paths. Close groups, clips
 and transforms in reverse opening order. The pairs are 4 or 17 with 5,
@@ -884,7 +904,7 @@ range through the shaped layout. A single range can cover separate
 areas of a bidirectional line. Preedit replaces the selected text in
 the draw only. Keep the committed bytes and selection in `Semantic`.
 
-For video and images the default fits the full source inside the rectangle.
+For video and raster images the default fits the full source inside the rectangle.
 Cover (32) fills the rectangle and crops excess content. Stretch (64)
 ignores the aspect ratio and takes priority over cover.
 

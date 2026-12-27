@@ -2,23 +2,25 @@
 
 Use `import /math as m;` for scalar calculations. [`clamp`](#clamp) accepts
 integers, floating-point values and types that implement [`PartialOrd`](../prelude/ops.md#partialord).
-The floating-point functions accept `f32` and `f64`. Use the same type for
-all operands of a call. Constants return `f64`.
+The floating-point interfaces accept `f32` and `f64`. Use the same type for
+all operands of a call. Constants return `f64`. Use [intervals and steps](#intervals-and-steps)
+to convert a measurement into a fraction or select an integer setting.
 
 ## Quick lookup
 
 | Topic | Reference |
 | --- | --- |
 | [Bounds and roots](#bounds-and-roots) | [`abs`](#abs) · [`min`](#min) · [`max`](#max) · [`clamp`](#clamp) · [`sqrt`](#sqrt) · [`cbrt`](#cbrt) · [`hypot`](#hypot) |
+| [Intervals and steps](#intervals-and-steps) | [`unit_fraction`](#unit_fraction) · [`StepRange`](#steprange) · [`nearest_step`](#nearest_step) · [`advance_steps`](#advance_steps) |
 | [Powers and logarithms](#powers-and-logarithms) | [`pow`](#pow) · [`exp`](#exp) · [`exp2`](#exp2) · [`ln`](#ln) · [`log2`](#log2) · [`log10`](#log10) |
 | [Angles](#angles) | [`sin`](#sin) · [`cos`](#cos) · [`tan`](#tan) · [`asin`](#asin) · [`acos`](#acos) · [`atan`](#atan) · [`atan2`](#atan2) |
 | [Rounding](#rounding) | [`floor`](#floor) · [`ceil`](#ceil) · [`round`](#round) · [`trunc`](#trunc) |
 | [Classification](#classification) | [`is_nan`](#is_nan) · [`is_finite`](#is_finite) · [`is_infinite`](#is_infinite) · [`signbit`](#signbit) |
 | [Constants](#constants) | [`pi`](#pi) · [`tau`](#tau) · [`e`](#e) · [`infinity`](#infinity) · [`nan`](#nan) |
 
-[Standard library](../README.md) · [Interfaces](../../skills/some-lang/references/06-interfaces.md) · [Number conversion](../num/README.md) · [Floating-point output](../fmt/README.md#floating-point-output)
+[Standard library](../README.md) · [Numeric types](../../skills/some-lang/references/01-start.md#18-numeric-types-and-conversions) · [Interfaces](../../skills/some-lang/references/06-interfaces.md) · [Number conversion](../num/README.md) · [Floating-point output](../fmt/README.md#floating-point-output)
 
-The system math library supplies the floating-point functions. Results can
+The floating-point interfaces call the system math library. Results can
 differ in the last few bits across platforms. Check [`is_finite`](#is_finite)
 before converting an untrusted result to an integer. Check that the value
 fits the integer type as well.
@@ -167,6 +169,127 @@ fn main() -> void {
 
 ```output
 4.0
+```
+
+## Intervals and steps
+
+### `unit_fraction`
+
+Map an interval to the range from zero to one.
+
+`fn unit_fraction(x: f64, low: f64, high: f64) -> f64`
+
+**Args**
+- `x` — Position in the same units as the bounds.
+- `low` — Finite lower bound.
+- `high` — Finite upper bound.
+
+**Returns** — Zero at or below `low` and one at or above `high`.
+Between the bounds, the result increases linearly. A NaN position gives
+NaN. Equal bounds give zero for every position, including NaN.
+
+**Failure** — Reversed or nonfinite bounds abort the program.
+
+**Example — measure progress from an offset**
+
+```some-lang
+import /fmt as fmt;
+import /math as m;
+
+fn main() -> void {
+    let progress = m::unit_fraction(15.0, 10.0, 30.0);
+    @(fmt::println) { (100.0 * progress) as i64 };
+}
+```
+
+```output
+25
+```
+
+### `StepRange`
+
+Define integer stops in a closed interval.
+
+`struct StepRange { minimum: i64; maximum: i64; origin: i64; step: i64; }`
+
+- `minimum` — First stop.
+- `maximum` — Last stop. Use the same value as `minimum` for a single stop.
+- `origin` — Reference point for the evenly spaced stops. Use `minimum`
+  to start at the lower bound. The origin can lie outside the interval.
+- `step` — Positive distance between successive grid points.
+
+The stops include both endpoints and every value of the form
+`origin + k * step` inside the interval for any integer `k`.
+The first and last intervals can be shorter than `step`. For example,
+the stops from 23 through 78 with origin 0 and step 10 are
+23, 30, 40, 50, 60, 70 and 78. Both operations accept the full `i64` range.
+
+### `nearest_step`
+
+Choose the stop closest to a floating-point measurement.
+
+`fn nearest_step(r: StepRange, x: f64) -> Option<i64>`
+
+**Args**
+- `r` — [Interval and stops](#steprange) to use.
+- `x` — Measurement in the same units as the stops.
+
+**Returns** — `Some(stop)` for a finite measurement. A tie selects the
+larger stop. A measurement outside the interval selects the closer endpoint.
+NaN and both infinities give `None`.
+
+**Failure** — Reversed bounds or a nonpositive step abort the program.
+
+**Example — round a reading near the first stop**
+
+```some-lang
+import /fmt as fmt;
+import /math as m;
+import /unwrap;
+
+fn main() -> void {
+    let r = m::StepRange { minimum: 23, maximum: 78, origin: 0, step: 10 };
+    @(fmt::println) { m::nearest_step(r, 26.5).unwrap() };
+}
+```
+
+```output
+30
+```
+
+### `advance_steps`
+
+Move a signed number of stops without passing the endpoints.
+
+`fn advance_steps(r: StepRange, x: i64, count: i64) -> i64`
+
+**Args**
+- `r` — [Interval and stops](#steprange) to use.
+- `x` — Initial value. The function first clamps it to the interval.
+- `count` — Positive to move up, negative to move down, or zero to keep
+  the clamped value.
+
+**Returns** — The final stop for a nonzero count. From a value between
+stops, the first step reaches the next stop in the requested direction.
+The result stays at the endpoint when the requested count exceeds the
+available steps.
+
+**Failure** — Reversed bounds or a nonpositive step abort the program.
+
+**Example — move down from a short last interval**
+
+```some-lang
+import /fmt as fmt;
+import /math as m;
+
+fn main() -> void {
+    let r = m::StepRange { minimum: 0, maximum: 95, origin: 0, step: 10 };
+    @(fmt::println) { m::advance_steps(r, 95, -2) };
+}
+```
+
+```output
+80
 ```
 
 ## Powers and logarithms

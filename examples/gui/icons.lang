@@ -1,0 +1,125 @@
+import view;
+import view/controls as c;
+import view/qt as qt;
+import /bytes as bytes;
+import /unwrap;
+
+export struct Model { selected: Option<usize>; dark: bool; }
+export enum Msg { Select(usize), Custom, Theme }
+
+export fn boot() -> Model { Model { selected: Option::Some(0), dark: false } }
+
+export fn update(m: &mut Model, message: Msg) -> void {
+    match (message) {
+        Msg::Select(i) => { (*m).selected = Option::Some(i); },
+        Msg::Custom => { (*m).selected = Option::None; },
+        Msg::Theme => { (*m).dark = !(*m).dark; },
+    }
+}
+
+fn symbols() -> Array<(c::Icon, &[u8])> {
+    [
+        (c::Icon::Settings, "Settings"), (c::Icon::Download, "Download"), (c::Icon::Upload, "Upload"),
+        (c::Icon::Save, "Save"), (c::Icon::Folder, "Folder"), (c::Icon::File, "File"), (c::Icon::Copy, "Copy"),
+        (c::Icon::Edit, "Edit"), (c::Icon::Trash, "Trash"), (c::Icon::Share, "Share"), (c::Icon::Refresh, "Refresh"),
+        (c::Icon::Home, "Home"), (c::Icon::Search, "Search"), (c::Icon::Calendar, "Calendar"),
+        (c::Icon::Heart, "Heart"), (c::Icon::Star, "Star"), (c::Icon::Bell, "Bell"), (c::Icon::User, "User"),
+        (c::Icon::Info, "Info"), (c::Icon::Menu, "Menu"), (c::Icon::More, "More"),
+        (c::Icon::Left, "Left"), (c::Icon::Right, "Right"), (c::Icon::Up, "Up"), (c::Icon::Down, "Down"),
+        (c::Icon::DoubleLeft, "Double left"), (c::Icon::DoubleRight, "Double right"), (c::Icon::Sort, "Sort"),
+        (c::Icon::Plus, "Plus"), (c::Icon::Minus, "Minus"), (c::Icon::Check, "Check"), (c::Icon::Close, "Close"),
+        (c::Icon::Play, "Play"), (c::Icon::Pause, "Pause"), (c::Icon::Stop, "Stop"),
+    ]
+}
+
+fn custom_art() -> Label {
+    svg(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+        <path d="M2 21L16 29L30 21" stroke="currentColor" stroke-linecap="round"
+            stroke-linejoin="round" stroke-width="2.5" fill="none"/>
+        <path d="M2 15L16 23L30 15" stroke="#18b99e" stroke-linecap="round"
+            stroke-linejoin="round" stroke-width="2.5" fill="none"/>
+        <path d="M1 10L16 2L31 10L16 18Z" fill="currentColor"/>
+        <path d="M16 2L31 10L16 18Z" fill="#ff9760"/>
+    </svg>"##)
+}
+
+fn samples() -> View<Msg> {
+    row([
+        c::icon_button("Settings", c::Icon::Settings).style(secondary).on_press(Msg::Select(0))
+            .into_view().tooltip("Settings"),
+        c::button_with_icon("Download", c::Icon::Download).on_press(Msg::Select(1)).into_view(),
+        c::button_with_icon("Custom SVG", custom_art()).style(secondary).on_press(Msg::Custom).into_view(),
+    ]).spacing(12).align_y(layout::Align::Center).navigation(layout::Navigation::Horizontal).into_view()
+}
+
+fn tile(t: &Theme, status: ButtonStatus) -> Paint {
+    c::quiet(t, status).color((*t).foreground)
+}
+
+fn library(items: &[(c::Icon, &[u8])], selected: Option<usize>) -> View<Msg> {
+    let @buttons = array::<View<Msg>>();
+    for (i in 0..len(items)) {
+        let (kind, name) = items[i];
+        let @label = bytes::copy("Preview ");
+        bytes::append(&mut label, name);
+        let active = match (selected) { Option::Some(index) => index == i, _ => false, };
+        let @choice = c::icon_button(&label[..], kind).width(layout::Length::Fill)
+            .height(layout::Length::Fill).checkable(CheckRole::Radio, active).on_press(Msg::Select(i));
+        if (!active) { choice = (move choice).style(tile); }
+        let item = (move choice).into_view().tooltip(name).width(layout::Length::Fill).height(layout::Length::Fill);
+        push(&mut buttons, move item);
+    }
+    let grid = c::grid(7, move buttons).navigation(layout::Navigation::Grid(7)).spacing(8)
+        .width(layout::Length::Fill).height(layout::Length::Fill).into_view();
+    column([
+        text("Built-in icons").size(18).bold().into_view(),
+        move grid,
+        c::horizontal_rule().into_view(),
+        samples(),
+    ]).width(layout::Length::Fill).height(layout::Length::Fill).padding(22).spacing(18).style(c::card).into_view()
+}
+
+fn picture(source: Option<c::Icon>, size: i64) -> View<Msg> {
+    let art = match (source) { Option::Some(kind) => c::icon(kind), _ => custom_art(), };
+    (move art).width(size).height(size).into_view()
+}
+
+fn preview(source: Option<c::Icon>, name: &[u8], t: Theme) -> View<Msg> {
+    let large = column([
+        picture(source, 112).foreground(t.accent),
+        text(name).bold().size(21).into_view(),
+    ]).spacing(18).width(layout::Length::Fill).height(layout::Length::Fill)
+        .align_x(layout::Align::Center).align_y(layout::Align::Center)
+        .fill(c::tint(&t, c::Tone::Accent)).rounded(12).into_view();
+    let sizes = row([
+        picture(source, 16), picture(source, 24), picture(source, 32), picture(source, 48),
+    ]).width(layout::Length::Fill).align_x(layout::Align::Center)
+        .align_y(layout::Align::Center).spacing(22).into_view();
+    column([
+        text("Preview").size(18).bold().into_view(),
+        move large, move sizes,
+    ]).style(c::card).spacing(22).width(270).height(layout::Length::Fill).padding(22).into_view()
+}
+
+export fn screen(m: &Model) -> View<Msg> {
+    let t = if ((*m).dark) { c::dark() } else { c::light() };
+    let items = symbols();
+    let (source, name) = match ((*m).selected) {
+        Option::Some(i) => { let (kind, label) = items[i]; (Option::Some(kind), label) },
+        _ => (Option::None, "Layers"),
+    };
+    let header = row([
+        text("Icon gallery").size(24).bold().width(layout::Length::Fill).into_view(),
+        c::switch("Dark mode", (*m).dark).on_press(Msg::Theme).into_view(),
+    ]).padding([14, 22]).align_y(layout::Align::Center).width(layout::Length::Fill).fill(t.surface).into_view();
+    let body = row([
+        library(&items[..], (*m).selected), preview(source, name, t),
+    ]).width(layout::Length::Fill).height(layout::Length::Fill).padding(22).spacing(18).into_view();
+    column([move header, c::horizontal_rule().into_view(), move body]).spacing(0)
+        .width(layout::Length::Fill).height(layout::Length::Fill).theme(t).fill(t.background).into_view()
+}
+
+fn main() -> void {
+    let b = qt::backend();
+    application(boot, update, screen).title("Icon gallery").size(820, 510).min_size(750, 460).run(&b).unwrap();
+}

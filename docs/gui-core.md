@@ -73,8 +73,10 @@ relative to the window content.
 | `.key(id)`, `.theme(theme)` | Set a sibling key or override theme roles on a builder or a finished view. |
 | `.map(f)` | Convert `View<A>` to `View<B>` by mapping messages at dispatch. |
 | `.style(f)` | Select a style function that accepts the builder's widget status. |
+| [`.navigation(mode)`](../packages/view/builders.md#layout_navigation) | Move focus between eligible children with arrow keys, Home and End. |
 | `button(content).on_press(msg)` | Use a text label or a `View<M>` as content. Share keyboard activation, press cancellation, focus and accessibility behavior. Omit the binding to disable the button. |
 | `text_input(placeholder, value).on_input(f)` | Display the model value. Produce a message from each edit. Keep the caret, selection and input method preedit in widget state. |
+| [`.secure()`](../packages/view/builders.md#secure) | Mask a single-line field with one dot per grapheme cluster. The model and edit callback still receive the original text. |
 | `text_editor(label, buffer).on_edit(msg)` | Edit one continuous document. Keep the selection and undo history in the buffer and scroll position in the mounted viewport. |
 | `text(...)`, `canvas(...)`, `custom(...)` | Supply measured text, custom drawing or a stateful control. |
 | `custom_layout(children, rule)`, `.children(children, rule)` | Define how a container sizes and places its children. |
@@ -441,6 +443,10 @@ Use the same placement for drawing and hit testing. Test interactive regions
 in reverse paint order with the same transforms and clip chain. Decorations
 can ignore input. A popup keeps its logical owner for event routing and
 focus restoration, but paints in a window overlay above the scroll clip.
+Use [`.match_width()`](../packages/view/builders.md#match_width) to size a
+popup to its anchor. A [tooltip](../packages/view/builders.md#tooltip)
+uses a separate overlay. The hint leaves focus and pointer input with
+the underlying controls.
 
 Submit scene commands, hit geometry and semantic bounds under one frame
 number. The window returns the frame number with pointer events. Keep the
@@ -586,6 +592,9 @@ paths. These smaller tests isolate the contracts between layers.
 - [Qt raster tests](../packages/view/qt/renderer_tests/README.md) compare
   foreground pixels, expanded backdrop samples, clips, nested effects,
   text metrics and resource replacement at multiple scales.
+- The [control gallery](../examples/gui/tests/controls.lang) checks keyboard
+  input, nested controls and narrow windows. The [masked field test](../examples/gui/tests/password.lang)
+  checks editing and composition through Qt.
 - [Playback tests](../packages/view/qt/media/README.md#test-in-a-window) use
   a desktop media plugin and synthetic clips. The
   [player test](../examples/gui_player/tests/run.py) verifies controls,

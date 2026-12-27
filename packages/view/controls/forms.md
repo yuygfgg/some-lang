@@ -93,6 +93,10 @@ fn main() -> void {
 
 ## Numeric values
 
+See also the [vertical slider, interval, stepper, rating and ring](values.md).
+The [math library](../../../std/math/README.md#intervals-and-steps)
+provides the same rounding and step rules for use outside a view.
+
 Both controls use integers. The limits, their difference and the step
 must fit within the exact integer range from −9,007,199,254,740,991 to
 9,007,199,254,740,991. The backend uses floating-point coordinates and
@@ -103,10 +107,12 @@ The application supplies a separate visible caption when needed.
 
 Keep the grab point on the thumb and the latest pointer position.
 
-`struct Slider { private grab: Option<Grab>; }`
+`struct Slider { private grab: Option<bar::Grab>; }`
 
 The [`slider`](#slider) builder starts with no grab. A compatible build
 can update the range during a drag. Release or cancellation ends the grab.
+A release at the last pointer position sends no extra edit, even if a
+rebuild moved the track. The internal module `bar` defines the grab record.
 
 ### `slider`
 

@@ -1,0 +1,146 @@
+// A split owns only its grab. Layout, hit testing and drawing use the same
+// divider geometry. Either child can contain another split.
+import view;
+import /math as math;
+import ./numeric as numbers;
+import ./marks as marks;
+
+export enum SplitAxis { Horizontal, Vertical }
+
+struct Split { vertical: bool; percent: i64; }
+struct Grab { offset: f64; pointer: f64; }
+struct Divider { grab: Option<Grab>; }
+struct Track { start: f64; length: f64; thickness: f64; }
+
+fn track(b: platform::Rect, vertical: bool) -> Track {
+    let (start, extent) = if (vertical) { (b.y, b.h) } else { (b.x, b.w) };
+    let thickness = math::min(extent, 12.0);
+    Track { start: start, length: extent - thickness, thickness: thickness }
+}
+
+fn position(t: Track, percent: i64) -> f64 {
+    t.start + t.length * ((percent as f64) / 100.0)
+}
+
+fn divider(b: platform::Rect, split: Split) -> platform::Rect {
+    let t = track(b, split.vertical);
+    let start = position(t, split.percent);
+    if (split.vertical) { platform::rect(b.x, start, b.w, t.thickness) }
+    else { platform::rect(start, b.y, t.thickness, b.h) }
+}
+
+fn arrange(split: Split, space: &layout::Space, items: &mut [layout::Child]) -> layout::Size {
+    let a = items[0].bounds;
+    let b = items[1].bounds;
+    let w = match ((*space).width) {
+        Option::Some(w) => w,
+        _ => if (split.vertical) { math::max(a.w, b.w) } else { a.w + 12.0 + b.w },
+    };
+    let h = match ((*space).height) {
+        Option::Some(h) => h,
+        _ => if (split.vertical) { a.h + 12.0 + b.h } else { math::max(a.h, b.h) },
+    };
+    let bar = divider(platform::rect(0.0, 0.0, w, h), split);
+    let x = if (split.vertical) { 0.0 } else { bar.x + bar.w };
+    let y = if (split.vertical) { bar.y + bar.h } else { 0.0 };
+    items[0].bounds = if (split.vertical) { platform::rect(0.0, 0.0, w, bar.y) }
+        else { platform::rect(0.0, 0.0, bar.x, h) };
+    items[1].bounds = platform::rect(x, y, math::max(0.0, w - x), math::max(0.0, h - y));
+    layout::Size { w: w, h: h }
+}
+
+fn areas(bounds: platform::Rect, clip: platform::Rect, split: &Split) -> Array<Region> {
+    [region(0, divider(bounds, *split), 0.0)]
+}
+
+fn percent(d: &Drawing, split: &Split) -> platform::ValueRange {
+    numbers::limits(0, 100, (*split).percent, 1)
+}
+
+fn keyboard(phase: Phase, vertical: bool) -> Phase {
+    // On a vertical split a larger first pane moves the divider down.
+    if (vertical) {
+        match (phase) {
+            Phase::Key(Key::Up) => Phase::Key(Key::Left),
+            Phase::Key(Key::Down) => Phase::Key(Key::Right),
+            _ => phase,
+        }
+    } else { phase }
+}
+
+impl interact<Split, i64>(state: &mut Divider, split: &Split, e: &Interaction) {
+    let @reply = idle::<i64>();
+    let t = track((*e).bounds, (*split).vertical);
+    let cursor = if ((*split).vertical) { (*e).input.y } else { (*e).input.x };
+    let range = numbers::limits(0, 100, (*split).percent, 1);
+    match ((*e).phase) {
+        Phase::Down => {
+            let shown = (*e).displayed_range;
+            let value = if (shown.step > 0.0) { shown.current as i64 } else { (*split).percent };
+            (*state).grab = Option::Some(Grab { offset: cursor - position(t, value), pointer: cursor });
+            reply.effects.focus = true;
+            reply.effects.capture = Capture::Drag;
+            reply.effects.redraw = true;
+            if ((*e).input.clicks == 2) { reply.event = numbers::nearest(range, 0, 50.0); }
+        },
+        Phase::Cancel => { (*state).grab = Option::None; reply.effects.redraw = true; },
+        Phase::Move => { reply.event = drag(&mut *state, t, cursor, range); },
+        Phase::Up => {
+            reply.event = drag(&mut *state, t, cursor, range);
+            (*state).grab = Option::None;
+            reply.effects.redraw = true;
+        },
+        _ => { reply.event = numbers::adjust(range, 0, keyboard((*e).phase, (*split).vertical)); },
+    }
+    move reply
+}
+
+fn drag(state: &mut Divider, t: Track, cursor: f64, range: platform::ValueRange) -> Option<i64> {
+    match (&mut (*state).grab) {
+        Option::Some(g) => {
+            if (t.length <= 0.0 || cursor == (*g).pointer) { return Option::None; }
+            (*g).pointer = cursor;
+            numbers::nearest(range, 0, 100.0 * (cursor - (*g).offset - t.start) / t.length)
+        },
+        _ => Option::None,
+    }
+}
+
+impl draw_widget<Split>(state: &mut Divider, split: &Split, d: &Drawing, s: &mut platform::Scene) {
+    let r = divider((*d).bounds, *split);
+    let ink = if ((*d).pressed) { (*d).theme.down_accent }
+        else if ((*d).hovered || (*d).focused) { (*d).theme.accent } else { (*d).theme.muted };
+    let w = math::min(r.w, if ((*split).vertical) { 36.0 } else { 4.0 });
+    let h = math::min(r.h, if ((*split).vertical) { 4.0 } else { 36.0 });
+    let handle = platform::rect(r.x + (r.w - w) * 0.5, r.y + (r.h - h) * 0.5, w, h);
+    marks::shape(move s, handle, 2.0, ink, 0.0);
+}
+
+fn pane<M>(body: View<M>) -> View<M> {
+    container(move body).align_x(layout::Align::Stretch).align_y(layout::Align::Stretch).clip().into_view()
+}
+
+export fn split_pane<M>(label: &[u8], axis: SplitAxis, percent_first: i64, first: View<M>,
+    second: View<M>, on_resize: fn(i64) -> M) -> Layout<M> {
+    let vertical = match (axis) { SplitAxis::Vertical => true, _ => false, };
+    let split = Split { vertical: vertical, percent: math::clamp(percent_first, 0, 100) };
+    let content = custom(label, Divider { grab: Option::None }, split)
+        .children([pane(move first), pane(move second)], |space, items| arrange(split, space, items))
+        .width(layout::Length::Fill).height(layout::Length::Fill)
+        .range(percent).regions(areas).on_event(move on_resize).into_view();
+    container(move content).width(layout::Length::Fill).height(layout::Length::Fill)
+}
+
+export fn spacer<M>() -> Layout<M> {
+    column(array::<View<M>>()).width(layout::Length::Fill).height(layout::Length::Fill)
+}
+
+fn line(t: &Theme) -> Paint { paint().background((*t).outline) }
+
+export fn horizontal_rule<M>() -> Layout<M> {
+    column(array::<View<M>>()).width(layout::Length::Fill).height(1).style(line)
+}
+
+export fn vertical_rule<M>() -> Layout<M> {
+    column(array::<View<M>>()).width(1).height(layout::Length::Fill).style(line)
+}

@@ -11,16 +11,18 @@ import ./widget as w;
 import ./protocol as protocol;
 import ./control as control;
 import ./regions as areas;
+import ./masked as masked;
 import ./editor_page as page;
 
 export struct Status {
     hover: u64;
+    hint: u64;
     focus: u64;
     pressed: u64;
     keyboard: bool;
 }
 
-export fn status() -> Status { Status { hover: 0, focus: 0, pressed: 0, keyboard: false } }
+export fn status() -> Status { Status { hover: 0, hint: 0, focus: 0, pressed: 0, keyboard: false } }
 
 export fn enabled(n: &t::Node) -> bool {
     match ((*n).kind) {
@@ -115,9 +117,9 @@ fn end(out: &mut p::Scene, n: &t::Node, r: p::Rect, paint: s::Paint, status: Sta
 }
 
 fn describe(out: &mut p::Scene, pages: &[page::Page], n: &t::Node, d: &w::Drawing, caret: p::Rect,
-    widgets: &mut [control::Control]) -> void {
+    widgets: &mut [control::Control]) -> bool {
     let r = l::intersect((*d).bounds, (*d).clip);
-    if ((*n).role == w::Role::None || r.w <= 0.0 || r.h <= 0.0) { return; }
+    if ((*n).role == w::Role::None || r.w <= 0.0 || r.h <= 0.0) { return false; }
     let offset = len(&(*out).bytes[..]);
     bytes::append(&mut (*out).bytes, &(*n).label[..]);
     let value_offset = len(&(*out).bytes[..]);
@@ -127,10 +129,12 @@ fn describe(out: &mut p::Scene, pages: &[page::Page], n: &t::Node, d: &w::Drawin
         } else { p::no_range() },
         _ => p::no_range(),
     };
-    let @flags: u32 = if (!enabled(n) || frame::fixed_range(range)) { 2 }
+    let disabled = !enabled(n) || frame::fixed_range(range);
+    let @flags: u32 = if (disabled) { 2 }
         else if ((*d).focused) { 1 } else { 0 };
     if ((*n).checked) { flags |= 4; }
     if (g::is_field((*n).kind) && enabled(n)) { flags = flags | 8; }
+    if (masked::enabled(&(*n).password)) { flags |= 1024; }
     if ((*n).role == w::Role::Group && (*n).spec.hit) { flags = flags | 16 | 32; }
     let @semantic = p::Semantic { id: (*n).id, role: protocol::role_code((*n).role), flags: flags, rect: r, caret: caret,
         offset: offset, length: len(&(*n).label[..]), value_offset: value_offset,
@@ -150,6 +154,7 @@ fn describe(out: &mut p::Scene, pages: &[page::Page], n: &t::Node, d: &w::Drawin
         _ => bytes::append(&mut (*out).bytes, &(*n).value[..]),
     }
     push(&mut (*out).nodes, semantic);
+    disabled
 }
 
 fn text(out: &mut p::Scene, n: &t::Node, run: g::Run, d: w::Drawing) -> p::Rect {
@@ -194,15 +199,12 @@ fn text(out: &mut p::Scene, n: &t::Node, run: g::Run, d: w::Drawing) -> p::Rect 
     caret
 }
 
-fn media(out: &mut p::Scene, n: &t::Node, r: p::Rect, op: i32, resource: u64) -> void {
-    let @cmd = p::draw(op, r, 0);
-    cmd.resource = resource;
-    cmd.flags = (*n).flags;
-    if (op == 11) {
-        cmd.offset = len(&(*out).bytes[..]);
-        cmd.length = len(&(*n).value[..]);
-        bytes::append(&mut (*out).bytes, &(*n).value[..]);
-    }
+fn picture(out: &mut p::Scene, n: &t::Node, @cmd: p::Draw, flags: u32) -> void {
+    cmd.resource = (*n).id;
+    cmd.flags = flags;
+    cmd.offset = len(&(*out).bytes[..]);
+    cmd.length = len(&(*n).value[..]);
+    bytes::append(&mut (*out).bytes, &(*n).value[..]);
     push(&mut (*out).commands, cmd);
 }
 
@@ -217,8 +219,15 @@ fn record(out: &mut p::Scene, pages: &[page::Page], widgets: &mut [control::Cont
         _ => {},
     }
     match ((*node).kind) {
-        b::Kind::Image => media(&mut *out, node, d.bounds, 11, (*node).id),
-        b::Kind::Video(stream) => media(&mut *out, node, d.bounds, 10, stream),
+        b::Kind::Image => picture(&mut *out, node, p::draw(11, d.bounds, 0), (*node).flags),
+        b::Kind::Svg(file) => picture(&mut *out, node, p::draw(27, d.bounds, d.paint.foreground),
+            if (file) { 1 } else { 0 }),
+        b::Kind::Video(stream) => {
+            let @cmd = p::draw(10, d.bounds, 0);
+            cmd.resource = stream;
+            cmd.flags = (*node).flags;
+            push(&mut (*out).commands, cmd);
+        },
         _ => match ((*node).widget) {
             Option::Some(j) => control::draw(&mut widgets[j], &d, &mut *out),
             _ => {},
@@ -250,6 +259,7 @@ export fn record_scene(tree: &mut t::Tree, f: &frame::Snapshot, labels: &g::Text
         }
         if (k == count) { break; }
         match (nodes[i].kind) {
+            b::Kind::Tooltip => { if (nodes[i].id != status.hint) { continue; } },
             b::Kind::Dialog => shape(&mut out, 1, viewport, 0.0, 0.0, 0x6609111f),
             _ => {},
         }
@@ -260,12 +270,13 @@ export fn record_scene(tree: &mut t::Tree, f: &frame::Snapshot, labels: &g::Text
             pressed: status.pressed == id };
         begin(&mut out, &nodes[i], place.bounds, context.paint, &mut shadows);
         let caret = record(&mut out, &(*tree).pages[..], &mut (*tree).widgets[..], &mut (*tree).painters[..], &nodes[i], context, (*labels).runs[i]);
-        if ((*f).active[i]) {
-            describe(&mut out, &(*tree).pages[..], &nodes[i], &context, caret, &mut (*tree).widgets[..]);
+        if ((*f).active[i] || id == status.hint) {
+            let disabled = describe(&mut out, &(*tree).pages[..], &nodes[i], &context, caret, &mut (*tree).widgets[..]);
             match (nodes[i].widget) {
                 Option::Some(j) => {
                     if ((*tree).widgets[j].has_regions) {
-                        areas::describe(&(*f).groups[..], id, l::intersect(place.bounds, place.clip), &mut out);
+                        areas::describe(&(*f).groups[..], id, l::intersect(place.bounds, place.clip),
+                            disabled || !nodes[i].spec.hit, &mut out);
                     }
                 },
                 _ => {},

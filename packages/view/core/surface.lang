@@ -14,12 +14,15 @@ import ./pages as pages;
 import ./actions as a;
 import ./editor_page as page;
 
+export enum Hint { Hidden, Pointer, Keyboard }
+
 export struct Surface {
     tree: t::Tree;
     theme: s::Theme;
     viewport: p::Rect;
     now: u64;
     status: scene::Status;
+    hint: Hint;
     entering_page: u64;
     pending_focus: u64;
     focus_after: u64;
@@ -40,7 +43,7 @@ export struct Surface {
 
 export fn surface(theme: s::Theme) -> Surface {
     Surface { tree: t::empty(), theme: theme, viewport: p::rect(0.0, 0.0, 0.0, 0.0),
-        now: 0, status: scene::status(), entering_page: 0, pending_focus: 0, focus_after: 0,
+        now: 0, status: scene::status(), hint: Hint::Hidden, entering_page: 0, pending_focus: 0, focus_after: 0,
         capture: 0, key_press: Option::None, swipe: Option::None,
         start_x: 0.0, start_y: 0.0, pointer: false, x: 0.0, y: 0.0, displayed: f::empty(),
         pending: f::empty(), submitted: 0, labels: g::empty(), dirty: 3 }
@@ -59,6 +62,19 @@ export fn bounds(ui: &Surface, id: u64) -> p::Rect {
     match (f::handle_index(&(*ui).displayed, id)) {
         Option::Some(i) => (*ui).displayed.places[i].bounds,
         _ => p::rect(0.0, 0.0, 0.0, 0.0),
+    }
+}
+
+export fn hint(ui: &mut Surface, mode: Hint) -> void {
+    (*ui).hint = mode;
+    let target = match (mode) {
+        Hint::Pointer => f::hint(&(*ui).displayed, (*ui).status.hover, true, (*ui).x, (*ui).y),
+        Hint::Keyboard => f::hint(&(*ui).displayed, (*ui).status.focus, false, 0.0, 0.0),
+        Hint::Hidden => 0,
+    };
+    if ((*ui).status.hint != target) {
+        (*ui).status.hint = target;
+        invalidate(move ui, 1);
     }
 }
 
@@ -88,26 +104,17 @@ export fn focus(ui: &mut Surface, id: u64, keyboard: bool) -> void {
         (*ui).status.focus = id;
     }
     (*ui).status.keyboard = keyboard;
+    hint(&mut *ui, if (keyboard) { Hint::Keyboard } else { Hint::Hidden });
     invalidate(move ui, 1);
-}
-
-export fn focusable(node: &t::Node) -> bool {
-    match ((*node).kind) {
-        b::Kind::Field => scene::enabled(node),
-        b::Kind::Editor(_) => true,
-        b::Kind::Button => scene::enabled(node),
-        b::Kind::Custom => (*node).spec.hit,
-        _ => false,
-    }
 }
 
 fn eligible(ui: &Surface, at: usize) -> bool {
     if (!(*ui).displayed.active[at] || f::disabled_at(&(*ui).displayed, at)) { return false; }
     let id = (*ui).displayed.handles[at];
     let nodes = &(*ui).tree.nodes[..];
-    if (at < len(nodes) && nodes[at].id == id) { return focusable(&nodes[at]); }
+    if (at < len(nodes) && nodes[at].id == id) { return t::focusable(&nodes[at]); }
     match (t::find(nodes, id)) {
-        Option::Some(i) => focusable(&nodes[i]),
+        Option::Some(i) => t::focusable(&nodes[i]),
         _ => false,
     }
 }
@@ -148,6 +155,29 @@ export fn next_focus(ui: &mut Surface, reverse: bool) -> void {
         if (reachable(&*ui, at)) { selected = (*ui).displayed.handles[at]; break; }
     }
     focus(move ui, selected, true);
+}
+
+export fn navigate(ui: &mut Surface, key: w::Key) -> bool {
+    let frame = &(*ui).displayed;
+    let at = match (f::handle_index(frame, (*ui).status.focus)) {
+        Option::Some(i) => i, _ => { return false; },
+    };
+    let walk = match (traversal::navigation(frame, at, key)) {
+        Option::Some(walk) => walk, _ => { return false; },
+    };
+    let @remaining = walk.count;
+    for (step in 0..(walk.end - walk.first)) {
+        let i = if (walk.reverse) { walk.end - 1 - step } else { walk.first + step };
+        if (!reachable(&*ui, i)) { continue; }
+        remaining -= 1;
+        if (remaining == 0) {
+            let id = (*frame).handles[i];
+            cancel(&mut *ui);
+            focus(move ui, id, true);
+            break;
+        }
+    }
+    true
 }
 
 export fn notify(ui: &mut Surface, i: usize, phase: w::Phase, input: w::WidgetInput, inside: bool,
@@ -279,7 +309,7 @@ fn enter_page(ui: &mut Surface) -> void {
 export fn present(ui: &mut Surface, number: u64) -> void {
     if (number == 0 || number != (*ui).submitted) { return; }
     let previous = (*ui).displayed.modal;
-    let anchor = (*ui).displayed.anchor;
+    let anchor = f::return_focus(&(*ui).displayed, &(*ui).pending);
     let focused = (*ui).status.focus;
     let page = f::incoming_page(&(*ui).displayed, &(*ui).pending, focused);
     if ((*ui).pending.number == number) {
@@ -329,9 +359,11 @@ export fn present(ui: &mut Surface, number: u64) -> void {
         let hit = f::hit(&(*ui).displayed, (*ui).x, (*ui).y);
         if (hit != (*ui).status.hover) {
             (*ui).status.hover = hit;
-            invalidate(move ui, 1);
+            invalidate(&mut *ui, 1);
         }
     }
+    let mode = (*ui).hint;
+    hint(move ui, mode);
 }
 
 fn prepare_editors<B: p::Display>(backend: &B, tree: &mut t::Tree, frame: &f::Snapshot,
@@ -381,7 +413,7 @@ export fn submit<B: p::Display>(backend: &B, ui: &mut Surface) -> Result<void, t
     let now = (*ui).now;
     let @out = if ((*ui).dirty >= 2) {
         let @frame = g::arrange(&mut (*ui).tree, &mut (*ui).labels, number, viewport, now);
-        match (f::finish(&mut frame, &mut (*ui).tree, &(*ui).displayed)) {
+        match (f::finish(&mut frame, &mut (*ui).tree, &(*ui).displayed, status.focus)) {
             Result::Err(error) => { return Result::Err(t::RunError::View(error)); },
             _ => {},
         }

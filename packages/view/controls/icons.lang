@@ -1,0 +1,78 @@
+import view;
+import view/platform as p;
+import /bytes as bytes;
+
+export enum Icon {
+    Left, Right, Up, Down, DoubleLeft, DoubleRight, Sort, Check, Close, Search, Plus, Minus, Calendar,
+    Settings, Download, Upload, Save, Folder, File, Copy, Trash, Edit, Share, Refresh,
+    Home, Menu, More, Play, Pause, Stop, Heart, Star, User, Bell, Info,
+}
+
+fn resource(kind: Icon) -> &[u8] {
+    match (kind) {
+        Icon::Left => ":/view/icons/left.svg",
+        Icon::Right => ":/view/icons/right.svg",
+        Icon::Up => ":/view/icons/up.svg",
+        Icon::Down => ":/view/icons/down.svg",
+        Icon::DoubleLeft => ":/view/icons/double_left.svg",
+        Icon::DoubleRight => ":/view/icons/double_right.svg",
+        Icon::Sort => ":/view/icons/sort.svg",
+        Icon::Check => ":/view/icons/check.svg",
+        Icon::Close => ":/view/icons/close.svg",
+        Icon::Search => ":/view/icons/search.svg",
+        Icon::Plus => ":/view/icons/plus.svg",
+        Icon::Minus => ":/view/icons/minus.svg",
+        Icon::Calendar => ":/view/icons/calendar.svg",
+        Icon::Settings => ":/view/icons/settings.svg",
+        Icon::Download => ":/view/icons/download.svg",
+        Icon::Upload => ":/view/icons/upload.svg",
+        Icon::Save => ":/view/icons/save.svg",
+        Icon::Folder => ":/view/icons/folder.svg",
+        Icon::File => ":/view/icons/file.svg",
+        Icon::Copy => ":/view/icons/copy.svg",
+        Icon::Trash => ":/view/icons/trash.svg",
+        Icon::Edit => ":/view/icons/edit.svg",
+        Icon::Share => ":/view/icons/share.svg",
+        Icon::Refresh => ":/view/icons/refresh.svg",
+        Icon::Home => ":/view/icons/home.svg",
+        Icon::Menu => ":/view/icons/menu.svg",
+        Icon::More => ":/view/icons/more.svg",
+        Icon::Play => ":/view/icons/play.svg",
+        Icon::Pause => ":/view/icons/pause.svg",
+        Icon::Stop => ":/view/icons/stop.svg",
+        Icon::Heart => ":/view/icons/heart.svg",
+        Icon::Star => ":/view/icons/star.svg",
+        Icon::User => ":/view/icons/user.svg",
+        Icon::Bell => ":/view/icons/bell.svg",
+        Icon::Info => ":/view/icons/info.svg",
+    }
+}
+
+export fn draw_icon(s: &mut p::Scene, bounds: p::Rect, color: u32, kind: Icon) -> void {
+    if (bounds.w <= 0.0 || bounds.h <= 0.0) { return; }
+    let path = resource(kind);
+    let @cmd = p::draw(27, bounds, color);
+    cmd.flags = 1;
+    cmd.offset = len(&(*s).bytes[..]);
+    cmd.length = len(path);
+    bytes::append(&mut (*s).bytes, path);
+    push(&mut (*s).commands, cmd);
+}
+
+export interface<I> fn icon(source: I) -> Label;
+
+impl icon(source: Icon) { svg_file(resource(source)).width(14).height(14) }
+impl icon(source: Label) { (move source).decorative() }
+
+export fn icon_button<I: icon, M>(label: &[u8], source: I) -> Button<M> {
+    let picture: View<M> = icon(move source).width(20).height(20).into_view();
+    button(move picture).label(label).width(38).height(38).padding(0)
+}
+
+export fn button_with_icon<I: icon, M>(label: &[u8], source: I) -> Button<M> {
+    let content: View<M> = row([
+        icon(move source).width(20).height(20).into_view(),
+        text(label).decorative().into_view(),
+    ]).spacing(8).align_y(layout::Align::Center).into_view();
+    button(move content).label(label)
+}

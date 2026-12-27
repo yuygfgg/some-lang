@@ -76,14 +76,24 @@ pub(in crate::analysis) fn inactive_payload(
 /// selector. In that case, check every compatible suffix of the path.
 pub(super) fn weaken_indexed_fields(
     shape: &ContextShape,
-    source: Option<SlotId>,
+    body: &TypedBody,
+    source: PlaceId,
     array: SlotId,
     prefix: &[MemberStep],
     before: &MustSet,
     after: &mut MustSet,
 ) {
+    let independent = shape.independent_place(source);
+    let source = slot_for_place(shape, body, source);
     let can_activate = |path: &[MemberStep]| {
-        let Some(source) = source else { return true };
+        // Only resource payloads have exclusions. A plain value cannot
+        // populate one, even if both options use the same Some selector.
+        if independent {
+            return false;
+        }
+        let Some(source) = source else {
+            return true;
+        };
         let mut active = false;
         for start in 0..path.len() {
             if !path[..start].ends_with(prefix) {

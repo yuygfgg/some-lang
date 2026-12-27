@@ -2,7 +2,7 @@
 
 Use the [Qt desktop backend](../../packages/view/qt/) and the optional
 [media adapter](../../packages/view/qt/media/) to play a local file. Install
-Qt 6.5 or later with Core, Gui, Multimedia and a decoder for the video format.
+Qt 6.5 or later with Core, Gui, Svg, Multimedia and a decoder for the video format.
 On Linux, install Qt DBus and a [desktop file chooser portal](../../packages/view/qt/dialogs/README.md).
 Make Qt visible to CMake. Run the commands below from the repository root.
 

@@ -946,6 +946,39 @@ fn main() -> void {
 }
 
 #[test]
+fn setting_a_plain_option_preserves_the_sibling_callbacks_tag() {
+    let source = r#"
+struct Item { value: Option<i64>; get: Option<fn() -> i64>; }
+fn assign(target: &mut Option<i64>) -> void { *target = Option::Some(3); }
+fn invoke(item: &mut Item) -> i64 {
+    assign(&mut (*item).value);
+    match (&mut (*item).get) {
+        Option::Some(f) => (*f)(),
+        Option::None => 0,
+    }
+}
+fn sum(@items: Array<Item>) -> i64 {
+    let @total = 0;
+    for (i in 0..len(&items[..])) { total += invoke(&mut items[i]); }
+    total
+}
+fn main() -> void {
+    let item = Item { value: Option::None, get: Option::None };
+    if (sum([move item]) != 0) { abort(); }
+}
+"#;
+    program::run("absent_after_write.lang", source);
+    let present = source
+        .replace("get: Option::None", "get: Option::Some(|| 4)")
+        .replace("!= 0", "!= 4");
+    program::run("present_after_write.lang", &present);
+    let spent = present
+        .replace("|| 4", "|| with (n = boxed(2)) unbox(move n)")
+        .replace("=> (*f)()", "=> (*f)() + (*f)()");
+    program::capability_rejection("spent_after_write.lang", &spent);
+}
+
+#[test]
 fn dynamic_selection_uses_only_the_requested_field_of_each_element() {
     let source = r#"
 import /fmt/raw as out;

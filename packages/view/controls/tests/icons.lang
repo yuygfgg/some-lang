@@ -1,0 +1,53 @@
+import view;
+import view/platform as p;
+import view/controls/icons as icons;
+import /bytes as bytes;
+
+fn verify(scene: &mut p::Scene, kind: icons::Icon) -> void {
+    let item: View<i64> = icons::icon(kind).into_view();
+    match (item.root.kind) { Kind::Svg(true) => {}, _ => abort(), }
+    let path = &item.root.value[..];
+    // Every symbol has a distinct resource. A direct draw uses the same
+    // file as its label and appends its path after the earlier commands.
+    for (cmd in &(*scene).commands[..]) {
+        if (bytes::equal(path, &(*scene).bytes[(*cmd).offset..(*cmd).offset + (*cmd).length])) { abort(); }
+    }
+    let bounds = p::rect(12.0, 24.0, 56.0, 28.0);
+    let ink: u32 = 0xff5024df;
+    let i = len(&(*scene).commands[..]);
+    let start = len(&(*scene).bytes[..]);
+    icons::draw_icon(&mut *scene, bounds, ink, kind);
+    let draw = (*scene).commands[i];
+    if (len(&(*scene).commands[..]) != i + 1 || draw.op != 27 || draw.flags != 1 || draw.color != ink ||
+        draw.rect.x != bounds.x || draw.rect.y != bounds.y || draw.rect.w != bounds.w || draw.rect.h != bounds.h ||
+        draw.offset != start || draw.length != len(path) ||
+        !bytes::equal(path, &(*scene).bytes[start..])) { abort(); }
+}
+
+fn main() -> void {
+    let kinds = [
+        icons::Icon::Left, icons::Icon::Right, icons::Icon::Up, icons::Icon::Down,
+        icons::Icon::Sort, icons::Icon::Check, icons::Icon::Close, icons::Icon::Search,
+        icons::Icon::Plus, icons::Icon::Minus, icons::Icon::DoubleLeft,
+        icons::Icon::DoubleRight, icons::Icon::Calendar,
+        icons::Icon::Settings, icons::Icon::Download, icons::Icon::Upload, icons::Icon::Save,
+        icons::Icon::Folder, icons::Icon::File, icons::Icon::Copy, icons::Icon::Trash,
+        icons::Icon::Edit, icons::Icon::Share, icons::Icon::Refresh, icons::Icon::Home,
+        icons::Icon::Menu, icons::Icon::More, icons::Icon::Play, icons::Icon::Pause,
+        icons::Icon::Stop, icons::Icon::Heart, icons::Icon::Star, icons::Icon::User,
+        icons::Icon::Bell, icons::Icon::Info,
+    ];
+    let @scene = p::scene(1);
+    icons::draw_icon(&mut scene, p::rect(1.0, 2.0, 0.0, 6.0), 0xff123456, icons::Icon::Search);
+    if (len(&scene.commands[..]) != 0 || len(&scene.bytes[..]) != 0) { abort(); }
+    for (kind in move kinds) { verify(&mut scene, kind); }
+    let settings = icons::icon_button("Settings", icons::Icon::Settings).on_press(1).into_view();
+    if (len(&settings.bindings[..]) != 1 || !bytes::equal(&settings.root.label[..], "Settings")) { abort(); }
+    let download: View<i64> = icons::button_with_icon("Download", icons::Icon::Download).into_view();
+    if (len(&download.bindings[..]) != 0 || download.root.settings.box.hit ||
+        !bytes::equal(&download.root.label[..], "Download")) { abort(); }
+    let @source = bytes::copy("<svg/>");
+    let custom = icons::icon_button("Custom", svg(&source[..])).on_press(2).into_view();
+    drop source;
+    if (!bytes::equal(&custom.descendants[0].value[..], "<svg/>")) { abort(); }
+}

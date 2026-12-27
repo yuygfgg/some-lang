@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use super::point_states::Snapshot;
 
@@ -15,7 +15,7 @@ use crate::analysis::state::AbstractState;
 use crate::analysis::transfer::{FailureReason, FrameSuspension};
 use crate::ids::{
     BlockId, BodyId, CallSiteId, ContextId, FrameStateId, IdCounter, IdOverflow, ImplementationId,
-    PlaceId, ProgramPoint, SlotId, TypeId, WaiterId,
+    LoanRoleId, PlaceId, ProgramPoint, SlotId, TypeId, WaiterId,
 };
 
 /// The exit table label for a returning partition.
@@ -92,7 +92,7 @@ impl ContextKey {
 /// The mutable table data for one context.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContextData {
-    key: ContextKey,
+    key: Arc<ContextKey>,
     /// Joined input states at reached points.
     pub nodes: super::point_states::PointStates,
     /// Exit states by label.
@@ -132,7 +132,7 @@ impl ContextData {
     /// Create an empty record for a canonical key.
     pub fn new(key: ContextKey) -> Self {
         Self {
-            key,
+            key: Arc::new(key),
             nodes: Default::default(),
             exits: BTreeMap::new(),
             suspensions: BTreeMap::new(),
@@ -199,7 +199,7 @@ impl ContextData {
 #[derive(Clone, Debug, Default)]
 pub struct ContextTable {
     entries: BTreeMap<ContextId, ContextData>,
-    keys: BTreeMap<ContextKey, ContextId>,
+    keys: BTreeMap<Arc<ContextKey>, ContextId>,
     counter: IdCounter<ContextId>,
 }
 
@@ -215,8 +215,10 @@ impl ContextTable {
             return Ok((*id, false));
         }
         let id = self.counter.alloc()?;
-        self.keys.insert(key.clone(), id);
-        self.entries.insert(id, ContextData::new(key));
+        // The index and the record share the immutable entry state.
+        let data = ContextData::new(key);
+        self.keys.insert(Arc::clone(&data.key), id);
+        self.entries.insert(id, data);
         Ok((id, true))
     }
 
@@ -300,6 +302,8 @@ type WaiterIdentity = (
     BlockId,
     PlaceId,
     Option<SlotId>,
+    // One call point can dispatch different lenders to the same context.
+    Option<(SlotId, LoanRoleId)>,
 );
 
 fn identity(waiter: &Waiter) -> WaiterIdentity {
@@ -310,6 +314,7 @@ fn identity(waiter: &Waiter) -> WaiterIdentity {
         waiter.continuation,
         waiter.destination,
         waiter.callable_slot,
+        waiter.mapping.shared_origin(),
     )
 }
 

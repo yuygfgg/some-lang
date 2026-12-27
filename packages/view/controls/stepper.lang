@@ -1,0 +1,143 @@
+import view;
+import view/platform as p;
+import /math as math;
+import /num as num;
+import /unwrap;
+import ./numeric as n;
+import ./marks;
+import ./icons as icons;
+
+struct Press { direction: i64; repeated: bool; }
+export struct Stepper { private press: Option<Press>; }
+
+fn button_width(r: p::Rect) -> f64 { math::min(36.0, math::min(r.h, r.w / 3.0)) }
+
+fn position(e: &Interaction) -> i64 {
+    if (!(*e).inside) { return 0; }
+    let b = (*e).bounds;
+    let width = button_width(b);
+    let x = (*e).input.x - b.x;
+    if (x < width) { -1 } else if (x >= b.w - width) { 1 } else { 0 }
+}
+
+fn advance(r: p::ValueRange, direction: i64) -> Option<i64> {
+    let action = if (direction < 0) { ValueAction::Decrement } else { ValueAction::Increment };
+    n::adjust(r, r.minimum as i64, Phase::Value(action))
+}
+
+fn due(now: u64, delay: u64) -> Option<u64> {
+    if (now > 0xffffffffffffffff - delay) { Option::None } else { Option::Some(now + delay) }
+}
+
+impl interact<p::ValueRange, i64>(w: &mut Stepper, range: &p::ValueRange, e: &Interaction) {
+    let @reply = idle::<i64>();
+    let r = *range;
+    if (r.minimum == r.maximum) {
+        (*w).press = Option::None;
+        return move reply;
+    }
+    let now = (*e).input.time_ms;
+    match ((*e).phase) {
+        Phase::Down => {
+            reply.effects.focus = true;
+            let direction = position(e);
+            if (direction != 0) {
+                (*w).press = Option::Some(Press { direction: direction, repeated: false });
+                reply.effects.capture = Capture::Click;
+                reply.effects.deadline = due(now, 400);
+                reply.effects.redraw = true;
+            }
+        },
+        Phase::Move => match ((*w).press) {
+            Option::Some(press) => {
+                if (position(e) != press.direction) {
+                    (*w).press = Option::None;
+                    reply.effects.redraw = true;
+                }
+            },
+            _ => {},
+        },
+        Phase::Tick => match (&mut (*w).press) {
+            Option::Some(press) => {
+                (*press).repeated = true;
+                reply.event = advance(r, (*press).direction);
+                match (reply.event) {
+                    Option::Some(_) => { reply.effects.deadline = due(now, 80); },
+                    _ => {},
+                }
+            },
+            _ => {},
+        },
+        Phase::Up => {
+            match ((*w).press) {
+                Option::Some(press) => {
+                    if (!press.repeated && position(e) == press.direction) {
+                        reply.event = advance(r, press.direction);
+                    }
+                },
+                _ => {},
+            }
+            (*w).press = Option::None;
+            reply.effects.redraw = true;
+        },
+        Phase::Cancel => { (*w).press = Option::None; reply.effects.redraw = true; },
+        _ => { reply.event = n::adjust(r, r.minimum as i64, (*e).phase); },
+    }
+    move reply
+}
+
+fn mark(s: &mut p::Scene, d: &Drawing, direction: i64, held: i64, enabled: bool) -> void {
+    let b = (*d).bounds;
+    let width = button_width(b);
+    if (width < 4.0) { return; }
+    let t = (*d).theme;
+    let left = if (direction < 0) { b.x } else { b.x + b.w - width };
+    let x = left + width * 0.5;
+    let y = b.y + b.h * 0.5;
+    let radius = math::min(7.0, width * 0.25);
+    let active = enabled && held == direction;
+    if (active) {
+        shape(&mut *s, p::rect(left + 2.0, b.y + 2.0, width - 4.0, b.h - 4.0), 6.0, t.down_accent, 0.0);
+    }
+    let color = if (!enabled) { t.muted } else if (active) { t.on_accent }
+        else if ((*d).hovered) { t.hover_accent } else { t.accent };
+    let kind = if (direction > 0) { icons::Icon::Plus } else { icons::Icon::Minus };
+    icons::draw_icon(move s, p::rect(x - radius, y - radius, 2.0 * radius, 2.0 * radius), color, kind);
+}
+
+impl draw_widget<p::ValueRange>(w: &mut Stepper, range: &p::ValueRange, d: &Drawing, s: &mut p::Scene) {
+    let b = (*d).bounds;
+    let t = (*d).theme;
+    let r = *range;
+    let held = match ((*w).press) { Option::Some(press) => press.direction, _ => 0, };
+    shape(&mut *s, b, 8.0, t.surface, 0.0);
+    shape(&mut *s, b, 8.0, t.outline, 1.0);
+    mark(&mut *s, d, -1, held, r.current > r.minimum);
+    mark(move s, d, 1, held, r.current < r.maximum);
+}
+
+// Center the measured number between the controls. Reserve room for four
+// characters so ordinary updates do not move the plus button.
+fn arrange(space: &layout::Space, items: &mut [layout::Child]) -> layout::Size {
+    let label = items[0].bounds;
+    let w = (*space).width.unwrap_or(math::max(120.0, label.w + 84.0));
+    let h = (*space).height.unwrap_or(math::max(34.0, label.h + 8.0));
+    let side = button_width(p::rect(0.0, 0.0, w, h));
+    let width = math::min(w - 2.0 * side, label.w);
+    let height = math::min(h, label.h);
+    items[0].bounds = p::rect((w - width) * 0.5, (h - height) * 0.5, width, height);
+    layout::Size { w: w, h: h }
+}
+
+export fn stepper<M>(label: &[u8], minimum: i64, maximum: i64, current: i64, step: i64) -> Custom<Stepper, M> {
+    formatted_stepper(label, minimum, maximum, current, step, |n| num::format_radix(n, 10).unwrap())
+}
+
+export fn formatted_stepper<M>(label: &[u8], minimum: i64, maximum: i64, current: i64,
+    step: i64, format: fn(i64) -> Array<u8>) -> Custom<Stepper, M> {
+    let r = n::limits(minimum, maximum, current, step);
+    let digits = format(r.current as i64);
+    let value: View<M> = text(&digits[..]).decorative().clip().into_view();
+    custom(label, Stepper { press: Option::None }, r)
+        .children([move value], arrange).rounded(8).clip().range(n::read)
+}

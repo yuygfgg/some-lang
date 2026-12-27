@@ -26,7 +26,7 @@ fn key(code: i32) -> Key {
     }
 }
 
-export enum Commit { Text, Cut, Paste }
+export enum Commit { Text, Cut, Paste, AfterSelection }
 
 // Physical keys do not edit text. The platform sends a separate commit.
 export fn physical_key(key: Key) -> bool {
@@ -66,9 +66,9 @@ fn decode(e: p::Input) -> Action {
         1 => Action::Ready, 2 => Action::Resize, 3 => Action::Move,
         4 => Action::Down(e.key), 5 => Action::Up, 6 => Action::Wheel,
         7 => Action::KeyDown(key(e.key)), 8 => Action::KeyUp(key(e.key)),
-        9 => Action::Commit(match (key(e.key)) {
+        9 => Action::Commit(if (e.key == 1) { Commit::AfterSelection } else { match (key(e.key)) {
             Key::Cut => Commit::Cut, Key::Paste => Commit::Paste, _ => Commit::Text,
-        }),
+        } }),
         10 => Action::Preedit, 11 => Action::Cancel, 12 => Action::Tick,
         13 => Action::Close(e.key == 0), 14 => Action::Error, 15 => Action::Appearance, 16 => Action::Presented,
         17 => match (e.key) {

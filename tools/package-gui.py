@@ -17,6 +17,8 @@ EXAMPLES = {
     "counter": ("gui", "Counter"),
     "scoreboard": ("gui", "Scoreboard"),
     "forms": ("gui", "Reading Room"),
+    "controls": ("gui", "Control Gallery"),
+    "icons": ("gui", "Icon Gallery"),
     "swatches": ("gui", "Swatches"),
     "gallery": ("gui_carousel", "Fieldnotes"),
     "effects": ("gui_carousel", "Frost"),
@@ -99,6 +101,7 @@ def bundle(app, entry, title, binary, qt):
     config = contents / "Resources/qt.conf"
     config.parent.mkdir(exist_ok=True)
     config.write_text("[Paths]\nPlugins = PlugIns\n")
+    shutil.copyfile(ROOT / "packages/view/core/Unicode.LICENSE", config.parent / "Unicode.LICENSE")
 
     frameworks = contents / "Frameworks"
     libraries = sorted(frameworks.glob("*.dylib")) + sorted(frameworks.glob("*.framework"))

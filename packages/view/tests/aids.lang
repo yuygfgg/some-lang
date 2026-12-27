@@ -1,0 +1,159 @@
+import view;
+import view/controls/aids as a;
+import view/controls/choices as c;
+import view/headless as h;
+import view/platform as p;
+import /bytes as bytes;
+import /string as str;
+import /unwrap;
+
+enum Msg { Search(a::SearchEvent), Remove(Box<i64>), Notes, Section(Option<i64>), Action(i64) }
+
+struct Model {
+    query: str::String;
+    clears: i64;
+    submitted: Array<str::String>;
+    tag: bool;
+    notes: bool;
+    expanded: Option<i64>;
+    changes: i64;
+    actions: Array<i64>;
+}
+
+fn boot() -> Model {
+    Model { query: str::new(), clears: 0, submitted: array(), tag: true,
+        notes: false, expanded: Option::None, changes: 0, actions: array() }
+}
+
+fn update(m: &mut Model, message: Msg) -> void {
+    match (move message) {
+        Msg::Search(event) => match (move event) {
+            a::SearchEvent::Input(s) => { (*m).query = move s; },
+            a::SearchEvent::Submit => push(&mut (*m).submitted, clone(&(*m).query)),
+            a::SearchEvent::Clear => { (*m).query = str::new(); (*m).clears += 1; },
+        },
+        Msg::Remove(id) => { if (unbox(move id) != 17) { abort(); } (*m).tag = false; },
+        Msg::Notes => { (*m).notes = !(*m).notes; },
+        Msg::Section(id) => { (*m).expanded = id; (*m).changes += 1; },
+        Msg::Action(id) => push(&mut (*m).actions, id),
+    }
+}
+
+fn details(id: i64, active: Option<i64>) -> View<Msg> {
+    // Building an inactive section could allocate an entire unused page.
+    if (active.unwrap() != id || id == -2) { abort(); }
+    let label = if (id == 7) { "Choose route" } else { "Choose map" };
+    button(label).on_press(Msg::Action(id)).into_view()
+}
+
+fn screen(m: &Model) -> View<Msg> {
+    let focus = if ((*m).clears > 0) { Option::Some((*m).clears) } else { Option::None };
+    let search = a::search_input("Find records", str::as_bytes(&(*m).query), focus)
+        .map(|event| Msg::Search(move event));
+    let @tags: Array<View<Msg>> = [
+        a::badge("Synced", a::Tone::Success).theme(dark_theme()).into_view(),
+        a::icon_badge("Pinned", a::Tone::Accent, text("+")).into_view(),
+    ];
+    if ((*m).tag) { push(&mut tags, a::chip("Trails", Msg::Remove(boxed(17))).into_view()); }
+    let notes = a::disclosure("Notes", (*m).notes, Msg::Notes,
+        button("Store").on_press(Msg::Action(90)).into_view());
+    let @items = [c::choice(7, "Routes"), c::choice(-2, "Locked"), c::choice(0, "Maps")];
+    items[1].enabled = false;
+    let active = (*m).expanded;
+    let groups = a::accordion(&items[..], active, |id| Msg::Section(id), |id| details(id, active));
+    column([
+        move search,
+        row(move tags).spacing(8).align_y(layout::Align::Center).into_view(),
+        (move notes).into_view(),
+        (move groups).into_view(),
+    ]).spacing(8).padding(8).into_view()
+}
+
+fn down(key: i32) -> p::Event { h::key(7, key, 0) }
+fn up(key: i32) -> p::Event { h::key(8, key, 0) }
+
+fn named(s: &p::Scene, label: &[u8]) -> Option<p::Semantic> {
+    for (node in &(*s).nodes[..]) {
+        let n = *node;
+        if (bytes::equal(&(*s).bytes[n.offset..n.offset+n.length], label)) { return Option::Some(n); }
+    }
+    Option::None
+}
+
+fn absent(s: &p::Scene, label: &[u8]) -> void {
+    match (named(s, label)) { Option::None => {}, _ => abort(), }
+}
+
+fn exercise(b: &h::Headless) -> Model {
+    application(boot, update, screen).size(360, 420).run_model(b).unwrap()
+}
+
+fn search_and_tags() -> void {
+    let b = h::backend([
+        // Click the magnifier. Both keyboard and pointer clearing must
+        // return focus to the field through a fresh ticket.
+        h::pointer(4, 28.0, 26.0), h::pointer(5, 28.0, 26.0),
+        h::commit("lake"), down(2), up(2), down(1), down(3), up(3),
+        h::commit("ridge"), down(2), up(2),
+        h::pointer(4, 334.0, 26.0), h::pointer(5, 334.0, 26.0),
+    ]);
+    let m = exercise(&b);
+    if (m.clears != 2 || len(&m.submitted[..]) != 2 ||
+        !bytes::equal(str::as_bytes(&m.submitted[0]), "lake") ||
+        !bytes::equal(str::as_bytes(&m.submitted[1]), "ridge")) { abort(); }
+    let scene = h::last_scene(&b);
+    let field = named(&scene, "Find records").unwrap();
+    if (field.role != 3 || field.flags != 9 || field.value_length != 0) { abort(); }
+    absent(&scene, "Clear Find records");
+    absent(&scene, "+");
+    if (named(&scene, "Remove Trails").unwrap().role != 2 ||
+        named(&scene, "Pinned").unwrap().role != 1) { abort(); }
+    let status = named(&scene, "Synced").unwrap();
+    for (cmd in &scene.commands[..]) {
+        if ((*cmd).op == 3 && (*cmd).resource == status.id) {
+            let t = dark_theme();
+            if ((*cmd).color != a::ink(&t, a::Tone::Success)) { abort(); }
+            return;
+        }
+    }
+    abort();
+}
+
+fn sections() -> void {
+    let b = h::backend([
+        // Remove a chip. The removed button cannot transfer its focus to
+        // an adjacent action.
+        down(1), down(1), down(3), up(3),
+        // Expand Notes, run Store and collapse Notes again.
+        down(1), down(1), down(2), up(2), down(1), down(2), up(2),
+        h::key(7, 1, 1), down(3), up(3),
+        // Open Routes. Activate its child, then skip Locked and open Maps.
+        down(1), down(2), up(2), down(8), down(2), up(2),
+        down(8), down(2), up(2),
+        // The same header can close and reopen the section with ID zero.
+        down(2), up(2), down(2), up(2), down(1), down(3), up(3),
+    ]);
+    let m = exercise(&b);
+    if (m.tag || m.notes || m.changes != 4 || m.expanded.unwrap() != 0 ||
+        len(&m.actions[..]) != 3 || m.actions[0] != 90 || m.actions[1] != 7 || m.actions[2] != 0) { abort(); }
+    let scene = h::last_scene(&b);
+    absent(&scene, "Remove Trails");
+    absent(&scene, "Store");
+    absent(&scene, "Choose route");
+    if (named(&scene, "Expand Notes").unwrap().flags != 0 ||
+        named(&scene, "Expand Routes").unwrap().flags != 0 ||
+        named(&scene, "Expand Locked").unwrap().flags != 2 ||
+        named(&scene, "Collapse Maps").unwrap().flags != 0 ||
+        named(&scene, "Choose map").unwrap().flags != 1) { abort(); }
+}
+
+fn main() -> void {
+    let light = light_theme();
+    let dark = dark_theme();
+    if (a::ink(&light, a::Tone::Neutral) != light.foreground ||
+        a::ink(&dark, a::Tone::Accent) != dark.accent ||
+        a::ink(&light, a::Tone::Error) == a::ink(&dark, a::Tone::Error) ||
+        (a::tint(&light, a::Tone::Warning) >> 24) != 255) { abort(); }
+    search_and_tags();
+    sections();
+}

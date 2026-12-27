@@ -11,6 +11,7 @@
 #include <QPalette>
 #include <QScopedValueRollback>
 #include <QStyleHints>
+#include <QTextBoundaryFinder>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -124,7 +125,7 @@ void Window::start() {
         cocoa = std::make_unique<CocoaWindow>(*this, [this](EditCommand command) {
             const auto *field = committed->field();
             if (!field) return false;
-            const bool selection = field->anchor != field->cursor;
+            const bool selection = !(field->flags & Password) && field->anchor != field->cursor;
             const bool editable = field->flags & Editable;
             switch (command) {
             case Undo: return editable && (field->flags & CanUndo);
@@ -401,6 +402,7 @@ void Window::handleCommand(Input event) {
         return;
     }
     if (event.key != Copy && !(field->flags & Editable)) return;
+    if (event.key != Paste && (field->flags & Password)) return;
     QClipboard *clipboard = QGuiApplication::clipboard();
     event.kind = Commit;
     event.target = field->id;
@@ -447,6 +449,19 @@ static void setRange(Input &event, const QString &value, qsizetype start, qsizet
     const auto span = utf16Range(value, start, end);
     event.start = int64_t(utf8Offset(value, span.start));
     event.length = utf8Offset(value, span.end) - size_t(event.start);
+}
+
+// An IME selection addresses the displayed text after the commit. Convert
+// its UTF-16 positions to offsets in the next UTF-8 string of U+2022 marks.
+static void setMaskedRange(Input &event, const QString &value, Utf16Range selection) {
+    const auto span = utf16Range(value, selection.start, selection.end);
+    QTextBoundaryFinder clusters(QTextBoundaryFinder::Grapheme, value);
+    event.start = 0;
+    event.length = 0;
+    for (qsizetype i = 0; i >= 0 && i < span.end; i = clusters.toNextBoundary()) {
+        if (i < span.start) event.start += 3;
+        else event.length += 3;
+    }
 }
 
 void Window::replace(const Semantic &node, int start, int end, const QString &text) {
@@ -541,12 +556,21 @@ void Window::inputMethod(QInputMethodEvent *ime) {
     if (!explicitRange && !selection) {
         if (!inserted.isEmpty()) send(edit, inserted.toUtf8());
     } else {
-        const QString before = committed->value(*field);
+        QString before = committed->value(*field);
         QString after = before;
         if (explicitRange || !inserted.isEmpty()) {
             const qsizetype left = committed->utf16Offset(*field, std::min(field->anchor, field->cursor));
             const qsizetype right = committed->utf16Offset(*field, std::max(field->anchor, field->cursor));
-            const auto change = compose(after, {left, right}, *ime, inserted);
+            Utf16Range selected{left, right};
+            if ((field->flags & Password) && explicitRange && left != right) {
+                // The backend only has masks. Ask the editor to remove the
+                // selection first so a disjoint edit preserves the real gap.
+                before.remove(left, right - left);
+                after = before;
+                selected.end = left;
+                edit.key = 1;
+            }
+            const auto change = compose(after, selected, *ime, inserted);
             const auto start = change.removed.start;
             if (explicitRange) setRange(edit, before, start, change.removed.end);
             send(edit, after.sliced(start, change.stop - start).toUtf8());
@@ -570,7 +594,8 @@ void Window::inputMethod(QInputMethodEvent *ime) {
             // An input method may finish after Tab moved the UI focus.
             // Only an accessibility selection can request focus.
             selected.key = 1;
-            setRange(selected, after, selection->start, selection->end);
+            if (field->flags & Password) setMaskedRange(selected, after, *selection);
+            else setRange(selected, after, selection->start, selection->end);
             send(selected);
         }
     }
@@ -650,7 +675,10 @@ void Window::queryInput(QInputMethodQueryEvent *query) {
         if (wants.testFlag(Qt::ImAnchorRectangle))
             query->setValue(Qt::ImAnchorRectangle, anchorRect(*field));
         query->setValue(Qt::ImInputItemClipRectangle, bounds(field->rect));
-        query->setValue(Qt::ImHints, int(field->flags & Multiline ? Qt::ImhMultiLine : Qt::ImhNone));
+        Qt::InputMethodHints hints = field->flags & Multiline ? Qt::ImhMultiLine : Qt::ImhNone;
+        if (field->flags & Password)
+            hints |= Qt::ImhHiddenText | Qt::ImhSensitiveData | Qt::ImhNoPredictiveText | Qt::ImhNoAutoUppercase;
+        query->setValue(Qt::ImHints, int(hints));
         if (wants.testFlag(Qt::ImFont)) {
             const auto *run = committed->textRun(*field, field->cursor);
             query->setValue(Qt::ImFont, run ? textFont(run->size, run->flags) : QGuiApplication::font());

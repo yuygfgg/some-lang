@@ -34,6 +34,8 @@ Copy the entire directory to keep the chapters and their relative links together
 
 - [Desktop views](../packages/view/README.md) documents the application
   entry point. Try the [desktop examples](../examples/README.md#desktop-applications).
+- [Control reference](../packages/view/controls/README.md) lists the builders
+  and their events. Try them in the [control gallery](../examples/gui/README.md#explore-the-control-gallery).
 - [Native GUI design](gui-design.md) explains typed views, messages,
   background work and the main-thread contract.
 - [GUI core](gui-core.md) uses a toolbar, carousel and player to explain

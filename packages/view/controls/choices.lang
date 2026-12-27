@@ -1,0 +1,293 @@
+// The model owns the selection, popup state and query. Each option keeps
+// the same sibling key when the application filters or reorders the list.
+import view;
+import /bytes as bytes;
+import /collections as sets;
+import /string as str;
+import /unicode as unicode;
+import /utf8 as utf8;
+import /unwrap;
+import ./icons as icons;
+import ./marks;
+
+export struct Choice {
+    id: i64;
+    label: str::String;
+    enabled: bool;
+}
+
+export fn choice(id: i64, label: &[u8]) -> Choice {
+    Choice { id: id, label: str::from(label).unwrap(), enabled: true }
+}
+
+export enum ChoiceEvent { Open, Dismiss, Select(i64), Search(str::String) }
+
+fn current(item: &Choice, selected: Option<i64>) -> bool {
+    match (selected) {
+        Option::Some(id) => (*item).id == id,
+        _ => false,
+    }
+}
+
+fn panel(t: &Theme) -> Paint {
+    paint().background((*t).surface).color((*t).foreground)
+        .border((*t).outline, 1.0).radius(10)
+}
+
+fn option_style(t: &Theme, status: ButtonStatus, selected: bool) -> Paint {
+    let alpha: u32 = match (status) {
+        ButtonStatus::Pressed => 48,
+        ButtonStatus::Hovered => 32,
+        _ => if (selected) { 22 } else { 0 },
+    };
+    let ink = match (status) {
+        ButtonStatus::Disabled => (*t).muted,
+        _ => if (selected) { (*t).accent } else { (*t).foreground },
+    };
+    let fill = ((*t).accent & 0xffffff) | (alpha << 24);
+    paint().background(fill).color(ink).radius(6).shadow(0, 0.0, 0.0, 0.0)
+}
+
+fn option_button(item: &Choice, role: CheckRole, selected: bool, @b: Button<i64>) -> Button<i64> {
+    if ((*item).enabled) { b = (move b).on_press((*item).id); }
+    (move b).key((*item).id).checkable(role, selected)
+        .style(|t, status| option_style(t, status, selected))
+}
+
+export fn segmented(items: &[Choice], selected: Option<i64>) -> View<i64> {
+    let @buttons = array::<View<i64>>();
+    for (item in items) {
+        let active = current(item, selected);
+        let b: Button<i64> = button(str::as_bytes(&(*item).label)).width(layout::Length::Fill)
+            .padding([7, 10]).clip();
+        let @part = option_button(item, CheckRole::Radio, active, move b);
+        if (active) { part = (move part).style(primary); }
+        push(&mut buttons, (move part).into_view());
+    }
+    row(move buttons).width(layout::Length::Fill).spacing(4).padding(4)
+        .style(panel).navigation(layout::Navigation::Horizontal).into_view()
+}
+
+export fn tabs(items: &[Choice], selected: Option<i64>) -> View<i64> {
+    let @buttons = array::<View<i64>>();
+    for (item in items) {
+        let active = current(item, selected);
+        let label = str::as_bytes(&(*item).label);
+        let caption: View<i64> = text(label).decorative().bold().into_view();
+        let mark: View<i64> = canvas(|d, s| {
+            if (active) { shape(s, (*d).bounds, 1.5, (*d).paint.foreground, 0.0); }
+        }).width(layout::Length::Fill).height(3).into_view();
+        let content = column([move caption, move mark]).spacing(6).into_view();
+        let b = button(move content).label(label).padding([6, 12]);
+        push(&mut buttons, option_button(item, CheckRole::Radio, active, move b).into_view());
+    }
+    let strip = row(move buttons).spacing(4).padding(4)
+        .navigation(layout::Navigation::Horizontal).into_view();
+    scrollable(move strip).horizontal().width(layout::Length::Fill).into_view()
+}
+
+fn caption<M>(label: &[u8], trailing: View<M>) -> View<M> {
+    let name: View<M> = text(label).decorative().width(layout::Length::Fill).into_view();
+    row([move name, move trailing]).spacing(8).align_y(layout::Align::Center)
+        .width(layout::Length::Fill).into_view()
+}
+
+// Decode the query once per build. Compare whole scalars even when their
+// UTF-8 encodings differ in length.
+fn scalars(query: &[u8]) -> Array<u32> {
+    let @chars = array::<u32>();
+    let @i: usize = 0;
+    while (i < len(query)) {
+        let (c, width) = utf8::decode(query, i).unwrap();
+        push(&mut chars, c);
+        i += width;
+    }
+    move chars
+}
+
+fn matches(label: &[u8], query: &[u32]) -> bool {
+    if (len(query) == 0) { return true; }
+    let @i: usize = 0;
+    while (i < len(label)) {
+        let @j = i;
+        let @found = true;
+        for (c in query) {
+            if (j == len(label)) { return false; }
+            let (next, width) = utf8::decode(label, j).unwrap();
+            if (!unicode::case_equal(*c, next)) { found = false; break; }
+            j += width;
+        }
+        if (found) { return true; }
+        i += utf8::width(label, i);
+    }
+    false
+}
+
+fn scrolling_rows<M>(rows: Array<View<M>>) -> View<M> {
+    let body = column(move rows).width(layout::Length::Fill).spacing(2).padding(4).into_view();
+    scrollable(move body).width(layout::Length::Fill).into_view()
+}
+
+enum Selection { Single(Option<i64>), Multiple(&sets::Set<i64>) }
+
+fn options(items: &[Choice], selected: Selection, query: &[u8], focus_selected: bool)
+    -> (View<i64>, Option<i64>) {
+    let chars = scalars(query);
+    let @first: Option<i64> = Option::None;
+    let @rows = array::<View<i64>>();
+    for (item in items) {
+        let label = str::as_bytes(&(*item).label);
+        if (!matches(label, &chars[..])) { continue; }
+        let (role, active) = match (selected) {
+            Selection::Single(id) => (CheckRole::Radio, current(item, id)),
+            Selection::Multiple(ids) => (CheckRole::Checkbox, sets::set_contains(ids, (*item).id)),
+        };
+        let mark: View<i64> = if (active) { icons::icon(icons::Icon::Check).into_view() }
+            else { stack([]).width(14).height(14).into_view() };
+        let b = button(caption(label, move mark)).label(label).width(layout::Length::Fill).padding([7, 10]);
+        let @row = option_button(item, role, active, move b);
+        if ((*item).enabled) {
+            match (first) { Option::None => { first = Option::Some((*item).id); }, _ => {}, }
+            if (focus_selected && active) { row = (move row).request_focus(0); }
+        }
+        push(&mut rows, (move row).into_view());
+    }
+    if (len(&rows[..]) == 0) {
+        let message = if (len(query) == 0) { "No choices" } else { "No matches" };
+        push(&mut rows, text(message).padding([7, 10]).into_view());
+    }
+    (scrolling_rows(move rows), first)
+}
+
+fn framed(rows: View<i64>) -> Layout<i64> {
+    container((move rows).height(layout::Length::Fill)).style(panel)
+        .width(layout::Length::Fill).height(layout::Length::Fill)
+}
+
+fn list(items: &[Choice], selected: Selection) -> View<i64> {
+    let (rows, _) = options(items, selected, "", false);
+    framed(move rows).navigation(layout::Navigation::Vertical).height(184).into_view()
+}
+
+export fn list_box(items: &[Choice], selected: Option<i64>) -> View<i64> {
+    list(items, Selection::Single(selected))
+}
+
+fn filter_field(label: &[u8], value: &[u8], first: Option<i64>) -> View<ChoiceEvent> {
+    let @field = text_input(label, value).on_input(|s| ChoiceEvent::Search(move s))
+        .constraints(0.0, 0.0, -1.0, -1.0);
+    match (first) {
+        Option::Some(id) => { field = (move field).on_submit(ChoiceEvent::Select(id)); },
+        _ => {},
+    }
+    (move field).into_view()
+}
+
+export fn searchable_list(label: &[u8], items: &[Choice], selected: Option<i64>, query: &[u8])
+    -> View<ChoiceEvent> {
+    let (rows, first) = options(items, Selection::Single(selected), query, false);
+    column([
+        filter_field(label, query, first),
+        framed(move rows).into_view().map(|id| ChoiceEvent::Select(id)),
+    ]).spacing(8).navigation(layout::Navigation::Vertical)
+        .width(layout::Length::Fill).height(232).into_view()
+}
+
+export fn multi_select(items: &[Choice], selected: &[i64]) -> View<i64> {
+    let @ids = sets::set::<i64>();
+    for (id in selected) { let _ = sets::set_insert(&mut ids, *id); }
+    list(items, Selection::Multiple(&ids))
+}
+
+fn anchor(label: &[u8], items: &[Choice], selected: Option<i64>, open: bool) -> View<ChoiceEvent> {
+    let @name = bytes::copy(label);
+    let @value = label;
+    let @enabled = false;
+    for (item in items) {
+        if ((*item).enabled) { enabled = true; }
+        if (current(item, selected)) {
+            value = str::as_bytes(&(*item).label);
+            if (len(label) > 0) { bytes::append(&mut name, ", "); }
+            bytes::append(&mut name, value);
+        }
+    }
+    let mark = if (open) { icons::Icon::Up } else { icons::Icon::Down };
+    let @b = button(caption::<ChoiceEvent>(value, icons::icon(mark).into_view())).label(&name[..]).style(secondary)
+        .width(layout::Length::Fill).padding([9, 12]);
+    if (enabled) { b = (move b).on_press(ChoiceEvent::Open); }
+    (move b).into_view()
+}
+
+fn sheet<M>(trigger: View<M>, @parts: Array<View<M>>, rows: View<M>, dismiss: M) -> Popover<M> {
+    push(&mut parts, (move rows).constraints(0.0, 0.0, -1.0, 224.0));
+    // Let the window constrain the preferred width on narrow screens.
+    let content = column(move parts).spacing(4).flex(1.0, 1.0, 214.0).into_view();
+    let body = row([move content]).navigation(layout::Navigation::Vertical)
+        .padding(5).style(|t| panel(t).shadow(0x30000000, 0.0, 3.0, 6.0)).into_view();
+    popover(move trigger, move body).on_dismiss(move dismiss)
+}
+
+fn popup(label: &[u8], items: &[Choice], selected: Option<i64>, open: bool, query: Option<&[u8]>)
+    -> View<ChoiceEvent> {
+    let trigger = anchor(label, items, selected, open);
+    if (!open) { return stack([move trigger]).width(layout::Length::Fill).into_view(); }
+    let (filter, focus_selected) = match (query) {
+        Option::Some(value) => (value, false),
+        _ => ("", true),
+    };
+    let (rows, first) = options(items, Selection::Single(selected), filter, focus_selected);
+    let @parts = array::<View<ChoiceEvent>>();
+    match (query) {
+        Option::Some(value) => push(&mut parts, filter_field(label, value, first)),
+        _ => {},
+    }
+    sheet(move trigger, move parts, (move rows).map(|id| ChoiceEvent::Select(id)), ChoiceEvent::Dismiss)
+        .match_width().into_view().width(layout::Length::Fill)
+}
+
+export fn pick_list(label: &[u8], items: &[Choice], selected: Option<i64>, open: bool) -> View<ChoiceEvent> {
+    popup(label, items, selected, open, Option::None)
+}
+
+export fn combo_box(label: &[u8], items: &[Choice], selected: Option<i64>, open: bool, query: &[u8])
+    -> View<ChoiceEvent> {
+    popup(label, items, selected, open, Option::Some(query))
+}
+
+export enum MenuItem<M> {
+    Action(i64, &[u8], &[u8], M),
+    Disabled(i64, &[u8], &[u8]),
+    Separator,
+}
+
+fn command<M>(id: i64, label: &[u8], hint: &[u8]) -> Button<M> {
+    let shortcut: View<M> = text(hint).size(12).decorative().opacity(0.75)
+        .constraints(0.0, 0.0, 88.0, -1.0).into_view();
+    let @name = bytes::copy(label);
+    if (len(hint) != 0) {
+        bytes::append(&mut name, ", ");
+        bytes::append(&mut name, hint);
+    }
+    button(caption(label, move shortcut)).key(id).label(&name[..])
+        .width(layout::Length::Fill).padding([7, 10]).style(|t, s| option_style(t, s, false))
+}
+
+export fn menu_button<M>(trigger: Button<M>, items: Array<MenuItem<M>>, open: bool, dismiss: M) -> View<M> {
+    let anchor = (move trigger).into_view();
+    if (!open) { return stack([move anchor]).into_view(); }
+    let @rows = array::<View<M>>();
+    for (item in move items) {
+        let row = match (move item) {
+            MenuItem::Action(id, label, hint, message) => {
+                command(id, label, hint).on_press(move message).into_view()
+            },
+            MenuItem::Disabled(id, label, hint) => command::<M>(id, label, hint).into_view(),
+            MenuItem::Separator => canvas(|d, s| {
+                shape(s, (*d).bounds, 0.0, (*d).theme.outline, 0.0);
+            }).width(layout::Length::Fill).height(1).into_view(),
+        };
+        push(&mut rows, move row);
+    }
+    if (len(&rows[..]) == 0) { push(&mut rows, text("No actions").padding([7, 10]).into_view()); }
+    sheet(move anchor, [], scrolling_rows(move rows), move dismiss).into_view()
+}
