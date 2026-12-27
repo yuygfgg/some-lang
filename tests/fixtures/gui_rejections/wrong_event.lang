@@ -1,0 +1,7 @@
+import view;
+
+fn wrong_event() -> View<i64> {
+    custom("Press", ButtonState {}, ()).on_event(|n: i64| n).into_view()
+}
+
+fn main() -> void {}

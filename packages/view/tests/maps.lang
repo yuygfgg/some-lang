@@ -23,18 +23,30 @@ gen items(ids: &[i64]) -> View<Message> {
     }
 }
 
+// A failed projection must leave the owned event available for the right
+// listener. A successful projection transfers the payload exactly once.
+fn typed_events() -> void {
+    let @first = a::listen(|n: i64| n);
+    let @second = a::listen(|n: Box<i64>| unbox(move n));
+    let @value = a::event(boxed(42));
+    match (first.emit(0, &mut value)) { Option::None => {}, _ => abort(), }
+    match (second.emit(0, &mut value)) { Option::Some(42) => {}, _ => abort(), }
+    match (second.emit(0, &mut value)) { Option::None => {}, _ => abort(), }
+}
+
 fn main() -> void {
+    typed_events();
     let ids = [7, 9];
     let @v = sixteen(sixteen(column(items(&ids[..])).into_view()));
     if (v.root.span != 3 || len(&v.bindings[..]) != 1) { abort(); }
     for (i in [1 as usize, 0 as usize]) {
-        match (a::dispatch(&mut v.bindings[..], i, Signal::Press)) {
+        match (a::dispatch(&mut v.bindings[..], i, ())) {
             Option::Some(m) => {
                 if (m.depth != 32 || unbox(move m.id) != ids[i]) { abort(); }
             },
             _ => abort(),
         }
-        match (a::dispatch(&mut v.bindings[..], i, Signal::Press)) {
+        match (a::dispatch(&mut v.bindings[..], i, ())) {
             Option::None => {}, _ => abort(),
         }
     }

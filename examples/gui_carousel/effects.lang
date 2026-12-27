@@ -42,10 +42,6 @@ fn choice(m: &Model, id: i64, name: &[u8]) -> View<Change> {
     if (id == (*m).kernel) { (move b).into_view() } else { (move b).style(secondary).into_view() }
 }
 
-fn adjust_radius(event: Signal) -> Change {
-    match (move event) { Signal::Value(value) => Change::Radius(value), _ => abort(), }
-}
-
 fn preview(m: &Model) -> View<Change> {
     let id = (*m).picture;
     let left = layout::Edges { left: 24.0, bottom: 20.0, top: -1.0, right: -1.0 };
@@ -73,7 +69,7 @@ fn screen(m: &Model) -> View<Change> {
         preview(m),
         row([
             text("Radius").bold().into_view(),
-            forms::slider("Radius", 1, 36, (*m).radius, 1).on_action(adjust_radius).into_view(),
+            forms::slider("Radius", 1, 36, (*m).radius, 1).on_event(|n| Change::Radius(n)).into_view(),
             text(&value[..]).bold().width(32).into_view(),
             forms::switch("Gradient", (*m).gradient).on_press(Change::Gradient).into_view(),
         ]).align_y(layout::Align::Center).spacing(16).width(layout::Length::Fill).into_view(),

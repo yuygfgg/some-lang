@@ -21,8 +21,8 @@ use crate::analysis::query::ExitObligation;
 use crate::analysis::shape::{
     ArrayBorrow, BorrowRoles, ContextShape, ContextShapeBuilder, FieldStep, GeneratorFrameSchema,
     GeneratorInternalRoles, IndexedReborrow, LoanOriginSite, MatrixGroupRoles, MatrixRoles,
-    MemberStep, OwnershipConvention, ResultExit, ResumeRoles, SelectionRecord, SplitAtRoles,
-    StorageOriginSite, ViewStart,
+    MemberKind, MemberPaths, MemberStep, OwnershipConvention, ResultExit, ResumeRoles,
+    SelectionRecord, SplitAtRoles, StorageOriginSite, ViewStart,
 };
 use crate::ids::{
     AllocationRoleId, BlockId, BodyId, BoundaryPortId, DomainPortId, GenericParamId, Idx,
@@ -39,8 +39,8 @@ use crate::types::interner::{TypeInterner, TypeSubstitution};
 use crate::types::prelude::IntrinsicKind;
 use crate::types::{InternalType, RefMode, TypeKind};
 
-/// Fallback for erased functions without closure metadata, also used as
-/// the field budget for repeated layers of an erased wrapper.
+/// Fallback for erased functions without closure metadata and the number
+/// of recursive callback positions to reserve for an erased wrapper.
 const DEFAULT_ENV_CAPACITY: usize = 64;
 
 /// A structured preparation failure.
@@ -616,35 +616,47 @@ impl PreparedBodyShape {
     }
 }
 
-/// A projected member has a value slot but no field layout. Check the type
-/// as well as the live facts: an empty container can acquire a reference or
-/// task during the call. Such a value needs the original aggregate layout.
-fn independent_member(types: &TypeInterner, definitions: &Definitions, ty: TypeId) -> bool {
+/// References and callbacks travel along structural paths. A box shares
+/// its payload's slot. A second collection needs its own selector, and
+/// protocol obligations cannot be split across possible members.
+fn member_kind(types: &TypeInterner, definitions: &Definitions, ty: TypeId) -> MemberKind {
     use crate::types::TypeDefKind;
-    let mut pending = vec![ty];
+    let mut kind = MemberKind::Independent;
+    let mut pending = vec![(ty, true)];
     let mut seen = BTreeSet::new();
-    while let Some(ty) = pending.pop() {
-        if !seen.insert(ty) {
+    while let Some((ty, structural)) = pending.pop() {
+        if !seen.insert((ty, structural)) {
             continue;
         }
         match types.get(ty) {
             Some(TypeKind::Bool | TypeKind::Integer(_) | TypeKind::Float(_) | TypeKind::Void) => {}
-            Some(TypeKind::InlineArray { element, .. }) => pending.push(*element),
-            Some(TypeKind::Tuple(fields)) => pending.extend(fields),
+            Some(TypeKind::Reference { .. } | TypeKind::Function(_) | TypeKind::Closure { .. })
+                if structural =>
+            {
+                kind = MemberKind::Projected;
+            }
+            Some(TypeKind::InlineArray { element, .. }) => pending.push((*element, false)),
+            Some(TypeKind::Tuple(fields)) => {
+                pending.extend(fields.iter().map(|&t| (t, structural)))
+            }
             Some(TypeKind::Nominal {
                 definition,
                 arguments,
             }) => {
                 let Some(def) = definitions.type_def(*definition) else {
-                    return false;
+                    return MemberKind::Opaque;
                 };
                 match &def.kind {
-                    TypeDefKind::Builtin(BuiltinType::Box | BuiltinType::Array) => {
-                        pending.extend(arguments);
+                    TypeDefKind::Builtin(BuiltinType::Box) => {
+                        pending.extend(arguments.iter().map(|&t| (t, structural)));
+                        continue;
+                    }
+                    TypeDefKind::Builtin(BuiltinType::Array | BuiltinType::Shared) => {
+                        pending.extend(arguments.iter().map(|&t| (t, false)));
                         continue;
                     }
                     TypeDefKind::Struct { .. } | TypeDefKind::Enum { .. } => {}
-                    _ => return false,
+                    _ => return MemberKind::Opaque,
                 }
                 let bindings = definition_substitution(def, arguments);
                 let fields = def
@@ -659,15 +671,15 @@ fn independent_member(types: &TypeInterner, definitions: &Definitions, ty: TypeI
                     .flat_map(|v| v.payload.iter().copied());
                 for field in fields.chain(payloads) {
                     let Some(concrete) = substitute_shape_type(types, field, &bindings) else {
-                        return false;
+                        return MemberKind::Opaque;
                     };
-                    pending.push(concrete);
+                    pending.push((concrete, structural));
                 }
             }
-            _ => return false,
+            _ => return MemberKind::Opaque,
         }
     }
-    true
+    kind
 }
 
 /// Apply the same type properties to locals, structural fields and captures
@@ -681,19 +693,20 @@ fn finish_shape(
 ) -> ContextShape {
     // A projected place can have a narrower type than the array slot
     // that owns its storage. Classify each type after substitution.
-    let mut independent = BTreeMap::new();
-    let mut is_independent = |ty| {
-        *independent
+    let mut kinds = BTreeMap::new();
+    let mut classify = |ty| {
+        *kinds
             .entry(ty)
-            .or_insert_with(|| independent_member(types, definitions, ty))
+            .or_insert_with(|| member_kind(types, definitions, ty))
     };
-    builder.shape.independent_types = builder
+    builder.shape.member_kinds = builder
         .shape
         .place_value_types()
         .values()
         .copied()
-        .filter(|&ty| is_independent(ty))
+        .map(|ty| (ty, classify(ty)))
         .collect();
+    let mut is_independent = |ty| classify(ty) == MemberKind::Independent;
     builder.shape.independent_result = slot_types
         .get(&return_slot)
         .is_some_and(|&ty| is_independent(ty));
@@ -760,13 +773,20 @@ fn finish_shape(
                     MemberLayout::array_paths(types, definitions, element).unwrap_or_else(|| {
                         // A large record need not discard the ordinary
                         // guarantees about consecutive array indices.
-                        (1..depth)
-                            .map(|level| vec![MemberStep::Each; level as usize - 1])
-                            .collect()
+                        MemberPaths {
+                            arrays: (1..depth)
+                                .map(|level| vec![MemberStep::Each; level as usize - 1])
+                                .collect(),
+                            ..Default::default()
+                        }
                     });
-                (depth, std::sync::Arc::<[Vec<MemberStep>]>::from(paths))
+                (depth, std::sync::Arc::new(paths))
             });
-            if *depth > 0 || !paths.is_empty() {
+            if *depth > 0
+                || !paths.arrays.is_empty()
+                || !paths.callbacks.is_empty()
+                || !paths.references.is_empty()
+            {
                 builder = builder.array_layout(slot, *depth, Some(ty), paths.clone());
             }
         }
@@ -3978,11 +3998,11 @@ pub(crate) fn prepare_body_layout(
         } else {
             path.projections.as_slice()
         };
-        if projections == [Projection::Dereference] && value_type.is_some_and(is_scalar) {
+        if projections.last() == Some(&Projection::Dereference) && value_type.is_some_and(is_scalar)
+        {
             builder.shape.scalar_dereferences.insert(place);
         }
-        // Keep the root capture for the borrow footprint even when the
-        // resolved place points deeper into the captured value.
+        // A projection inside a captured record can borrow a single field.
         if let Some(index) = capture {
             if let Some(field_slot) = builder.shape.env_field_slot(slot, index) {
                 let payload = Place::new(path.base, projections.to_vec());
@@ -4102,25 +4122,14 @@ pub(crate) fn prepare_body_layout(
                 body: body.id,
                 local: path.base,
             };
-            let (target, lender) = if let Some((env, index)) = shape.capture_field(*source) {
-                let field = shape.env_field_slot(env, index).ok_or_else(missing)?;
-                (field, field)
+            // A slice or dynamic index still pins its precise enclosing
+            // sequence field. Use the same structural prefix as access
+            // checking, including when the sequence is in a capture.
+            let target = shape.place_slot(*source).ok_or_else(missing)?;
+            let lender = if shape.is_element_slot(target) {
+                shape.field_parent(target).ok_or_else(missing)?
             } else {
-                let base = shape.direct_local_slot(path.base).ok_or_else(missing)?;
-                let steps = structural_field_steps(path, &constant_indices);
-                let target = steps
-                    .as_deref()
-                    .and_then(|steps| shape.field_slot(base, steps))
-                    .unwrap_or(base);
-                // A prepared element has its own address, but borrows the
-                // containing sequence's allocation across calls.
-                let lender = match steps.as_deref() {
-                    Some([prefix @ .., FieldStep::Element(_)]) => {
-                        shape.field_slot(base, prefix).unwrap_or(base)
-                    }
-                    _ => target,
-                };
-                (target, lender)
+                target
             };
             let storage = *shape.footprint(target).first().ok_or_else(missing)?;
             let allocation = shape
@@ -4143,7 +4152,9 @@ pub(crate) fn prepare_body_layout(
                 let holder = shape.place_slot(*destination).ok_or_else(missing)?;
                 let ty = shape.place_value_type(*source);
                 builder = builder.slot_footprint(member, []);
-                if let Some(ty) = ty.filter(|&ty| independent_member(types, definitions, ty)) {
+                if let Some(ty) =
+                    ty.filter(|&ty| member_kind(types, definitions, ty) == MemberKind::Independent)
+                {
                     // A disjoint grant gives the callee a complete member.
                     // Its root type distinguishes moving that value from
                     // extracting one of its nested arrays.

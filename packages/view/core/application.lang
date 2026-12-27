@@ -4,6 +4,7 @@ import /wait as wait;
 import view/platform as p;
 import ./builder as b;
 import ./desktop as desktop;
+import ./protocol;
 import ./jobs as jobs;
 import ./subscription as sub;
 import ./timers as timers;
@@ -159,13 +160,14 @@ fn apply<S, M, R: jobs::Effect<M>>(app: &mut Application<S, M, R>, model: &mut S
 
 fn drive<B: p::Backend, S, M, R: jobs::Effect<M>>(backend: &B, @app: Application<S, M, R>,
     group: &mut TaskGroup, inbox: &mut jobs::Inbox<M>) -> Result<S, RunError> {
-    let ready = receive(backend);
-    if (ready.input.kind != 1 || ready.input.window != 0) { return Result::Err(RunError::Platform); }
-    let @now = ready.input.time_ms;
-    let @desk = desktop::desktop::<M>(clone(&app.title), app.theme, ready.input);
+    let ready = incoming(receive(backend));
+    match (ready.action) { Action::Ready => {}, _ => { return Result::Err(RunError::Platform); }, }
+    if (ready.raw.input.window != 0) { return Result::Err(RunError::Platform); }
+    let @now = ready.raw.input.time_ms;
+    let @desk = desktop::desktop::<M>(clone(&app.title), app.theme, ready.raw.input);
     let @timer = timers::clock::<M>();
     let @model = app.boot();
-    match (app.observer(&model, &ready)) {
+    match (app.observer(&model, &ready.raw)) {
         Option::Some(m) => apply(&mut app, &mut model, move m, &mut *group, &mut *inbox, &mut timer, now)?,
         _ => refresh(&mut timer, now, app.subscribe(&model), &mut *group, &mut *inbox)?,
     }
@@ -208,15 +210,19 @@ fn drive<B: p::Backend, S, M, R: jobs::Effect<M>>(backend: &B, @app: Application
                 },
             };
             prefer_worker = true;
-            if (event.input.kind == 14) { return Result::Err(RunError::Platform); }
-            let i = match (desktop::route(&desk, &mut event.input)) {
+            match (event.action) { Action::Error => { return Result::Err(RunError::Platform); }, _ => {}, }
+            let i = match (desktop::route(&desk, &mut event)) {
                 Option::Some(index) => index,
                 _ => { continue; },
             };
-            if (event.input.time_ms > now) { now = event.input.time_ms; }
-            if (event.input.kind == 13) {
-                if (event.input.key == 0) {
-                    match (app.close(&model, event.input.window)) {
+            let input = event.raw.input;
+            if (input.time_ms > now) { now = input.time_ms; }
+            let (close, requested) = match (event.action) {
+                Action::Close(request) => (true, request), _ => (false, false),
+            };
+            if (close) {
+                if (requested) {
+                    match (app.close(&model, input.window)) {
                         Option::Some(m) => {
                             apply(&mut app, &mut model, move m, &mut *group, &mut *inbox, &mut timer, now)?;
                             rebuild = true;
@@ -225,20 +231,21 @@ fn drive<B: p::Backend, S, M, R: jobs::Effect<M>>(backend: &B, @app: Application
                         _ => {},
                     }
                 }
-                if (event.input.window == 0) {
+                if (input.window == 0) {
                     desktop::cancel(&mut desk);
                     return Result::Ok(move model);
                 }
                 desktop::dismiss(backend, &mut desk, i)?;
                 continue;
             }
-            if (event.input.kind == 1 || event.input.kind == 15) { rebuild = true; }
+            if (changes_theme(event.action)) { rebuild = true; }
             let messages = desktop::dispatch(backend, &mut desk, i, &event);
             for (m in move messages) {
                 apply(&mut app, &mut model, move m, &mut *group, &mut *inbox, &mut timer, now)?;
                 rebuild = true;
             }
-            if (event.input.kind == 12) {
+            let tick = match (event.action) { Action::Tick => true, _ => false, };
+            if (tick) {
                 while (true) {
                     let m = match (timers::due(&mut timer, now)) {
                         Option::Some(message) => move message,
@@ -248,7 +255,7 @@ fn drive<B: p::Backend, S, M, R: jobs::Effect<M>>(backend: &B, @app: Application
                     rebuild = true;
                 }
             }
-            match (app.observer(&model, &event)) {
+            match (app.observer(&model, &event.raw)) {
                 Option::Some(m) => {
                     apply(&mut app, &mut model, move m, &mut *group, &mut *inbox, &mut timer, now)?;
                     rebuild = true;

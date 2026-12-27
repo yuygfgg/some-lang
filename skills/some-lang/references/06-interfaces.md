@@ -301,7 +301,48 @@ a reference, its lender must still outlive each use of that reference.
 
 Suppose an operation must merge two objects of the same model. Two `&dyn Measured` references may point to an integer and a record, so they cannot be guaranteed to have the same concrete type. Here the repeated `T` in `fn merge<T>(x: &T, y: &T)` expresses the required same-type relationship.
 
-A dynamic view hides the receiver's concrete type. The first parameter of every operation must be `&T` or `&mut T`, and the hidden `T` cannot appear in the remaining parameters or the return type. Other type parameters must be determined. Write operations require `&mut dyn`. An existing view can be narrowed to a view containing only some operations, but the lost type guarantees cannot be recovered afterward.
+A dynamic view hides the receiver's concrete type. The first parameter of every operation must be `&T` or `&mut T`, and the hidden `T` cannot appear in the remaining parameters or the return type. Other type parameters must be determined. Write operations require `&mut dyn`. An existing view can be narrowed to a view containing only some operations.
+
+### Checking a Receiver Type
+
+Suppose a calibration step must adjust only the records that have a
+bias field. The array can still hold both integers and records.
+`dyn_mut::<Reading>` checks each receiver and returns an exclusive
+borrow of a matching record. The integer keeps its original value.
+
+```some-lang
+import /fmt as fmt;
+
+struct Reading { raw: i64; bias: i64; }
+interface<T> fn value(x: &T) -> i64;
+impl value(x: &Reading) { (*x).raw + (*x).bias }
+impl value(x: &i64) { *x }
+
+fn main() -> void {
+    let @items: Array<Box<dyn value>> = [
+        boxed(12), boxed(Reading { raw: 7, bias: 1 }),
+    ];
+    for (i in 0..len(&items[..])) {
+        match (dyn_mut::<Reading>(&mut *items[i])) {
+            Option::Some(r) => { (*r).bias += 2; },
+            Option::None => {},
+        }
+        @(fmt::println) { value(&*items[i]) };
+    }
+}
+```
+
+```output
+12
+10
+```
+
+Each box still owns its receiver. The exclusive borrow ends before
+`value` reads the updated record. Use `dyn_ref::<Reading>(&*items[i])`
+for a shared borrow. Both [checked projections](../../../std/prelude/builtins/README.md#dynamic-receivers)
+also accept an existing dynamic view with the required access.
+The check compares the full type, so two records with identical fields
+and different type names remain distinct.
 
 ## 6.5 Determining the Return Type from the Input Type
 

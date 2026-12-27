@@ -37,8 +37,17 @@ fn type_errors(entry: &str, sites: &[&str]) {
 fn selectors_require_the_right_builder_and_children_require_finished_views() {
     type_errors(
         "builders",
-        &["on_press", "style", "row(", "paint().width(", "Partial {"],
+        &["on_press", "style", "row(", "paint().width(", "custom("],
     );
+}
+
+#[test]
+fn state_determines_widget_props_and_event_types() {
+    type_errors(
+        "widget_types",
+        &[r#"custom("Meter", Meter { value: 0 }, ["#],
+    );
+    type_errors("wrong_event", &["|n: i64|"]);
 }
 
 #[test]
@@ -72,15 +81,22 @@ fn capture_error(entry: &str, expected: CapabilityCode, capture: &str) {
 }
 
 #[test]
-fn input_handlers_and_jobs_cannot_outlive_borrowed_locals() {
-    for entry in ["escape_input", "escape_job"] {
+fn views_and_jobs_cannot_outlive_borrowed_locals() {
+    for entry in [
+        "escape_input",
+        "escape_job",
+        "escape_props",
+        "escape_listener",
+    ] {
         capture_error(entry, CapabilityCode::SurvivingDependency, "&local");
     }
 }
 
 #[test]
-fn a_second_edit_cannot_consume_the_same_capture() {
-    capture_error("repeat_input", CapabilityCode::ConsumedCapture, "move data");
+fn repeated_events_cannot_consume_the_same_capture() {
+    for entry in ["repeat_input", "repeat_widget"] {
+        capture_error(entry, CapabilityCode::ConsumedCapture, "move data");
+    }
 }
 
 #[test]

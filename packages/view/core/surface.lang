@@ -7,11 +7,11 @@ import ./focus as traversal;
 import ./geometry as g;
 import ./tree as t;
 import ./widget as w;
+import ./control as control;
 import ./style as s;
 import ./scene as scene;
 import ./pages as pages;
 import ./actions as a;
-import ./regions as areas;
 import ./editor_page as page;
 
 export struct Surface {
@@ -24,7 +24,7 @@ export struct Surface {
     pending_focus: u64;
     focus_after: u64;
     capture: u64;
-    key_press: i32;
+    key_press: Option<w::Key>;
     swipe: Option<pages::Targets>;
     start_x: f64;
     start_y: f64;
@@ -41,7 +41,7 @@ export struct Surface {
 export fn surface(theme: s::Theme) -> Surface {
     Surface { tree: t::empty(), theme: theme, viewport: p::rect(0.0, 0.0, 0.0, 0.0),
         now: 0, status: scene::status(), entering_page: 0, pending_focus: 0, focus_after: 0,
-        capture: 0, key_press: 0, swipe: Option::None,
+        capture: 0, key_press: Option::None, swipe: Option::None,
         start_x: 0.0, start_y: 0.0, pointer: false, x: 0.0, y: 0.0, displayed: f::empty(),
         pending: f::empty(), submitted: 0, labels: g::empty(), dirty: 3 }
 }
@@ -65,9 +65,9 @@ export fn bounds(ui: &Surface, id: u64) -> p::Rect {
 export fn focus(ui: &mut Surface, id: u64, keyboard: bool) -> void {
     (*ui).entering_page = 0;
     if ((*ui).status.focus != id) {
-        if ((*ui).key_press != 0) {
-            (*ui).key_press = 0;
-            (*ui).status.pressed = 0;
+        match ((*ui).key_press) {
+            Option::Some(_) => { (*ui).key_press = Option::None; (*ui).status.pressed = 0; },
+            _ => {},
         }
         match (index(&*ui, (*ui).status.focus)) {
             Option::Some(i) => {
@@ -94,7 +94,7 @@ export fn focus(ui: &mut Surface, id: u64, keyboard: bool) -> void {
 export fn focusable(node: &t::Node) -> bool {
     match ((*node).kind) {
         b::Kind::Field => scene::enabled(node),
-        b::Kind::Editor => true,
+        b::Kind::Editor(_) => true,
         b::Kind::Button => scene::enabled(node),
         b::Kind::Custom => (*node).spec.hit,
         _ => false,
@@ -150,29 +150,18 @@ export fn next_focus(ui: &mut Surface, reverse: bool) -> void {
     focus(move ui, selected, true);
 }
 
-fn react(widgets: &mut [Box<dyn w::Widget>], slot: usize, nodes: &[t::Node], i: usize,
-    event: &w::Interaction) -> w::Reply {
-    w::interact(&mut *widgets[slot], event, &nodes[i].data[..])
-}
-
-export fn notify(ui: &mut Surface, i: usize, phase: w::Phase, input: p::Input, inside: bool) -> Option<w::Signal> {
+export fn notify(ui: &mut Surface, i: usize, phase: w::Phase, input: w::WidgetInput, inside: bool,
+    region: Option<i64>, output: &mut dyn a::receive) -> void {
     let node = &(*ui).tree.nodes[i];
     let id = (*node).id;
-    let slot = match ((*node).state.widget) {
+    let slot = match ((*node).widget) {
         Option::Some(j) => j,
-        _ => { return Option::None; },
+        _ => { return; },
     };
-    let region = if (inside && input.kind >= 3 && input.kind <= 5) {
-        let (_, key) = areas::hit(&(*ui).displayed.groups[..], id, input.x, input.y);
-        key
-    } else if (input.kind == 17) {
-        let (_, key) = areas::resolve(&(*ui).displayed.groups[..], input.target);
-        key
-    } else { Option::None };
     let event = w::Interaction { phase: phase, bounds: bounds(&*ui, id), input: input, inside: inside,
         region: region, displayed_range: f::displayed_range(&(*ui).displayed, id),
         focused: (*ui).status.focus == id, reduced_motion: (*node).theme.reduced_motion };
-    let reply = react(&mut (*ui).tree.widgets[..], slot, &(*ui).tree.nodes[..], i, &event);
+    let reply = control::notify(&mut (*ui).tree.widgets[slot], &event, move output, (*node).action);
     let captured = match (reply.capture) {
         w::Capture::None => false,
         w::Capture::Click => true,
@@ -196,7 +185,13 @@ export fn notify(ui: &mut Surface, i: usize, phase: w::Phase, input: p::Input, i
         Option::Some(due) => { (*ui).tree.nodes[i].state.deadline = Option::Some(due); },
         _ => {},
     }
-    move reply.signal
+}
+
+// Lifecycle notifications can request local changes. They never invoke a
+// message handler, even when a control returns an event.
+fn lifecycle(ui: &mut Surface, i: usize, phase: w::Phase, input: w::WidgetInput) -> void {
+    let @ignore = a::Ignore {};
+    notify(move ui, i, phase, input, false, Option::None, &mut ignore);
 }
 
 export fn cancel(ui: &mut Surface) -> void {
@@ -209,13 +204,13 @@ export fn cancel(ui: &mut Surface) -> void {
                 },
                 _ => {},
             }
-            let _ = notify(&mut *ui, i, w::Phase::Cancel, p::input(11), false);
+            lifecycle(&mut *ui, i, w::Phase::Cancel, w::widget_input());
         },
         _ => {},
     }
     (*ui).capture = 0;
     (*ui).swipe = Option::None;
-    (*ui).key_press = 0;
+    (*ui).key_press = Option::None;
     (*ui).status.pressed = 0;
     invalidate(move ui, 1);
 }
@@ -250,9 +245,9 @@ export fn rebuild<M>(ui: &mut Surface, view: b::View<M>) -> Result<Array<a::Bind
         match ((*ui).tree.nodes[i].kind) {
             b::Kind::Custom => {
                 let phase = if ((*ui).tree.nodes[i].fresh) { w::Phase::Mount } else { w::Phase::Refresh };
-                let @input = p::input(0);
+                let @input = w::widget_input();
                 input.time_ms = now;
-                let _ = notify(&mut *ui, i, phase, input, false);
+                lifecycle(&mut *ui, i, phase, input);
             },
             _ => {},
         }
@@ -400,7 +395,7 @@ export fn submit<B: p::Display>(backend: &B, ui: &mut Surface) -> Result<void, t
     };
     out.frame = number;
     if (!p::submit(backend, &out)) { return Result::Err(t::RunError::Platform); }
-    if (len(&(*ui).tree.ranges[..]) != 0) {
+    if ((*ui).tree.has_ranges) {
         f::record_ranges(&mut (*ui).pending, &out.nodes[..]);
     }
     (*ui).submitted = number;

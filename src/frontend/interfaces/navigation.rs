@@ -66,7 +66,7 @@ impl Navigation {
                 _ => continue,
             };
             if let [target] = path.segments.as_slice() {
-                if !modules.contains_key(target.name.as_str()) && !frames::reserved(&target.name) {
+                if !modules.contains_key(target.name.as_str()) && !reserved(&target.name) {
                     continue;
                 }
                 selections.names.insert(path.span, target.name_span);

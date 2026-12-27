@@ -3,86 +3,81 @@ import /math as math;
 import view/controls/scrollbar as c;
 import view/platform as p;
 
-fn change(signal: Signal) -> f64 {
-    match (move signal) { Signal::Scroll(y) => y, _ => abort(), }
+fn bar(total: f64, offset: f64) -> Custom<c::Scrollbar, f64> {
+    c::scrollbar(total, offset, 25.0).on_event(|y| y)
 }
 
-fn bar(total: f64, offset: f64) -> View<f64> {
-    c::scrollbar(total, offset, 25.0).on_action(change).into_view()
-}
-
-fn send(w: &mut dyn Widget, data: &[i64], phase: Phase, input: p::Input) -> Reply {
+fn event(w: &mut Instance<c::Scrollbar>, phase: Phase, y: f64) -> Reply<f64> {
+    let @input = widget_input();
+    input.y = y;
     let interaction = Interaction { phase: phase, input: input, bounds: p::rect(30.0, 10.0, 16.0, 200.0),
         region: Option::None, displayed_range: p::no_range(), inside: true, focused: true, reduced_motion: false };
-    interact(w, &interaction, data)
+    interact(&mut (*w).state, &(*w).props, &interaction)
 }
 
-fn event(w: &mut dyn Widget, data: &[i64], phase: Phase, y: f64, key: i32) -> Reply {
-    let @input = p::input(0);
-    input.y = y;
-    input.key = key;
-    send(w, data, phase, input)
+fn invoke(w: &mut Instance<c::Scrollbar>, action: ValueAction) -> Reply<f64> {
+    event(w, Phase::Value(action), 0.0)
 }
 
-fn invoke(w: &mut dyn Widget, data: &[i64], action: i32, value: f64) -> Reply {
-    let @input = p::input(17);
-    input.key = action;
-    input.x = value;
-    send(w, data, Phase::Key, input)
+fn silent(reply: Reply<f64>) -> void {
+    match (reply.event) { Option::None => {}, _ => abort(), }
 }
 
-fn check(reply: Reply, expected: f64) -> void {
-    match (move reply.signal) {
-        Option::Some(Signal::Scroll(y)) => {
-            if (y < expected - 0.001 || y > expected + 0.001) { abort(); }
-        },
-        Option::None => { if (expected >= 0.0) { abort(); } },
-        _ => abort(),
-    }
+fn expect_offset(reply: Reply<f64>, expected: f64) -> void {
+    let y = match (reply.event) { Option::Some(y) => y, _ => abort(), };
+    if (!(math::abs(y - expected) <= 0.001)) { abort(); }
+}
+
+fn exercise(w: &mut Instance<c::Scrollbar>) -> void {
+    let down = event(w, Phase::Down, 100.0);
+    match (down.effects.capture) { Capture::Drag => {}, _ => abort(), }
+    if (!down.effects.focus) { abort(); }
+    silent(move down);
+    // The pointer grabbed the thumb ten units from its top.
+    expect_offset(event(w, Phase::Move, 140.0), 600.0);
+    let original = (*w).props;
+    let updated = bar(1000.0, 600.0);
+    (*w).props = updated.widget.props;
+    silent(event(w, Phase::Refresh, 0.0));
+    expect_offset(event(w, Phase::Up, 240.0), 800.0);
+    (*w).props = original;
+    silent(event(w, Phase::Refresh, 0.0));
+    silent(event(w, Phase::Move, 100.0));
+    expect_offset(event(w, Phase::Down, 20.0), 0.0);
+    silent(event(w, Phase::Cancel, 0.0));
+    silent(event(w, Phase::Up, 200.0));
+    expect_offset(event(w, Phase::Key(Key::Up), 0.0), 375.0);
+    expect_offset(event(w, Phase::Key(Key::Down), 0.0), 425.0);
+    expect_offset(event(w, Phase::Key(Key::Home), 0.0), 0.0);
+    expect_offset(event(w, Phase::Key(Key::End), 0.0), 800.0);
+    expect_offset(invoke(w, ValueAction::Set(125.5)), 125.5);
+    expect_offset(invoke(w, ValueAction::Set(900.0)), 800.0);
+    silent(invoke(w, ValueAction::Set(math::infinity())));
+    expect_offset(invoke(w, ValueAction::Increment), 425.0);
+    expect_offset(invoke(w, ValueAction::Decrement), 375.0);
+    let fractional = c::scrollbar::<f64>(1000.5, 10.75, 0.125);
+    (*w).props = fractional.widget.props;
+    expect_offset(event(w, Phase::Key(Key::Down), 0.0), 10.875);
+    expect_offset(event(w, Phase::Key(Key::End), 0.0), 800.5);
+    let short = bar(100.0, 0.0);
+    (*w).props = short.widget.props;
+    silent(invoke(w, ValueAction::Set(25.0)));
+    let ignored = event(w, Phase::Down, 25.0);
+    match (ignored.effects.capture) { Capture::None => {}, _ => abort(), }
+    if (ignored.effects.focus) { abort(); }
 }
 
 fn main() -> void {
-    let @v = bar(1000.0, 400.0);
-    if (v.root.role != 5) { abort(); }
-    let @read = match (move v.root.range) { Option::Some(read) => move read, _ => abort(), };
-    let data = &v.root.data[..];
+    let @control = bar(1000.0, 400.0);
+    let read = match (&mut control.widget.range) { Option::Some(f) => move f, _ => abort(), };
     let @d = Drawing { bounds: p::rect(30.0, 10.0, 16.0, 200.0), clip: p::rect(30.0, 10.0, 16.0, 20.0),
         paint: paint(), theme: dark_theme(), hovered: false, focused: true, pressed: false };
-    let r = read(&d, data);
+    let r = (*read)(&d, &control.widget.props);
     if (r.minimum != 0.0 || r.maximum != 800.0 || r.current != 400.0 || r.step != 25.0) { abort(); }
     d.bounds.h = 950.0;
-    let resized = read(&d, data);
+    let resized = (*read)(&d, &control.widget.props);
     if (resized.maximum != 50.0 || resized.current != 50.0) { abort(); }
-    match (move v.root.widget) {
-        Option::Some(@w) => {
-            let down = event(&mut *w, data, Phase::Down, 100.0, 0);
-            match (down.capture) { Capture::Drag => {}, _ => abort(), }
-            if (!down.focus) { abort(); }
-            check(move down, -1.0);
-            // The pointer grabbed the thumb ten units from its top.
-            check(event(&mut *w, data, Phase::Move, 140.0, 0), 600.0);
-            let updated = bar(1000.0, 600.0);
-            check(event(&mut *w, &updated.root.data[..], Phase::Refresh, 0.0, 0), -1.0);
-            check(event(&mut *w, &updated.root.data[..], Phase::Up, 240.0, 0), 800.0);
-            check(event(&mut *w, data, Phase::Move, 100.0, 0), -1.0);
-            check(event(&mut *w, data, Phase::Down, 20.0, 0), 0.0);
-            check(event(&mut *w, data, Phase::Cancel, 0.0, 0), -1.0);
-            check(event(&mut *w, data, Phase::Up, 200.0, 0), -1.0);
-            check(event(&mut *w, data, Phase::Key, 0.0, 7), 375.0);
-            check(event(&mut *w, data, Phase::Key, 0.0, 8), 425.0);
-            check(event(&mut *w, data, Phase::Key, 0.0, 9), 0.0);
-            check(event(&mut *w, data, Phase::Key, 0.0, 10), 800.0);
-            check(invoke(&mut *w, data, 2, 125.5), 125.5);
-            check(invoke(&mut *w, data, 2, 900.0), 800.0);
-            check(invoke(&mut *w, data, 2, math::infinity()), -1.0);
-            check(invoke(&mut *w, data, 3, 0.0), 425.0);
-            check(invoke(&mut *w, data, 4, 0.0), 375.0);
-            let short = bar(100.0, 0.0);
-            check(invoke(&mut *w, &short.root.data[..], 2, 25.0), -1.0);
-            let ignored = event(&mut *w, &short.root.data[..], Phase::Down, 25.0, 0);
-            match (ignored.capture) { Capture::None => {}, _ => abort(), }
-            if (ignored.focus) { abort(); }
-        },
-        _ => abort(),
-    }
+    exercise(&mut control.widget);
+    let v = (move control).into_view();
+    if (v.root.role != Role::Slider) { abort(); }
 }

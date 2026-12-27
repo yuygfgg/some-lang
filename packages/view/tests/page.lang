@@ -4,6 +4,7 @@ import /unwrap;
 import ../core/editor_page as page;
 import ../core/document as doc;
 import ../core/editor_motion as motion;
+import ../core/protocol as protocol;
 import view/platform as p;
 import view/headless as h;
 
@@ -29,7 +30,8 @@ fn fresh(b: &h::Headless, text: &[u8], width: f64, height: f64) -> page::Page {
 fn send(b: &h::Headless, v: page::Page, e: p::Event) -> page::Page {
     let r = v.area;
     let @items = [move v];
-    let _ = motion::edit(b, &mut items[..], 0, 16, &e);
+    let event = protocol::incoming(move e);
+    let _ = motion::edit(b, &mut items[..], 0, 16, &event);
     layout(b, remove(&mut items, 0), r.w, r.h)
 }
 
@@ -125,7 +127,8 @@ fn burst(b: &h::Headless) -> void {
     third.input.start = 1;
     third.input.length = 1;
     for (e in [move first, move second, move third]) {
-        if (!motion::edit(b, &mut items[..], 0, 16, &e)) { abort(); }
+        let event = protocol::incoming(move e);
+        if (!motion::edit(b, &mut items[..], 0, 16, &event)) { abort(); }
     }
     let v = layout(b, remove(&mut items, 0), 100.0, 80.0);
     text(&v, "a?c12!\nxyz");
@@ -139,17 +142,19 @@ fn unwrapped(b: &h::Headless) -> void {
     let @items = [measure(b, page::page(move buffer), 100.0, 80.0, 0)];
     let @proposed = p::event(10);
     proposed.bytes = bytes::copy("a long preedit that must scroll");
-    let _ = motion::edit(b, &mut items[..], 0, 0, &proposed);
+    let preedit = protocol::incoming(move proposed);
+    let _ = motion::edit(b, &mut items[..], 0, 0, &preedit);
     let long = measure(b, remove(&mut items, 0), 100.0, 80.0, 0);
     if (long.x == 0.0 || long.widest < 100.0) { abort(); }
     push(&mut items, move long);
-    let cancel = p::event(10);
+    let cancel = protocol::incoming(p::event(10));
     let _ = motion::edit(b, &mut items[..], 0, 0, &cancel);
     let short = measure(b, remove(&mut items, 0), 100.0, 80.0, 0);
     if (short.x != 0.0 || short.widest > 100.0) { abort(); }
     push(&mut items, move short);
     for (e in [h::commit("new"), h::key(7, 2, 0), h::key(7, 12, 0), h::key(7, 17, 0)]) {
-        if (motion::edit(b, &mut items[..], 0, 32, &e)) { abort(); }
+        let event = protocol::incoming(move e);
+        if (motion::edit(b, &mut items[..], 0, 32, &event)) { abort(); }
     }
     text(&items[0], "ab");
 }
@@ -183,7 +188,8 @@ fn hit_composition(b: &h::Headless) -> void {
         // The platform can cancel or commit the composition before it
         // delivers the click on the displayed end of the joined paragraph.
         let finish = if (commit) { h::commit("new") } else { p::event(10) };
-        let _ = motion::edit(b, &mut items[..], 0, 16, &finish);
+        let event = protocol::incoming(move finish);
+        let _ = motion::edit(b, &mut items[..], 0, 16, &event);
         let result = send(b, remove(&mut items, 0), move click);
         if (commit) { expect(&result, 5, 5); } else { expect(&result, 7, 7); }
     }

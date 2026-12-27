@@ -9,8 +9,9 @@ fn main() -> void {
     let p1 = primary(&t, ButtonStatus::Active);
     if (p1.fill != 0xff876540 || merge(p1, paint().background(0)).fill != 0) { abort(); }
     let @b = button_state();
-    let e = Interaction { phase: Phase::Down, input: p::input(4), bounds: p::rect(0.0, 0.0, 10.0, 10.0),
+    let e = Interaction { phase: Phase::Down, input: widget_input(), bounds: p::rect(0.0, 0.0, 10.0, 10.0),
         focused: false, inside: true, region: Option::None, displayed_range: p::no_range(), reduced_motion: false };
-    let reply = interact(&mut *b, &e, &[]);
-    match (reply.capture) { Capture::Click => {}, _ => abort(), }
+    let props = ();
+    let reply = interact(&mut b, &props, &e);
+    match (reply.effects.capture) { Capture::Click => {}, _ => abort(), }
 }

@@ -14,6 +14,7 @@ mod literals;
 mod navigation;
 mod operators;
 pub(crate) mod proofs;
+mod receivers;
 pub(crate) mod registry;
 mod selectors;
 mod specializations;
@@ -29,6 +30,18 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 type Outcome<T> = Result<T, Diagnostic>;
 pub(crate) const INSTANCE_LIMIT: usize = 1024;
+
+pub(crate) fn reserved(name: &str) -> bool {
+    crate::types::prelude::source_declarations()
+        .items
+        .iter()
+        .any(|i| match &i.kind {
+            ItemKind::Interface(i) => i.function.name == name,
+            ItemKind::InterfaceAlias(a) => a.name == name,
+            ItemKind::Marker(m) => m.name == name,
+            _ => false,
+        })
+}
 
 fn error(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(DiagnosticCode::Type(TypeCode::Mismatch), message, span)
@@ -172,11 +185,12 @@ pub(crate) fn elaborate(
         prelude
             .items
             .iter()
-            .filter(|i| {
-                matches!(
-                    i.kind,
-                    ItemKind::Interface(_) | ItemKind::InterfaceAlias(_) | ItemKind::Marker(_)
-                )
+            .filter(|i| match &i.kind {
+                // The compiler projects a receiver by matching its tag.
+                // A program cannot supply implementations for these operations.
+                ItemKind::Interface(op) => dynamic::projection_mode(&op.function.name).is_none(),
+                ItemKind::InterfaceAlias(_) | ItemKind::Marker(_) => true,
+                _ => false,
             })
             .cloned(),
     );
@@ -207,9 +221,10 @@ pub(crate) fn elaborate(
         registry,
     };
     let mut out = Vec::new();
-    for item in crate::types::prelude::source_declarations()
+    for item in prelude
         .items
         .iter()
+        .filter(|i| !matches!(i.kind, ItemKind::Interface(_)))
         .chain(&file.items)
     {
         match &item.kind {
@@ -315,10 +330,15 @@ pub(crate) fn elaborate(
             }
         }
         for item in &mut views {
-            if let ItemKind::Fn(f) = &mut item.kind {
-                this.function(f, Bindings::new(), false)
-                    .map_err(|e| vec![e])?;
+            // Pattern inference uses the source receiver types above. Lower
+            // the emitted payloads like ordinary fields, including hidden
+            // arguments and layouts that own a specialized destructor.
+            match &mut item.kind {
+                ItemKind::Fn(f) => this.function(f, Bindings::new(), false),
+                ItemKind::Enum(_) => this.aggregate(item, None),
+                _ => Ok(()),
             }
+            .map_err(|e| vec![e])?;
         }
         if this.pending.is_empty() && this.layouts.pending.is_empty() {
             if let Some(plan) = proof.as_deref_mut().filter(|_| !resolving_proof) {

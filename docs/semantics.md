@@ -627,6 +627,20 @@ Only the marker guarantees of the declared interface survive erasure.
 Both backends use the same generated dispatch code. The representation
 is private to the compiled program and has no public C ABI.
 
+The checked projections `dyn_ref::<T>` and `dyn_mut::<T>` evaluate
+their argument once. Each operation compares the active receiver type
+with `T` after substitution. Matching uses nominal identities and all
+type arguments. A request for a type absent from the interface's
+receiver set is valid and returns `None`.
+
+On a match, the operation returns `Some` with a shared or exclusive
+reborrow of the active receiver. A shared view cannot grant an exclusive
+reborrow. A projected reference keeps the original lender live. Writing
+a field through a mutable projection updates the receiver's loan state.
+The owner retains responsibility for cleanup. A mismatch leaves the
+receiver unchanged and returns no borrow. Neither operation exposes a tag
+or adds the target type to the set of erased receivers.
+
 ### 4.5 Required Precision
 
 Conservative control-flow analysis must retain the following structural facts:
@@ -648,6 +662,19 @@ An unconditional update to a known exclusive location replaces that location's
 old abstract state. Restrictions on surviving values elsewhere remain in force.
 An update to an unknown element retains restrictions that may remain elsewhere
 in the family.
+
+An exclusive element reference fixes one position even when the index is
+unknown. A move through this reference can leave a field vacant. The same
+reference must restore the same field on every return path. Access to a
+separate field does not restore the vacancy. The reference cannot move or
+lend the incomplete record before the repair.
+
+For a moved value that contains references, the checker follows record,
+tuple and enum fields to their possible lenders. The destination retains
+those loans. If the index is unknown, other elements can still hold loans
+at the same field path. The array retains those possibilities too.
+Sibling fields keep their own loans. A move that requires an unavailable
+field layout or an unresolved completion obligation remains invalid.
 
 A variant-conditioned guarantee describes the state at that return. Later
 operations update or invalidate the guarantee as they change that state.

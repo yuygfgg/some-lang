@@ -949,6 +949,17 @@ impl ValueMap {
         // receiving summary excludes a payload only if every index does.
         let mut inactive = BTreeMap::new();
         for (&source, &destination) in &self.slots {
+            // A named function has no captures to map. Its parameter can
+            // still reserve positions for other implementations.
+            if receiving.positional_captures(destination) {
+                super::transfer::mark_unused_captures(
+                    shape,
+                    source,
+                    receiving,
+                    destination,
+                    &mut must,
+                );
+            }
             // A concrete empty array has no member slots. Its receiving
             // layout can have summaries that need the empty guarantee.
             if component.must.contains(&MustFact::EmptyArray(source))
@@ -2671,7 +2682,9 @@ pub(super) fn enter_environment_call(
     // Only the hidden environment loan and its ancestors authorize this
     // call. Calling through &mut f must not conflict with its own parent.
     for (_, base) in caller_state.iter() {
-        let Some(may) = base.may() else { continue };
+        let BaseState::Reachable { may, must } = base else {
+            continue;
+        };
         let mut grants = environment_holder
             .map(|holder| super::transfer::loans_held_by(may, holder))
             .unwrap_or_default();
@@ -2682,6 +2695,8 @@ pub(super) fn enter_environment_call(
             };
             if !grants.contains(&loan)
                 && may.contains(&MayFact::live_loan(loan))
+                && !environment_holder
+                    .is_some_and(|h| super::transfer::separate_from(may, must, h, loan))
                 && (caller_shape.is_in_storage_subtree(callable_slot, target)
                     || caller_shape.is_in_storage_subtree(target, callable_slot))
             {
@@ -2732,7 +2747,7 @@ pub(super) fn enter_environment_call(
             && callee
                 .shape
                 .field_value_type(slot)
-                .is_some_and(|ty| callee.shape.independent_types.contains(&ty))
+                .is_some_and(|ty| callee.shape.independent_type(ty))
     };
     let values = ValueMap::between(
         caller_shape,
@@ -4066,7 +4081,13 @@ pub fn apply_exit_labeled(
                     if ended.contains(lender) {
                         may.remove(&MayFact::parent(*child, *lender));
                     }
-                    if parent != *child && !ended.contains(&parent) {
+                    // The callee can return an element reborrow through a
+                    // slice. An existing chain already suspends that slice.
+                    // Adding it as a second parent would hide which grant
+                    // can delegate disjoint fields of the selected element.
+                    if !ended.contains(&parent)
+                        && !super::transfer::unique_grants(may, *child).any(|id| id == parent)
+                    {
                         may.insert(MayFact::parent(*child, parent));
                     }
                 }
@@ -4498,6 +4519,7 @@ fn transport_exclusive_target_fields(
                                 }
                             }
                             FamilyMemberKey::Dynamic(_)
+                            | FamilyMemberKey::Borrowed(..)
                             | FamilyMemberKey::Relative(..)
                             | FamilyMemberKey::Unknown => {
                                 moved_children.extend(

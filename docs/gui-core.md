@@ -213,8 +213,8 @@ Restore focus to a valid target if the outgoing page held focus.
 ## Scheduling updates
 
 The [widget protocol](../packages/view/widget.md) accepts an
-`Interaction` and returns a `Reply`. A reply can request focus, capture,
-redraw or a deadline. Its optional signal goes through the current message
+`Interaction` and returns a `Reply<E>`. The effects can request focus, capture,
+redraw or a deadline. The optional event goes through the current message
 binding. Application code uses [commands and subscriptions](gui-design.md#messages-and-background-work).
 The UI task combines deadline requests across active nodes.
 
@@ -283,20 +283,21 @@ A burst of edits can produce one replacement for the next frame.
 
 Compose existing views when the component needs no local interaction
 state. A [canvas](../packages/view/builders.md#canvas) records passive
-drawing. A [custom control](../packages/view/widget.md) owns a
-`Box<dyn Widget>` for retained state. Both an ordinary container and a
+drawing. A [custom control](../packages/view/widget.md) declares a state type
+that determines its props and events. The [builder](../packages/view/core/builder.lang)
+keeps all three types until `.into_view()`. Both an ordinary container and a
 stateful control can use a [layout rule](../packages/view/custom_layout.md).
 The rule assigns local child rectangles. The core handles text measurement,
 clipping, focus traversal and placement in the window.
 
 | Operation | Caller supplies | Result |
 | --- | --- | --- |
-| Build | A stable type tag, initial state, data, label and size | A typed builder with an optional signal handler |
-| Mount or refresh | New input data and a phase | Local state with an optional intrinsic size, deadline or repaint request |
+| Build | Initial state, owned props, label and size | A typed builder with an optional event handler |
+| Mount or refresh | Current props and a phase | Local state with an optional intrinsic size, deadline or repaint request |
 | Layout | Available content area and measured children | Content size and child rectangles |
-| Prepare | Bounds, clip and current data | Keyed hit regions, optional button names and popup anchors |
-| Interact | Input, displayed bounds, local region key, focus and containment | Capture, focus, size, redraw, deadline and an optional signal |
-| Draw | Resolved paint, theme, bounds, clip and local data | Ordered platform commands |
+| Prepare | Bounds, clip and current props | Keyed hit regions, optional button names and popup anchors |
+| Interact | Input, displayed bounds, local region key, focus and containment | Capture, focus, size, redraw, deadline and an optional event |
+| Draw | Resolved paint, theme, bounds, clip and current props | Ordered platform commands |
 
 The [button](../packages/view/core/widget.lang) and
 [draggable palette](../packages/view/controls/palette.lang) use this
@@ -304,13 +305,13 @@ protocol. The palette registers one [region](../packages/view/widget.md#hit-regi
 per visible tile. Each region has a stable key and an accessible button
 name. Input uses the key from the displayed frame. A pending reorder
 cannot redirect the press to another color. Releasing a dragged tile on
-another tile sends one reorder signal with both IDs. Cancellation clears
+another tile sends one reorder event with both IDs. Cancellation clears
 the preview. Shift and an arrow key can request the same operation.
 
 - Use `Capture::Click` when an ancestor carousel can cancel the press
   to start a swipe. Use `Capture::Drag` for a tile or timeline that owns
   the drag. See the [nested gesture test](../packages/view/tests/gestures.lang).
-- Set `Reply.size` to change the intrinsic content size without an
+- Set `reply.effects.size` to change the intrinsic content size without an
   application message. The parent still constrains the result.
 - Use `.anchor_region(key)` to keep an overlay attached to a part of the
   control. The [region test](../packages/view/tests/regions.lang) checks
@@ -395,11 +396,18 @@ fn main() -> void {
 9
 ```
 
-This example omits rendering, hit testing and binding renewal. Putting a
-move-only message inside an erased widget and taking it through a dynamic
-index can still require a more precise borrow than the checker can prove.
-Keeping the message beside the widget lets the action use the ordinary
-array access rules.
+The [runtime adapter](../packages/view/core/control.lang) erases one
+`Instance<S>` at conversion. On rebuild, the new instance checks the
+previous type with `dyn_ref`. After validation, `dyn_mut` lets the new
+instance take the prior state. The old instance drops the unused initial
+state. The new props, region callback and range callback stay together.
+
+The [action table](../packages/view/core/actions.lang) borrows each event
+for one dispatch. The matching binding takes the payload and calls its
+typed listener. A mapped subtree owns one converter for all its bindings.
+The desktop collects the resulting messages before the application updates
+the model. The [widget test](../packages/view/tests/widget.lang) checks
+state reuse, replacement, binding renewal and events with owned payloads.
 
 ## Layout and input share geometry
 

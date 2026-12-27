@@ -9,6 +9,7 @@ import ./layout as l;
 import ./style as s;
 import ./actions as a;
 import ./widget as w;
+import ./control as control;
 import ./editor_page as page;
 
 // A parent handle survives sibling reordering. Zero is the window.
@@ -32,7 +33,6 @@ export struct Editor {
 }
 
 export struct State {
-    widget: Option<usize>;
     size: Option<l::Size>;
     scroll_x: f64;
     scroll_y: f64;
@@ -59,17 +59,14 @@ export struct Node {
     opacity: f64;
     backdrops: Array<fx::Effect>;
     filters: Array<fx::Effect>;
-    role: i32;
+    role: w::Role;
     checked: bool;
-    resource: u64;
     action: Option<usize>;
     painter: Option<usize>;
-    range: Option<usize>;
-    regions: Option<usize>;
+    widget: Option<usize>;
     anchor_region: Option<i64>;
     label: Array<u8>;
     value: Array<u8>;
-    data: Array<i64>;
     state: State;
     fresh: bool;
     focus_ticket: Option<i64>;
@@ -78,27 +75,25 @@ export struct Node {
     offset: Option<f64>;
 }
 
-export fn scroll_signal(n: &Node) -> w::Signal {
-    match ((*n).spec.flow) {
-        l::Flow::Scroll => w::Signal::Scroll((*n).state.scroll_y),
-        _ => w::Signal::ScrollXY((*n).state.scroll_x, (*n).state.scroll_y),
-    }
+export fn scroll_offset(n: &Node) -> a::Offset {
+    let x = match ((*n).spec.flow) { l::Flow::Scroll => 0.0, _ => (*n).state.scroll_x, };
+    a::Offset { x: x, y: (*n).state.scroll_y }
 }
 
 export struct Tree {
     nodes: Array<Node>;
-    widgets: Array<Box<dyn w::Widget>>;
+    widgets: Array<control::Control>;
     pages: Array<page::Page>;
     painters: Array<fn(&w::Drawing, &mut p::Scene) -> void>;
     layouts: Array<fn(&l::Space, &mut [l::Child]) -> l::Size>;
-    ranges: Array<fn(&w::Drawing, &[i64]) -> p::ValueRange>;
-    regions: Array<fn(p::Rect, p::Rect, &[i64]) -> Array<w::Region>>;
+    has_ranges: bool;
+    has_regions: bool;
     next_id: u64;
 }
 
 export fn empty() -> Tree {
     Tree { nodes: array(), widgets: array(), pages: array(), layouts: array(), painters: array(),
-        ranges: array(), regions: array(), next_id: 1 }
+        has_ranges: false, has_regions: false, next_id: 1 }
 }
 
 export fn find(nodes: &[Node], handle: u64) -> Option<usize> {
@@ -110,24 +105,35 @@ export fn find(nodes: &[Node], handle: u64) -> Option<usize> {
     Option::None
 }
 
-fn tag(kind: b::Kind) -> i32 {
-    match (kind) {
-        b::Kind::Label => 1, b::Kind::Row => 2, b::Kind::Column => 3,
-        b::Kind::Fragment => 4, b::Kind::Stack => 5, b::Kind::Container => 6,
-        b::Kind::Scroll => 7, b::Kind::Button => 8, b::Kind::Field => 9,
-        b::Kind::Image => 10, b::Kind::Video => 11, b::Kind::Custom => 12,
-        b::Kind::Carousel => 13, b::Kind::Overlay => 14, b::Kind::Canvas => 15,
-        b::Kind::Editor => 16, b::Kind::Dialog => 17,
+fn accepts_widget(old: &Node, widgets: &[control::Control], d: &b::Description) -> bool {
+    let slot = match ((*old).widget) { Option::Some(i) => i, _ => { return false; }, };
+    match (&(*d).widget) {
+        Option::Some(next) => control::compatible(next, &widgets[slot]),
+        _ => false,
     }
 }
 
-fn compatible(old: &Node, d: &b::Description) -> bool {
-    if (tag((*old).kind) != tag((*d).kind)) { return false; }
-    match ((*d).kind) {
-        b::Kind::Button => (*old).role == (*d).role,
-        b::Kind::Custom => (*old).resource == (*d).resource,
-        b::Kind::Editor => (*old).resource == (*d).resource,
-        _ => true,
+fn compatible(old: &Node, widgets: &[control::Control], d: &b::Description) -> bool {
+    match (((*old).kind, (*d).kind)) {
+        (b::Kind::Custom, b::Kind::Custom) => accepts_widget(old, widgets, d),
+        (b::Kind::Button, b::Kind::Button) =>
+            (*old).role == (*d).role && accepts_widget(old, widgets, d),
+        (b::Kind::Editor(a), b::Kind::Editor(b)) => a == b,
+        (b::Kind::Label, b::Kind::Label) => true,
+        (b::Kind::Row, b::Kind::Row) => true,
+        (b::Kind::Column, b::Kind::Column) => true,
+        (b::Kind::Fragment, b::Kind::Fragment) => true,
+        (b::Kind::Stack, b::Kind::Stack) => true,
+        (b::Kind::Container, b::Kind::Container) => true,
+        (b::Kind::Scroll, b::Kind::Scroll) => true,
+        (b::Kind::Field, b::Kind::Field) => true,
+        (b::Kind::Image, b::Kind::Image) => true,
+        (b::Kind::Video(_), b::Kind::Video(_)) => true,
+        (b::Kind::Carousel(_), b::Kind::Carousel(_)) => true,
+        (b::Kind::Overlay, b::Kind::Overlay) => true,
+        (b::Kind::Canvas, b::Kind::Canvas) => true,
+        (b::Kind::Dialog, b::Kind::Dialog) => true,
+        _ => false,
     }
 }
 
@@ -173,9 +179,10 @@ fn plan(old: &Tree, items: &[b::Description]) -> Result<(Array<Match>, u64), Bui
         let identity = match (items[i].settings.key) {
             Option::Some(k) => Identity { parent: owner, keyed: true, key: k },
             Option::None => {
-                if (parent >= 0 && items[parent as usize].bound) {
+                if (parent >= 0) {
                     match (items[parent as usize].kind) {
-                        b::Kind::Carousel => { return Result::Err(BuildError::InvalidTree); },
+                        b::Kind::Carousel(b::CarouselProps { options: _, selected: Option::Some(_) }) =>
+                            { return Result::Err(BuildError::InvalidTree); },
                         _ => {},
                     }
                 }
@@ -192,7 +199,7 @@ fn plan(old: &Tree, items: &[b::Description]) -> Result<(Array<Match>, u64), Bui
         let @previous: Option<usize> = Option::None;
         match (c::map_get(&prior, identity)) {
             Option::Some(index) => {
-                if (compatible(&(*old).nodes[*index], &items[i])) {
+                if (compatible(&(*old).nodes[*index], &(*old).widgets[..], &items[i])) {
                     id = (*old).nodes[*index].id;
                     previous = Option::Some(*index);
                 }
@@ -234,14 +241,14 @@ fn paints(kind: b::Kind, rule: b::Rule, t: &s::Theme, overrides: s::Paint) -> Ar
         b::Rule::Default => match (kind) {
             b::Kind::Button => button_paints(t, s::primary, overrides),
             b::Kind::Field => field_paints(t, overrides),
-            b::Kind::Editor => field_paints(t, overrides),
+            b::Kind::Editor(_) => field_paints(t, overrides),
             _ => [overrides],
         },
     }
 }
 
-fn initial(widget: Option<usize>, cursor: usize) -> State {
-    State { widget: widget, size: Option::None, scroll_x: 0.0, scroll_y: 0.0, page: Option::None,
+fn initial(cursor: usize) -> State {
+    State { size: Option::None, scroll_x: 0.0, scroll_y: 0.0, page: Option::None,
         editor: Editor { value_frame: 0, cursor: cursor, anchor: cursor, preedit: array(), composition_cursor: 0, offset: 0.0 },
         deadline: Option::None, selected: 0, previous: 0, started: 0, period: 0,
         reverse: false, requested_reverse: false }
@@ -258,8 +265,6 @@ fn clamp_editor(editor: &mut Editor, bytes: &[u8]) -> void {
     (*editor).anchor = boundary(bytes, (*editor).anchor);
 }
 
-// Build callbacks borrow the current node during a pass. Only the mounted
-// widget itself transfers its state to the next build.
 fn register<T>(slots: &mut Array<T>, callback: Option<T>) -> Option<usize> {
     match (move callback) {
         Option::Some(f) => {
@@ -271,19 +276,17 @@ fn register<T>(slots: &mut Array<T>, callback: Option<T>) -> Option<usize> {
     }
 }
 
-fn mount(old: Tree, items: Array<b::Description>, matches: &[Match], theme: s::Theme, next: u64) -> Tree {
+fn mount(@old: Tree, items: Array<b::Description>, matches: &[Match], theme: s::Theme, next: u64) -> Tree {
     let @dest = array::<Option<usize>>();
     for (i in 0..len(&old.nodes[..])) { push(&mut dest, Option::None); }
-    let @widget_dest = array::<Option<usize>>();
-    for (i in 0..len(&old.widgets[..])) { push(&mut widget_dest, Option::None); }
     let @page_dest = array::<Option<usize>>();
     for (i in 0..len(&old.pages[..])) { push(&mut page_dest, Option::None); }
     let @pages = array::<page::Page>();
-    let @widgets = array::<Box<dyn w::Widget>>();
+    let @widgets = array::<control::Control>();
     let @painters = array::<fn(&w::Drawing, &mut p::Scene) -> void>();
     let @layouts = array::<fn(&l::Space, &mut [l::Child]) -> l::Size>();
-    let @ranges = array::<fn(&w::Drawing, &[i64]) -> p::ValueRange>();
-    let @regions = array::<fn(p::Rect, p::Rect, &[i64]) -> Array<w::Region>>();
+    let @has_ranges = false;
+    let @has_regions = false;
     let @nodes = array::<Node>();
     let @binding: usize = 0;
     for (d in move items) {
@@ -309,26 +312,28 @@ fn mount(old: Tree, items: Array<b::Description>, matches: &[Match], theme: s::T
         spec.end = m.end;
         let @action: Option<usize> = Option::None;
         if (d.bound) { action = Option::Some(binding); binding += 1; }
-        let @fresh = true;
-        let @slot: Option<usize> = Option::None;
-        match (m.prior) {
-            Option::Some(j) => {
-                fresh = false;
-                dest[j] = Option::Some(i);
+        let slot = register(&mut widgets, move d.widget);
+        match (slot) {
+            Option::Some(s) => {
+                has_ranges = has_ranges || widgets[s].has_range;
+                has_regions = has_regions || widgets[s].has_regions;
             },
-            Option::None => match (move d.widget) {
-                Option::Some(widget) => {
-                    slot = Option::Some(len(&widgets[..]));
-                    push(&mut widgets, move widget);
-                },
-                _ => {},
-            },
+            _ => {},
         }
+        let fresh = match (m.prior) {
+            Option::Some(j) => {
+                dest[j] = Option::Some(i);
+                match ((slot, old.nodes[j].widget)) {
+                    (Option::Some(s), Option::Some(k)) => control::transfer(&mut widgets[s], &mut old.widgets[k]),
+                    _ => {},
+                }
+                false
+            },
+            _ => true,
+        };
         let painter = register(&mut painters, move d.painter);
         spec.layout_slot = register(&mut layouts, move d.layout_rule);
-        let range = register(&mut ranges, move d.range);
-        let areas = register(&mut regions, move d.regions);
-        let @state = initial(slot, len(&d.value[..]));
+        let @state = initial(len(&d.value[..]));
         if (fresh) {
             match (move d.buffer) {
                 Option::Some(buffer) => {
@@ -365,24 +370,19 @@ fn mount(old: Tree, items: Array<b::Description>, matches: &[Match], theme: s::T
             id: m.id, identity: m.identity, kind: d.kind, spec: spec, theme: t,
             size: size, flags: d.settings.flags | weight | family, opacity: d.settings.opacity,
             backdrops: move d.settings.backdrops, filters: move d.settings.filters, role: d.role, checked: d.checked,
-            resource: d.resource, action: action, painter: painter, range: range, label: move d.label,
-            regions: areas, anchor_region: d.anchor_region,
-            value: move d.value, data: move d.data, paints: move styles,
+            action: action, painter: painter, widget: slot,
+            anchor_region: d.anchor_region, label: move d.label, value: move d.value,
+            paints: move styles,
             state: move state, fresh: fresh, offset_x: d.settings.offset_x, offset: d.settings.offset,
             focus_ticket: d.settings.focus, request_focus: requested,
         });
     }
-    // Transfer each old state exactly once. Widget storage stays separate
-    // from input data so a callback can borrow both without aliasing.
+    // Each old node has at most one destination in the new tree.
     let @j: usize = 0;
     for (prior in move old.nodes) {
         match (dest[j]) {
             Option::Some(i) => {
                 let @state = move prior.state;
-                match (state.widget) {
-                    Option::Some(index) => { widget_dest[index] = Option::Some(i); },
-                    _ => {},
-                }
                 match (state.page) {
                     Option::Some(index) => { page_dest[index] = Option::Some(i); },
                     _ => {},
@@ -408,17 +408,6 @@ fn mount(old: Tree, items: Array<b::Description>, matches: &[Match], theme: s::T
         j += 1;
     }
     j = 0;
-    for (widget in move old.widgets) {
-        match (widget_dest[j]) {
-            Option::Some(i) => {
-                nodes[i].state.widget = Option::Some(len(&widgets[..]));
-                push(&mut widgets, move widget);
-            },
-            Option::None => {},
-        }
-        j += 1;
-    }
-    j = 0;
     for (previous in move old.pages) {
         match (page_dest[j]) {
             Option::Some(i) => {
@@ -432,7 +421,7 @@ fn mount(old: Tree, items: Array<b::Description>, matches: &[Match], theme: s::T
         j += 1;
     }
     Tree { nodes: move nodes, widgets: move widgets, pages: move pages, layouts: move layouts,
-        painters: move painters, ranges: move ranges, regions: move regions, next_id: next }
+        painters: move painters, has_ranges: has_ranges, has_regions: has_regions, next_id: next }
 }
 
 export struct Plan<M> {

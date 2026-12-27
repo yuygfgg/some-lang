@@ -1,0 +1,11 @@
+import view;
+
+fn button_view_with_borrow() -> View<i64> {
+    let local = 42;
+    custom("Press", button_state(), ())
+        .on_event(|press| with (value = &local) *value).into_view()
+}
+
+fn main() -> void {
+    let item = button_view_with_borrow();
+}

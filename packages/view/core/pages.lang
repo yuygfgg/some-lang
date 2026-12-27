@@ -2,12 +2,16 @@ import ./builder as b;
 import ./tree as t;
 
 export fn is_carousel(kind: b::Kind) -> bool {
-    match (kind) { b::Kind::Carousel => true, _ => false, }
+    match (kind) { b::Kind::Carousel(_) => true, _ => false, }
 }
 
-fn interval(n: &t::Node) -> u64 { (*n).data[0] as u64 }
+fn props(n: &t::Node) -> b::CarouselProps {
+    match ((*n).kind) { b::Kind::Carousel(settings) => settings, _ => abort(), }
+}
+
+fn interval(n: &t::Node) -> u64 { props(n).options.interval as u64 }
 export fn duration(n: &t::Node) -> u64 {
-    if ((*n).theme.reduced_motion) { 0 } else { (*n).data[1] as u64 }
+    if ((*n).theme.reduced_motion) { 0 } else { props(n).options.duration as u64 }
 }
 
 fn locate(nodes: &[t::Node], i: usize, id: u64) -> usize {
@@ -37,10 +41,9 @@ fn schedule(nodes: &mut [t::Node], i: usize, now: u64) -> void {
 fn selected(nodes: &[t::Node], i: usize, active: usize) -> u64 {
     let end = nodes[i].spec.end;
     if (end == i + 1) { return 0; }
-    match (nodes[i].action) {
+    match (props(&nodes[i]).selected) {
         Option::None => { if (active < end) { return nodes[active].id; } },
-        Option::Some(_) => {
-            let key = nodes[i].data[2];
+        Option::Some(key) => {
             let @j = i + 1;
             while (j < end) {
                 if (nodes[j].identity.key == key) { return nodes[j].id; }
@@ -90,7 +93,7 @@ fn propose(nodes: &mut [t::Node], i: usize, candidate: usize, now: u64, reverse:
         return Change::Idle;
     }
     let next = nodes[candidate].id;
-    match (nodes[i].action) {
+    match (props(&nodes[i]).selected) {
         Option::None => {
             commit(move nodes, i, next, now, reverse);
             Change::Redraw

@@ -136,3 +136,29 @@ fn screen(buffer: &document::Buffer) -> View<Msg> {
     assert!(hover(&s, "word_wrap(true).into_view").contains("fn editor_view<"));
     assert!(hover(&s, "Msg::Find).into_view").contains("fn field_view<"));
 }
+
+#[test]
+fn widget_event_selector_resolves_before_erasure() {
+    let s = view(
+        r#"import view;
+import view/controls/scrollbar as bar;
+enum Msg { Scroll(f64) }
+fn screen() -> View<Msg> {
+    bar::scrollbar(500.0, 3.5, 0.5).width(16)
+        .on_event(|y| Msg::Scroll(y)).into_view()
+}"#,
+    );
+    assert!(s.diagnostics.is_empty(), "{:?}", s.diagnostics);
+    let methods = labels(&s, "width(16)\n        .");
+    for name in ["on_event", "range", "regions", "children", "into_view"] {
+        assert!(methods.iter().any(|item| item == name), "{methods:?}");
+    }
+    assert!(!methods.iter().any(|item| item == "on_press"));
+    assert!(hover(&s, ".on_event").contains("fn custom_event<"));
+    assert!(hover(&s, ".into_view").contains("fn custom_view<"));
+    let help = s.signature_help(after(&s, ".on_event(")).unwrap();
+    assert_eq!(
+        help.signatures[0].parameters.as_ref().unwrap()[0].label,
+        ParameterLabel::Simple("f: fn(E) -> M".into())
+    );
+}

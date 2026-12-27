@@ -2,18 +2,6 @@ use super::*;
 
 pub(crate) const FRAME_NEXT: &str = "<generator:next>";
 
-pub(crate) fn reserved(name: &str) -> bool {
-    crate::types::prelude::source_declarations()
-        .items
-        .iter()
-        .any(|i| match &i.kind {
-            ItemKind::Interface(i) => i.function.name == name,
-            ItemKind::InterfaceAlias(a) => a.name == name,
-            ItemKind::Marker(m) => m.name == name,
-            _ => false,
-        })
-}
-
 impl Elaborator {
     pub(super) fn frame_next_function(
         &mut self,

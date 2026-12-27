@@ -364,27 +364,50 @@ pub(super) fn member_grant(shape: &ContextShape, holder: SlotId, array: SlotId) 
             .is_some_and(|referent| Some(referent.ty) != shape.array_type(array))
 }
 
+enum RecordedPath<'a> {
+    Unrecorded,
+    Ambiguous,
+    Known(&'a [MemberStep]),
+}
+
+fn loan_paths(may: &MaySet, loan: LoanRoleId) -> impl Iterator<Item = Option<(TypeId, u32)>> + '_ {
+    may.range(MayFact::MemberPath(loan, None)..)
+        .map_while(move |fact| match *fact {
+            MayFact::MemberPath(id, path) if id == loan => Some(path),
+            _ => None,
+        })
+}
+
+/// Only an unrecorded grant can fall back to its local borrow site.
 /// A join can retain several grants or several paths of one grant.
-/// Use a path only if every alternative names the same lender layout.
 fn recorded_path<'a>(
     shape: &'a ContextShape,
     may: &MaySet,
     holder: SlotId,
     array: SlotId,
-) -> Option<&'a [MemberStep]> {
-    let loans = loans_held_by(may, holder);
-    let loan = *loans.first().filter(|_| loans.len() == 1)?;
-    let mut paths = may
-        .range(MayFact::MemberPath(loan, None)..)
-        .map_while(|fact| match *fact {
-            MayFact::MemberPath(id, path) if id == loan => Some(path),
-            _ => None,
-        });
-    let (ty, index) = paths.next()??;
-    if paths.next().is_some() || shape.array_layout_type(array) != Some(ty) {
-        return None;
+) -> RecordedPath<'a> {
+    let inner_array = member_grant(shape, holder, array);
+    if !inner_array
+        && shape.callback_paths(array).is_empty()
+        && shape.reference_paths(array).is_empty()
+    {
+        return RecordedPath::Unrecorded;
     }
-    Some(shape.array_paths(array).get(index as usize)?)
+    let loans = loans_held_by(may, holder);
+    let mut paths = loans.iter().flat_map(|&loan| loan_paths(may, loan));
+    let Some(path) = paths.next() else {
+        return if inner_array {
+            RecordedPath::Ambiguous
+        } else {
+            RecordedPath::Unrecorded
+        };
+    };
+    if loans.len() != 1 || paths.next().is_some() {
+        return RecordedPath::Ambiguous;
+    }
+    path.filter(|&(ty, _)| shape.array_layout_type(array) == Some(ty))
+        .and_then(|(_, index)| shape.grant_paths(array).nth(index as usize))
+        .map_or(RecordedPath::Ambiguous, RecordedPath::Known)
 }
 
 pub(super) fn unresolved_grant(
@@ -393,7 +416,10 @@ pub(super) fn unresolved_grant(
     holder: SlotId,
     array: SlotId,
 ) -> bool {
-    member_grant(shape, holder, array) && recorded_path(shape, may, holder, array).is_none()
+    matches!(
+        recorded_path(shape, may, holder, array),
+        RecordedPath::Ambiguous
+    )
 }
 
 /// Follow an unambiguous grant chain to its index. Each intervening
@@ -404,8 +430,10 @@ fn granted_path(
     holder: SlotId,
     array: SlotId,
 ) -> Option<Vec<MemberStep>> {
-    if member_grant(shape, holder, array) {
-        return recorded_path(shape, may, holder, array).map(<[_]>::to_vec);
+    match recorded_path(shape, may, holder, array) {
+        RecordedPath::Known(path) => return Some(path.to_vec()),
+        RecordedPath::Ambiguous => return None,
+        RecordedPath::Unrecorded => {}
     }
     let loans = loans_held_by(may, holder);
     let loan = *loans.first().filter(|_| loans.len() == 1)?;
@@ -423,6 +451,79 @@ fn granted_path(
     None
 }
 
+enum ReferenceOrigin {
+    Holder { slot: SlotId, suffix: usize },
+    Family(SlotId),
+}
+
+/// A stored reference starts its own access path. An unknown index
+/// selects any holder in the underlying array, even through a slice.
+/// Opening a box preserves the enclosing reference's grant.
+fn reference_origin(
+    shape: &ContextShape,
+    body: &TypedBody,
+    may: &MaySet,
+    must: &MustSet,
+    id: PlaceId,
+) -> Option<ReferenceOrigin> {
+    let place = body.place(id)?;
+    let (base, start) = place_path_start(shape, place)?;
+    let index = (start..place.projections.len()).rev().find(|&i| {
+        place.projections[i] == Projection::Dereference
+            && dereference_kind(shape, place, i) == Dereference::Reference
+    })?;
+    let holder = |slot| ReferenceOrigin::Holder {
+        slot,
+        suffix: index + 1,
+    };
+    if index == start {
+        return Some(holder(base));
+    }
+    let prefix = crate::mir::Place::new(place.base, place.projections[..index].to_vec());
+    if let Some(slot) = resolve_place_path_slot(shape, may, must, &prefix) {
+        return Some(holder(slot));
+    }
+    let family = (start..index)
+        .rev()
+        .find_map(|i| match place.projections[i] {
+            Projection::Index(_) | Projection::IndexCursor(_) => {
+                indexed_family(shape, body, may, must, place, i).map(|(array, _)| array)
+            }
+            _ => None,
+        });
+    family
+        .or_else(|| shape.place_slot(id))
+        .map(ReferenceOrigin::Family)
+}
+
+/// A reference into a callback family authorizes dispatch. A strong
+/// update needs a concrete row to replace its implementation and captures.
+pub(super) fn unresolved_reference_update(
+    shape: &ContextShape,
+    body: &TypedBody,
+    may: &MaySet,
+    must: &MustSet,
+    id: PlaceId,
+    destructive: bool,
+) -> bool {
+    match reference_origin(shape, body, may, must, id) {
+        None => false,
+        Some(ReferenceOrigin::Family(base)) => may.iter().any(|fact| {
+            let MayFact::HeldBy(loan, slot, _) = *fact else {
+                return false;
+            };
+            loan_paths(may, loan).next().is_some() && shape.is_in_storage_subtree(slot, base)
+        }),
+        Some(ReferenceOrigin::Holder { slot, .. }) => intrinsic_reference_targets(may, slot)
+            .into_iter()
+            .any(|root| match recorded_path(shape, may, slot, root) {
+                RecordedPath::Unrecorded => false,
+                RecordedPath::Ambiguous => true,
+                RecordedPath::Known(path) => destructive && is_callback_path(shape, root, path),
+            }),
+    }
+}
+
 /// Find the index into this particular array. A known row can bring the
 /// inner table into scope. An unknown row leaves both selectors in the
 /// outer summary. A cursor can supply the row through an earlier grant.
@@ -435,8 +536,15 @@ pub(super) fn selected_path(
     array: SlotId,
 ) -> Option<Vec<MemberStep>> {
     let place = body.place(id)?;
-    let append = |mut prefix: Vec<MemberStep>, suffix: &[Projection]| {
-        for step in suffix {
+    let append = |mut prefix: Vec<MemberStep>, start: usize| {
+        for (i, step) in place.projections.iter().enumerate().skip(start) {
+            // A box shares its payload's slot. A borrowed reference
+            // starts a new path in the storage of a different lender.
+            if *step == Projection::Dereference
+                && matches!(dereference_kind(shape, place, i), Dereference::Box(_))
+            {
+                continue;
+            }
             prefix.push(MemberStep::from_projection(step)?);
         }
         Some(prefix)
@@ -453,16 +561,92 @@ pub(super) fn selected_path(
         }
         if let Some(h) = holder.filter(|&h| member_grant(shape, h, array)) {
             let prefix = granted_path(shape, may, h, array)?;
-            return append(prefix, &place.projections[position..]);
+            return append(prefix, position);
         }
-        return append(Vec::new(), &place.projections[position + 1..]);
+        return append(Vec::new(), position + 1);
     }
     // A reference produced by iteration already selects an array element.
-    let [Projection::Dereference, rest @ ..] = place.projections.as_slice() else {
+    let ReferenceOrigin::Holder { slot, suffix } = reference_origin(shape, body, may, must, id)?
+    else {
         return None;
     };
-    let holder = shape.direct_local_slot(place.base)?;
-    append(granted_path(shape, may, holder, array)?, rest)
+    append(granted_path(shape, may, slot, array)?, suffix)
+}
+
+fn is_callback_path(shape: &ContextShape, array: SlotId, path: &[MemberStep]) -> bool {
+    shape
+        .callback_paths(array)
+        .binary_search_by(|candidate| candidate.as_slice().cmp(path))
+        .is_ok()
+}
+
+/// Keep intermediate field and variant selectors while a reborrow
+/// crosses a call. They identify the holders below the selected member.
+pub(super) fn resource_path(
+    shape: &ContextShape,
+    body: &TypedBody,
+    may: &MaySet,
+    must: &MustSet,
+    id: PlaceId,
+    array: SlotId,
+) -> Option<Vec<MemberStep>> {
+    if shape.callback_paths(array).is_empty() && shape.reference_paths(array).is_empty() {
+        return None;
+    }
+    let path = selected_path(shape, body, may, must, id, array)?;
+    (is_callback_path(shape, array, &path)
+        || shape.reference_paths(array).binary_search(&path).is_ok())
+    .then_some(path)
+}
+
+/// Recording a path through a container does not grant permission to
+/// replace the container's tasks or other completion handles.
+pub(super) fn can_delegate_field(
+    shape: &ContextShape,
+    body: &TypedBody,
+    may: &MaySet,
+    must: &MustSet,
+    id: PlaceId,
+    array: SlotId,
+) -> bool {
+    resource_path(shape, body, may, must, id, array).is_some_and(|path| {
+        shape.member_kind(id) == MemberKind::Projected || is_callback_path(shape, array, &path)
+    })
+}
+
+/// A borrowed enum can be the field of an unknown array element. Discard
+/// a branch only if every possible choice excludes the same payload.
+pub(super) fn variant_absent(
+    shape: &ContextShape,
+    body: &TypedBody,
+    may: &MaySet,
+    must: &MustSet,
+    id: PlaceId,
+    array: SlotId,
+    tag: crate::ids::VariantId,
+) -> bool {
+    if shape.element_summaries(array).is_none()
+        && shape.fixed_array_length(array) != Some(shape.field_children(array).len() as u64)
+    {
+        return false;
+    }
+    let Some(path) = resource_path(shape, body, may, must, id, array) else {
+        return false;
+    };
+    shape.callback_paths(array).iter().any(|field| {
+        if !matches!(field.strip_prefix(path.as_slice()),
+            Some([MemberStep::Field(FieldStep::VariantPayload(v, _))]) if *v == tag)
+        {
+            return false;
+        }
+        let mut seen = false;
+        let mut absent = true;
+        shape.visit_array_members(array, field, &mut |slot| {
+            seen = true;
+            absent &= inactive_payload(shape, must, slot);
+        });
+        seen && absent
+    })
 }
 
 /// Dispatch through the selected field only when every reachable state
@@ -492,7 +676,15 @@ pub(in crate::analysis) fn indexed_callables(
         return None;
     }
     let mut slots = Vec::new();
-    shape.visit_array_members(array, &path, &mut |s| slots.push(s));
+    shape.visit_array_members(array, &path, &mut |s| {
+        if input
+            .iter()
+            .filter_map(|(_, base)| base.must())
+            .any(|must| !inactive_payload(shape, must, s))
+        {
+            slots.push(s);
+        }
+    });
     Some(slots)
 }
 
@@ -535,7 +727,9 @@ pub(super) fn weak_callback_update(
     path: &[MemberStep],
 ) {
     let elements = shape.field_children(array);
-    if elements.is_empty() || shape.array_paths(array).is_empty() {
+    if elements.is_empty()
+        || (shape.array_paths(array).is_empty() && shape.callback_paths(array).is_empty())
+    {
         return;
     }
     let has_callback = may.iter().any(|fact| match *fact {
@@ -926,6 +1120,40 @@ pub(super) fn copy_projected_member(
     path: &[MemberStep],
 ) {
     copy_projection(shape, may, must, array, destination, path, true);
+}
+
+/// A helper can receive &rows[i].field. Its projections start inside
+/// that field, not at the root of the member. After a join the prefix
+/// can be unknown. Keep all matching lenders, but no definite tag.
+pub(super) fn copy_borrowed_member(
+    shape: &ContextShape,
+    body: &TypedBody,
+    may: &mut MaySet,
+    must: &mut MustSet,
+    source: PlaceId,
+    array: SlotId,
+    destination: SlotId,
+) {
+    let path = selected_path(shape, body, may, must, source, array);
+    let mut project = |path: &[MemberStep], definite| {
+        if shape.element_summaries(array).is_some() {
+            copy_projection(shape, may, must, array, destination, path, definite);
+        } else {
+            let mut candidates = Vec::new();
+            shape.visit_array_members(array, path, &mut |field| candidates.push(field));
+            copy_element_holders(shape, may, must, &candidates, &[], destination);
+        }
+    };
+    if let Some(path) = path {
+        project(&path, true);
+    } else {
+        let suffix = member_projection(shape, body, source).unwrap_or_default();
+        for candidate in shape.reference_paths(array) {
+            if candidate.ends_with(&suffix) {
+                project(candidate, false);
+            }
+        }
+    }
 }
 
 fn copy_projection(

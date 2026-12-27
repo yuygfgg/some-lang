@@ -128,11 +128,10 @@ fn warning(p: &m::Player) -> View<m::Msg> {
         .padding([8, 14]).rounded(12).inset_horizontal(20).inset_top(66).into_view()
 }
 
-fn timeline_action(signal: Signal) -> m::Msg {
-    match (move signal) {
-        Signal::Value(ms) => m::Msg::Seek(ms),
-        Signal::Press => m::Msg::Toggle,
-        _ => abort(),
+fn timeline_action(event: controls::TimelineEvent) -> m::Msg {
+    match (event) {
+        controls::TimelineEvent::Seek(ms) => m::Msg::Seek(ms),
+        controls::TimelineEvent::Toggle => m::Msg::Toggle,
     }
 }
 
@@ -153,7 +152,7 @@ fn transport(p: &m::Player) -> View<m::Msg> {
     }
     let progress: View<m::Msg> = row([
         clock((*p).position, (*p).duration),
-        controls::timeline((*p).position, (*p).duration).on_action(timeline_action).into_view(),
+        controls::timeline((*p).position, (*p).duration).on_event(timeline_action).into_view(),
         clock((*p).duration, (*p).duration),
     ]).spacing(8).width(layout::Length::Fill).align_y(layout::Align::Center).into_view();
     let controls: Layout<m::Msg> = if ((*p).width < 620) {

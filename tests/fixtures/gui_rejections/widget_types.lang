@@ -1,0 +1,14 @@
+import view;
+
+struct Meter { value: i64; }
+struct Reading { samples: Array<i64>; }
+enum Change { Changed(i64) }
+
+impl interact<Reading, Change>(s: &mut Meter, props: &Reading, e: &Interaction) { idle() }
+impl draw_widget<Reading>(s: &mut Meter, props: &Reading, d: &Drawing, scene: &mut platform::Scene) {}
+
+fn wrong_props() -> View<i64> {
+    custom("Meter", Meter { value: 0 }, [1, 2]).into_view()
+}
+
+fn main() -> void {}

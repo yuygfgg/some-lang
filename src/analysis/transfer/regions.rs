@@ -208,9 +208,20 @@ pub(super) fn siblings(
         {
             continue;
         }
-        if parent.is_some_and(|p| !may.contains(&MayFact::parent(loan, p)))
-            || !separated(shape, body, loan, site, place)
-        {
+        // A loan can select a payload of an already delegated field.
+        // Compare the original field borrow against its sibling. Every
+        // reborrow must remain on that one unambiguous grant chain.
+        let mut sibling = loan;
+        if let Some(grant) = parent {
+            if delegate {
+                sibling = unique_grants(may, loan)
+                    .take_while(|id| may.contains(&MayFact::targets(*id, root)))
+                    .find(|id| may.contains(&MayFact::parent(*id, grant)))?;
+            } else if !may.contains(&MayFact::parent(loan, grant)) {
+                return None;
+            }
+        }
+        if !separated(shape, body, sibling, site, place) {
             return None;
         }
         found.insert(loan);
@@ -262,7 +273,7 @@ pub(super) fn record(
 
 /// A static loan role can describe multiple occurrences. Check all of
 /// its holders before using a separation fact to authorize an access.
-pub(super) fn separate_from(
+pub(in crate::analysis) fn separate_from(
     may: &MaySet,
     must: &MustSet,
     holder: SlotId,

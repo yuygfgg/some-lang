@@ -2,12 +2,15 @@
 //! A Box<dyn I> keeps both the tag and its concrete payload in the allocation.
 //! Only reference views dispatch operations.
 
+mod projection;
+
 use super::build::{argument, binding, call, path, take, unary};
 use super::registry::{same_type, substitute, type_key, Bindings, Registry};
 use crate::diagnostic::{Diagnostic, DiagnosticCode, TypeCode};
 use crate::frontend::ast::*;
 use crate::ids::Span;
 use crate::types::{markers::Marker, RefMode};
+pub(super) use projection::projection_mode;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
@@ -65,6 +68,7 @@ struct View {
     operations: Vec<(String, Vec<Type>)>,
     members: BTreeSet<usize>,
     methods: BTreeMap<usize, FnDef>,
+    projections: BTreeMap<(RefMode, Option<String>), projection::Projection>,
     abstract_erasure: bool,
     parameters: Vec<GenericParam>,
 }
@@ -246,6 +250,44 @@ impl Storage {
             Self::Owned => ty,
             Self::Shared | Self::Exclusive => reference(self == Self::Exclusive, ty, span),
         }
+    }
+
+    // Borrow the tagged payload in place. A view already holds a reference,
+    // so the loan must cover both the tag and the reborrow of its payload.
+    fn loan(
+        self,
+        value: Expr,
+        mutable: bool,
+        temps: &mut super::build::Temporaries,
+    ) -> Result<Expr, Diagnostic> {
+        if self == Self::Owned {
+            let op = if mutable {
+                UnaryOp::RefMut
+            } else {
+                UnaryOp::Ref
+            };
+            return Ok(unary(op, unary(UnaryOp::Deref, value)));
+        }
+        Self::borrow(mutable).check_source(self, value.span)?;
+        let op = if mutable {
+            UnaryOp::ReborrowView
+        } else {
+            UnaryOp::Ref
+        };
+        Ok(unary(op, temps.place("<view>", value)))
+    }
+
+    fn borrowed_receiver(self, value: Expr, mutable: bool) -> Expr {
+        if self == Self::Owned {
+            return unary(UnaryOp::Move, value);
+        }
+        // A pattern over a borrowed view lends a reference to its reference.
+        let op = if mutable {
+            UnaryOp::RefMut
+        } else {
+            UnaryOp::Ref
+        };
+        unary(op, unary(UnaryOp::Deref, unary(UnaryOp::Deref, value)))
     }
 
     fn check_source(self, source: Self, span: Span) -> Result<(), Diagnostic> {
@@ -445,6 +487,7 @@ impl DynamicViews {
             operations,
             members: BTreeSet::new(),
             methods: BTreeMap::new(),
+            projections: BTreeMap::new(),
             abstract_erasure: false,
             parameters,
         });
@@ -644,22 +687,7 @@ impl DynamicViews {
         let storage = self.views[source].storage;
         let mutable = self.views[dest].storage == Storage::Exclusive;
         let mut temps = super::build::Temporaries::default();
-        let mut loan = if storage == Storage::Owned {
-            let op = if mutable {
-                UnaryOp::RefMut
-            } else {
-                UnaryOp::Ref
-            };
-            unary(op, unary(UnaryOp::Deref, value))
-        } else {
-            self.views[dest].storage.check_source(storage, value.span)?;
-            let op = if mutable {
-                UnaryOp::ReborrowView
-            } else {
-                UnaryOp::Ref
-            };
-            unary(op, temps.place("<view>", value))
-        };
+        let mut loan = storage.loan(value, mutable, &mut temps)?;
         self.convert(&mut loan, source, dest, Conversion::Borrow);
         Ok(temps.finish(loan))
     }
@@ -793,17 +821,10 @@ impl DynamicViews {
                         .unwrap();
                     let v = var("<receiver>", span);
                     let v = match (conversion, from.storage, to.storage) {
-                        // Matching a borrowed reference view lends a reference
-                        // to its reference. Reborrow the concrete receiver.
-                        (Conversion::Borrow, Storage::Shared | Storage::Exclusive, dst) => {
-                            let op = if dst == Storage::Exclusive {
-                                UnaryOp::RefMut
-                            } else {
-                                UnaryOp::Ref
-                            };
-                            unary(op, unary(UnaryOp::Deref, unary(UnaryOp::Deref, v)))
+                        (Conversion::Borrow, src, dst) => {
+                            src.borrowed_receiver(v, dst == Storage::Exclusive)
                         }
-                        (_, Storage::Owned, Storage::Shared) | (_, Storage::Shared, _) => v,
+                        (_, Storage::Shared, _) => v,
                         (_, Storage::Exclusive, Storage::Shared) => {
                             unary(UnaryOp::Ref, unary(UnaryOp::Deref, v))
                         }
@@ -883,6 +904,9 @@ impl DynamicViews {
         for (index, view) in self.views.iter().enumerate() {
             let span = view.syntax.span;
             let layout = &self.layouts[&view.name];
+            for projection in view.projections.values() {
+                items.push(super::fn_item(projection.definition(view, layout)));
+            }
             if view.abstract_erasure {
                 // The generic checker needs only the signature. Reachable
                 // instantiations construct concrete tagged values instead.

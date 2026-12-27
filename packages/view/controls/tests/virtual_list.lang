@@ -1,6 +1,7 @@
 import /unwrap;
 import view;
 import view/controls/virtual_list as virtual_list;
+import ../../core/actions as a;
 
 fn bounds(r: virtual_list::RowRange, first: usize, end: usize,
     before: f64, after: f64, offset: f64, total: f64) -> void {
@@ -22,11 +23,11 @@ fn fixed_rows() -> void {
     let @list = scrollable(move body).on_scroll(scrolled).offset_y(r.offset).into_view();
     if (list.root.span != 13 || len(&list.bindings[..]) != 9) { abort(); }
     if (list.root.settings.offset.unwrap() != r.offset) { abort(); }
-    match (list.bindings[0].emit(0, Signal::Scroll(2560032.0))) {
+    match (a::dispatch(&mut list.bindings[..], 0, a::Offset { x: 0.0, y: 2560032.0 })) {
         Option::Some(2560032) => {},
         _ => abort(),
     }
-    match (list.bindings[3].emit(0, Signal::Press)) {
+    match (a::dispatch(&mut list.bindings[..], 3, ())) {
         Option::Some(80000) => {},
         _ => abort(),
     }

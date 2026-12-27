@@ -1,10 +1,11 @@
 import view;
+import ../../../packages/view/core/actions as a;
 import /string as str;
 import /wait as wait;
 
 fn main() -> void {
     let @item = button("Save").width(90).style(primary).on_press(boxed(42)).into_view();
-    match (item.bindings[0].emit(0, Signal::Press)) {
+    match (a::dispatch(&mut item.bindings[..], 0, ())) {
         Option::Some(data) => { if (unbox(move data) != 42) { abort(); } },
         _ => abort(),
     }
@@ -13,7 +14,7 @@ fn main() -> void {
         |value| with (data = boxed(42)) *data
     ).into_view();
     for (i in 0..2) {
-        match (field.bindings[0].emit(0, Signal::Input(str::new()))) {
+        match (a::dispatch(&mut field.bindings[..], 0, a::Edit::Input(str::new()))) {
             Option::Some(42) => {},
             _ => abort(),
         }

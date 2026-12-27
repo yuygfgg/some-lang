@@ -33,7 +33,7 @@ fn main() -> void {
         Result::Ok(items) => move items, Result::Err(_) => abort(),
     };
     if (tree.nodes[2].id != id || tree.nodes[2].state.scroll_y != 5.0) { abort(); }
-    match (a::dispatch(&mut bindings[..], 1, Signal::Press)) {
+    match (a::dispatch(&mut bindings[..], 1, ())) {
         Option::Some(App::File(Local::Pick(value))) => { if (unbox(move value) != 7) { abort(); } },
         _ => abort(),
     }

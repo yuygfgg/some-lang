@@ -184,7 +184,7 @@ impl<'a> Binder<'a> {
         let mut names = self.visible;
         for (index, segment) in segments.iter().enumerate() {
             let (name, span) = segment.name();
-            if name == "Frame" || crate::frontend::interfaces::frames::reserved(name) {
+            if name == "Frame" || crate::frontend::interfaces::reserved(name) {
                 self.uses.interfaces = true;
             }
             let remaining = segments.len() - index;

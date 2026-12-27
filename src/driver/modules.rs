@@ -259,7 +259,7 @@ fn selector_overloads(
         }
         if selector.is_some() {
             if prelude.intrinsic_by_name(name).is_some()
-                || crate::frontend::interfaces::frames::reserved(name)
+                || crate::frontend::interfaces::reserved(name)
             {
                 return Err(name_error(
                     span,
@@ -649,7 +649,7 @@ pub(super) fn load(
                 | ast::ItemKind::Invalid => continue,
             };
             visible.insert(space, name, file_id, span);
-            if crate::frontend::interfaces::frames::reserved(name) {
+            if crate::frontend::interfaces::reserved(name) {
                 return Err(CompileFailure::new(
                     CompileStage::Collect,
                     vec![name_error(

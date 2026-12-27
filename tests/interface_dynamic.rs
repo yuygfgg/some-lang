@@ -6,6 +6,9 @@ use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 #[path = "support/native.rs"]
 mod native;
 
+#[path = "interface_dynamic/projection.rs"]
+mod projection;
+
 fn expect_output(source: &str, expected: &[u8]) {
     let program = compile_source("views.lang", source).unwrap();
     let checked = check_main(program, &AnalysisLimits::default()).unwrap();

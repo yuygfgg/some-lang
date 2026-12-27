@@ -577,3 +577,119 @@ fn a_concrete_receiver_still_constrains_a_callback_result() {
         b"",
     );
 }
+
+fn run_control(source: &str, expected: &[u8]) {
+    let control = r#"
+    import /fmt/raw as out;
+    interface<S -> E> fn event(s: &S) -> E;
+    struct Control<S: event<E = _>, M> { state: S; action: Option<fn(E) -> M>; }
+    fn custom<S: event<E = _>, M>(s: S) -> Control<S, M> {
+        Control { state: move s, action: Option::None }
+    }
+    fn mark<T>(t: T) -> T = .mark { move t }
+    fn listen<S: event<E = _>, M>(@c: Control<S, M>, f: fn(E) -> M) -> Control<S, M> = .on {
+        c.action = Option::Some(move f); move c
+    }
+    fn build<S: event<E = _>, M>(c: Control<S, M>) -> Option<M> = .build {
+        match (move c.action) {
+            Option::Some(@f) => Option::Some(f(event(&c.state))),
+            _ => Option::None,
+        }
+    }
+    fn number(b: bool) -> i64 { if (b) { 7 } else { 8 } }
+    fn show(value: Option<i64>) -> void {
+        match (value) { Option::Some(n) => out::write_i64(n), _ => out::write_i64(0), }
+    }
+    "#;
+    run(&format!("{control}{source}"), expected);
+}
+
+#[test]
+fn selector_chains_combine_partial_record_types_and_associated_callback_inputs() {
+    run_control(
+        r#"
+        struct Check { checked: bool; }
+        impl event<bool>(s: &Check) { (*s).checked }
+        fn check<M>() -> Control<Check, M> { custom(Check { checked: true }) }
+        fn main() -> void {
+            let a = check().mark().on(|x| number(x)).build();
+            let b: Option<i64> = custom(Check { checked: false }).mark().on(number).build();
+            let c: Option<i64> = custom(Check { checked: false }).mark().build();
+            let d = custom(Check { checked: true }).mark().on(|x| number(x)).build();
+            let state = Check { checked: false };
+            let e = custom(move state).on(|x| number(x)).build();
+            let f = custom(Check { checked: true }).mark().on(number).build();
+            let g: Option<i64> = build(mark(custom(Check { checked: false })));
+            let h = build(listen(custom(Check { checked: true }), |x| number(x)));
+            for (value in [a, b, c, d, e, f, g, h]) { show(value); }
+        }
+        "#,
+        b"78078707",
+    );
+}
+
+#[test]
+fn callback_inputs_follow_enum_constructors_and_borrowed_states() {
+    run_control(
+        r#"
+        enum Switch { Off, On(bool) }
+        impl event<bool>(s: &Switch) {
+            match (*s) { Switch::Off => false, Switch::On(b) => b, }
+        }
+        fn borrowed<S: event<E = _> + Copy, M>(s: &S) -> Control<S, M> { custom(*s) }
+        fn main() -> void {
+            let a = custom(Switch::Off).on(|x| number(x)).build();
+            let b = custom(Switch::On(true)).on(|x| number(x)).build();
+            let c = custom(mark::<Switch>(Switch::Off)).on(|x| number(x)).build();
+            let on = Switch::On(true);
+            let d = borrowed(&on).mark().on(|x| number(x)).build();
+            for (value in [a, b, c, d]) { show(value); }
+        }
+        "#,
+        b"8787",
+    );
+}
+
+#[test]
+fn a_nested_state_constructor_runs_once_before_the_listener_capture() {
+    run_control(
+        r#"
+        struct Cell<T> { value: T; }
+        impl event<bool>(s: &Cell<Box<bool>>) { *(*s).value }
+        fn trace(n: i64) -> bool { out::write_i64(n); true }
+        fn main() -> void {
+            let value = custom(Cell { value: boxed(trace(1)) }).mark()
+                .on(|x| with (enabled = trace(2)) number(x && enabled)).build();
+            show(value);
+        }
+        "#,
+        b"127",
+    );
+}
+
+#[test]
+fn an_annotated_callback_selects_the_box_erasure_before_the_constructor() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        interface<T> fn read(x: &T) -> i64;
+        impl read(x: &i64) { *x }
+        struct Holder<T, M> { value: T; f: Option<fn(T) -> M>; }
+        fn hold<T, M>(value: T) -> Holder<T, M> {
+            Holder { value: move value, f: Option::None }
+        }
+        fn listen<T, M>(@c: Holder<T, M>, f: fn(T) -> M) -> Holder<T, M> = .on {
+            c.f = Option::Some(move f);
+            move c
+        }
+        fn main() -> void {
+            let h = hold(boxed(7)).on(|x: Box<dyn read>| read(&*x));
+            match (move h.f) {
+                Option::Some(@f) => out::write_i64(f(move h.value)),
+                _ => abort(),
+            }
+        }
+        "#,
+        b"7",
+    );
+}

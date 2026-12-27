@@ -88,6 +88,17 @@ fn path_name(path: &PathExpr) -> String {
         .join("::")
 }
 
+fn implementation_target(path: &PathExpr) -> Result<String, Diagnostic> {
+    let name = path_name(path);
+    if super::dynamic::projection_mode(&name).is_some() {
+        return Err(error(
+            path.span,
+            format!("the compiler supplies `{name}` and does not accept user implementations"),
+        ));
+    }
+    Ok(name)
+}
+
 fn all_params(params: &[GenericParam]) -> Vec<&GenericParam> {
     GenericParam::with_hidden(params).collect()
 }
@@ -404,7 +415,7 @@ impl Registry {
     }
 
     fn add_impl(&mut self, declaration: &ImplDef) -> Result<(), Diagnostic> {
-        let name = path_name(&declaration.interface);
+        let name = implementation_target(&declaration.interface)?;
         let imp = &declaration.function;
         let op = self.operations.get(&name).ok_or_else(|| {
             error(

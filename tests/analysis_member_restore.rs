@@ -17,6 +17,154 @@ fn rejects(source: &str, code: CapabilityCode) {
 }
 
 #[test]
+fn copying_an_optional_reference_keeps_the_callers_member_path() {
+    let source = r#"
+struct Item { r: Option<&i64>; }
+struct Outer { item: Item; other: Item; }
+fn get(x: &Item) -> Option<&i64> { (*x).r }
+fn index() -> usize { 0 }
+fn copy(p: &i64) -> Option<&i64> {
+    let a = 1;
+    let row = Outer { item: Item { r: Option::Some(&a) }, other: Item { r: Option::Some(p) } };
+    ROWS
+    get(&xs[index()].FIELD)
+}
+fn main() -> void {
+    let n = 7;
+    match (copy(&n)) {
+        Option::Some(r) => { if (*r != 7) { abort(); } },
+        Option::None => abort(),
+    }
+}
+"#;
+    for rows in [
+        "let @xs = array::<Outer>(); push(&mut xs, move row);",
+        "let xs = [move row];",
+    ] {
+        let case = source.replace("ROWS", rows);
+        rejects(
+            &case.replace("FIELD", "item"),
+            CapabilityCode::SurvivingDependency,
+        );
+        let joined = case.replace(
+            "get(&xs[index()].FIELD)",
+            "let x = if (index() == 0) { &xs[index()].item } else { &xs[index()].other }; get(x)",
+        );
+        rejects(&joined, CapabilityCode::SurvivingDependency);
+        program::run("copied_member.lang", &case.replace("FIELD", "other"));
+    }
+}
+
+#[test]
+fn disjoint_moves_through_one_grant_leave_separate_vacancies() {
+    let source = r#"
+struct Row { a: Box<i64>; b: Box<i64>; name: &i64; }
+fn index() -> usize { 1 }
+fn swap(row: &mut Row) -> void {
+    let a = move (*row).a;
+    let b = move (*row).b;
+    (*row).a = move b;
+    (*row).b = move a;
+}
+fn main() -> void {
+    let @n = 3;
+    let @rows = array::<Row>();
+    push(&mut rows, Row { a: boxed(4), b: boxed(5), name: &n });
+    push(&mut rows, Row { a: boxed(6), b: boxed(7), name: &n });
+    swap(&mut rows[index()]);
+    if (*rows[0].a != 4 || *rows[1].a != 7 || *rows[1].b != 6) { abort(); }
+    drop rows;
+    n = 8;
+}
+"#;
+    program::run("swap_siblings.lang", source);
+    for invalid in [
+        source.replace("let b = move (*row).b;", "let b = move (*row).a;"),
+        source.replace("(*row).a = move b;", ""),
+        source.replace("(*row).b = move a;", "(*row).a = move a;"),
+        source.replace(
+            "(*row).a = move b;",
+            "let _ = *(*row).b; (*row).a = move b;",
+        ),
+    ] {
+        rejects(&invalid, CapabilityCode::VacancyViolation);
+    }
+    rejects(
+        &source.replace("drop rows;", "n = 9; drop rows;"),
+        CapabilityCode::ConflictingBorrow,
+    );
+}
+
+#[test]
+fn swapping_boxed_links_keeps_the_loans_on_the_row_not_on_scalar_reads() {
+    let source = r#"
+struct Link { r: &i64; }
+struct Row { a: Box<Link>; b: Box<Link>; }
+fn index() -> usize { 0 }
+fn swap(row: &mut Row) -> void {
+    let a = move (*row).a;
+    let b = move (*row).b;
+    (*row).b = move a;
+    (*row).a = move b;
+}
+fn main() -> void {
+    let @x = 1;
+    let @y = 2;
+    let @rows = array::<Row>();
+    push(&mut rows, Row { a: boxed(Link { r: &x }), b: boxed(Link { r: &y }) });
+    swap(&mut rows[index()]);
+    if (*(*rows[0].a).r != 2 || *(*rows[0].b).r != 1) { abort(); }
+    drop rows;
+    x = 3;
+    y = 4;
+}
+"#;
+    program::run("swap_boxed_links.lang", source);
+    for write in ["x = 3;", "y = 4;"] {
+        rejects(
+            &source.replace("drop rows;", &format!("{write} drop rows;")),
+            CapabilityCode::ConflictingBorrow,
+        );
+    }
+}
+
+#[test]
+fn array_field_loans_follow_the_branches_that_supply_elements() {
+    let source = r#"
+struct Item { n: &mut i64; }
+struct Node { item: Option<Item>; }
+struct List { root: Node; children: Array<Node>; }
+fn leaf(value: Node) -> List { List { root: move value, children: array() } }
+fn append(list: &mut List, child: List) -> void {
+    push(&mut (*list).children, move child.root);
+    for (n in move child.children) { push(&mut (*list).children, move n); }
+}
+fn group(input: Array<List>) -> List {
+    let @list = leaf(Node { item: Option::None });
+    for (item in move input) { append(&mut list, move item); }
+    move list
+}
+fn flatten(list: List) -> Array<Node> {
+    let @nodes = [move list.root];
+    for (n in move list.children) { push(&mut nodes, move n); }
+    move nodes
+}
+fn main() -> void {
+    let @x = 9;
+    let child = leaf(Node { item: Option::Some(Item { n: &mut x }) });
+    let items = flatten(group([move child]));
+    drop items;
+    x = 7;
+}
+"#;
+    program::checked("array_field_loan.lang", source);
+    rejects(
+        &source.replace("drop items;", "x = 8; drop items;"),
+        CapabilityCode::ConflictingBorrow,
+    );
+}
+
+#[test]
 fn a_nested_write_keeps_the_callers_array_and_its_other_fields() {
     let source = r#"
 struct Row { items: Array<i64>; emit: fn() -> i64; }
@@ -146,4 +294,58 @@ fn main() -> void {
         &valid.replace("if (join(move row.job) != 4) { abort(); }", ""),
         CapabilityCode::UnjoinedTask,
     );
+}
+
+#[test]
+fn a_borrowed_member_requires_the_original_grant_and_path_on_every_exit() {
+    let source = r#"
+struct Row { value: Box<i64>; backup: Box<i64>; }
+fn relay<T>(item: T) -> T { move item }
+fn visit(row: &mut Row) -> void { *(*row).value += 1; }
+fn edit(@row: &mut Row) -> void {
+    let item = move (*row).value;
+    REPAIR
+}
+fn make(n: i64) -> Box<Row> {
+    boxed(Row { value: boxed(n), backup: boxed(n + 10) })
+}
+fn main() -> void {
+    let @rows = [make(1), make(2)];
+    for (i in 0..len(&rows[..])) { edit(&mut *rows[i]); }
+    if (*(*rows[0]).value != 1 || *(*rows[1]).value != 5) { abort(); }
+    if (*(*rows[0]).backup != 12 || *(*rows[1]).backup != 13) { abort(); }
+}
+"#;
+    program::run(
+        "repaired_member.lang",
+        &source.replace(
+            "REPAIR",
+            r#"
+            let n = *(*row).backup;
+            (*row).backup = boxed(n + 1);
+            let value = relay(move item);
+            if (*value == 1) { (*row).value = move value; }
+            else { (*row).value = boxed(5); }
+            "#,
+        ),
+    );
+    for repair in [
+        "drop item;",
+        "(*row).backup = move item;",
+        "if (*item == 1) { (*row).value = move item; }",
+        "if (*item == 1) { return; } (*row).value = move item;",
+        "let n = *(*row).value; (*row).value = move item;",
+        "let p = &(*row).value; drop p; (*row).value = move item;",
+        "let p = move (*row).value; (*row).value = move item;",
+        "visit(row); (*row).value = move item;",
+        "let p = relay(move row); (*p).value = move item;",
+        "let p = move row; (*p).value = move item;",
+        "let @other = make(4); row = &mut *other; (*row).value = move item;",
+        "let @f = || with (p = move row, n = move item) { (*p).value = move n; }; f();",
+    ] {
+        rejects(
+            &source.replace("REPAIR", repair),
+            CapabilityCode::VacancyViolation,
+        );
+    }
 }

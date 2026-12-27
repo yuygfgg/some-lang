@@ -73,11 +73,10 @@ export fn update(m: &mut Library, message: Msg) -> void {
 
 fn rename(value: str::String) -> Msg { Msg::Rename(move value) }
 
-fn palette_message(signal: Signal) -> Msg {
-    match (move signal) {
-        Signal::Value(id) => Msg::Select(id),
-        Signal::Reorder(id, destination) => Msg::Reorder(id, destination),
-        _ => abort(),
+fn palette_message(event: colors::PaletteEvent) -> Msg {
+    match (event) {
+        colors::PaletteEvent::Select(id) => Msg::Select(id),
+        colors::PaletteEvent::Reorder(id, destination) => Msg::Reorder(id, destination),
     }
 }
 
@@ -160,7 +159,8 @@ fn tiles(m: &Library, t: Theme) -> View<Msg> {
     let width = (*m).width;
     let @columns: usize = if (width >= 765.0) { 4 } else if (width >= 450.0) { 3 } else { 2 };
     if ((*m).dense) { columns += 1; }
-    let grid = colors::selected_palette(&(*m).items[..], columns, (*m).selected).on_action(palette_message).into_view();
+    let grid = colors::selected_palette(&(*m).items[..], columns, (*m).selected)
+        .on_event(palette_message).into_view();
     column([
         text("Studio palette").size(25).bold().padding([0, 6]).into_view(),
         text("24 colors").foreground(t.secondary).size(14).padding([0, 6]).into_view(),

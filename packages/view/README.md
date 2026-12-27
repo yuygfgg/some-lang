@@ -576,8 +576,10 @@ Report an invalid view before submitting the frame.
 
 Keyed children match by logical parent, key and compatible kind.
 Unkeyed children match by parent, sibling position and compatible kind.
-A custom widget also needs the same type tag. A replacement receives a new
-handle. Removing a widget retires its capture and timer.
+A [custom widget](widget.md#mount-and-refresh) also needs the same concrete
+state type. A match keeps the state and takes the new props and callbacks.
+A replacement receives a new handle. Removing a widget retires its capture
+and timer.
 
 The platform acknowledges each submitted frame. Until that acknowledgement,
 pointer input uses the previous geometry. The runtime resolves the resulting

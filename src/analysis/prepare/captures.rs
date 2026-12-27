@@ -11,7 +11,9 @@ use super::{
     unboxed_type, BodyRoleAllocator, PrepareError, DEFAULT_ENV_CAPACITY, MAX_FIELD_DEPTH,
 };
 use crate::analysis::limits::DEFAULT_MAX_INLINE_ARRAY_ELEMENTS;
-use crate::analysis::shape::{ContextShapeBuilder, FieldStep, MemberStep, OwnershipConvention};
+use crate::analysis::shape::{
+    ContextShapeBuilder, FieldStep, MemberPaths, MemberStep, OwnershipConvention,
+};
 use crate::ids::{BodyId, GenericParamId, SlotId, TypeId};
 use crate::mir::{AggregateKind, CallTarget, OperationKind, Projection, TerminatorKind, TypedBody};
 use crate::types::definitions::{BuiltinType, Definitions};
@@ -275,9 +277,10 @@ impl EnvironmentLayout {
         }
     }
 
-    /// Compute the branching cost for this signature. A callback can
-    /// capture another callback directly or through a record or array.
-    /// Unrelated closures must not reduce the depth available to either.
+    /// Only a recursive callback position adds another copy of a
+    /// wrapper's environment. Charge those positions to the depth budget.
+    /// Scalars and terminal handlers use the ordinary slot budget in
+    /// for_bodies without multiplying the number of recursive branches.
     fn depth_limit(
         types: &TypeInterner,
         defs: &Definitions,
@@ -286,116 +289,64 @@ impl EnvironmentLayout {
     ) -> Result<usize, PrepareError> {
         let mut pending = roots.to_vec();
         let mut visited = BTreeSet::new();
-        let mut nested = BTreeSet::new();
-        let mut callbacks = BTreeMap::<usize, BTreeSet<BodyId>>::new();
         let mut wrappers = BTreeSet::new();
-        let mut record_callbacks = BTreeMap::<_, BTreeSet<BodyId>>::new();
-        let mut width = 0;
-        let mut member_width = 0;
+        let mut positions = BTreeMap::<_, BTreeSet<BodyId>>::new();
         let mut concrete_depth = 1;
-        let has_captures = |&id: &BodyId| defs.closure_capture_count(id).unwrap_or(0) > 0;
         while let Some(body) = pending.pop() {
             if !visited.insert(body) {
                 continue;
             }
             let count = defs.closure_capture_count(body).unwrap_or(0);
-            width = width.max(count);
             let mut wraps_concrete = false;
             for index in 0..count {
                 let Some(ty) = defs.closure_capture_type(body, index as u32) else {
                     continue;
                 };
                 let element = environment_element_type(types, defs, ty);
-                if nominal_builtin(types, defs, ty) == Some(BuiltinType::Array) {
-                    let paths = MemberLayout::for_type(types, defs, element)
-                        .ok_or(PrepareError::EnvironmentTooLarge)?;
-                    if !paths.is_empty() {
+                let mut children_at = |path: Vec<MemberStep>, callback| {
+                    let mut children = Self::candidates(types, defs, all, callback);
+                    children.retain(|&child| defs.closure_capture_count(child).unwrap_or(0) > 0);
+                    if !children.is_empty() {
                         wrappers.insert(body);
-                        member_width = member_width.max(paths.len());
-                        nested.insert(index);
-                        for member in paths.into_values().flatten() {
-                            pending.extend(Self::candidates(types, defs, all, member));
-                        }
+                        positions
+                            .entry((index, path))
+                            .or_default()
+                            .extend(&children);
+                        pending.extend(children);
                     }
-                } else {
-                    for (path, member) in MemberLayout::record(types, defs, ty)? {
-                        for (position, callback) in member.callbacks(types) {
-                            let children = Self::candidates(types, defs, all, callback);
-                            if children.iter().any(has_captures) {
-                                wrappers.insert(body);
-                            }
-                            record_callbacks
-                                .entry((index, path.clone(), position))
-                                .or_default()
-                                .extend(children.iter().copied());
-                            pending.extend(children);
-                        }
-                    }
-                }
+                };
                 if matches!(
                     types.get(element),
                     Some(TypeKind::Closure { .. } | TypeKind::Function(_))
                 ) {
                     wraps_concrete |= matches!(types.get(element), Some(TypeKind::Closure { .. }));
-                    let children = Self::candidates(types, defs, all, element);
-                    if children.iter().any(has_captures) {
-                        wrappers.insert(body);
-                        callbacks
-                            .entry(index)
-                            .or_default()
-                            .extend(children.iter().copied());
-                        pending.extend(children);
+                    children_at(Vec::new(), element);
+                } else {
+                    let fields = MemberLayout::for_type(types, defs, ty)
+                        .ok_or(PrepareError::EnvironmentTooLarge)?;
+                    for (path, member) in fields {
+                        if let Some(callback) = member {
+                            children_at(path, callback);
+                        }
                     }
                 }
             }
             concrete_depth += usize::from(wraps_concrete);
         }
-        // A leaf contributes its captures once per layer. Only a callback
-        // that can wrap another callback multiplies the next layer.
-        let leaf_width = |alternatives: &BTreeSet<BodyId>| {
-            if alternatives.iter().any(|body| wrappers.contains(body)) {
-                return None;
-            }
-            Some(
-                alternatives
-                    .iter()
-                    .filter_map(|&id| defs.closure_capture_count(id))
-                    .max()
-                    .unwrap_or(0),
-            )
-        };
-        let mut leaf_slots = 0;
-        for (index, alternatives) in callbacks {
-            if let Some(slots) = leaf_width(&alternatives) {
-                leaf_slots += slots;
-            } else {
-                nested.insert(index);
-            }
-        }
-        // Each record field needs a holder. Only fields with a recursive
-        // alternative can add another layer of holders beneath that field.
-        let mut record_branches = 0;
-        for alternatives in record_callbacks.values() {
-            if let Some(slots) = leaf_width(alternatives) {
-                leaf_slots += slots;
-            } else {
-                record_branches += 1;
-            }
-        }
-        let branches = nested.len().max(member_width) + record_branches;
-        width = (width + leaf_slots)
-            .max(member_width)
-            .max(record_callbacks.len());
+        let branches = positions
+            .values()
+            .filter(|children| !children.is_disjoint(&wrappers))
+            .count();
         let mut budget = DEFAULT_ENV_CAPACITY;
-        let mut layers = 0;
-        while width > 0 && width <= budget && layers < MAX_FIELD_DEPTH {
-            budget -= width;
-            layers += 1;
-            width = width.saturating_mul(branches);
+        let mut layer = 1usize;
+        let mut depth = 0;
+        while layer > 0 && layer <= budget && depth < MAX_FIELD_DEPTH {
+            budget -= layer;
+            depth += 1;
+            layer = layer.saturating_mul(branches);
         }
-        let erased_depth = layers + usize::from(member_width > 0 || leaf_slots > 0);
-        // A terminal member or leaf uses its own holders. It does not
-        // consume another layer of recursive wrappers.
+        // The last recursive wrapper still owns the terminal handler.
+        let erased_depth = depth.max(1) + usize::from(!positions.is_empty());
         Ok(concrete_depth.min(MAX_FIELD_DEPTH).max(erased_depth))
     }
 
@@ -431,12 +382,10 @@ impl EnvironmentLayout {
             let mut nested = Vec::new();
             let mut record = BTreeMap::<_, CapturedField>::new();
             for &ty in &capture_types {
-                // A concrete array gets its member layout from InlineFields.
-                // An erased capture must reserve the same positional holders
-                // until dispatch can recover their field paths.
-                if capture_types.len() > 1
-                    && nominal_builtin(types, defs, ty) == Some(BuiltinType::Array)
-                {
+                // A captured array can itself be inside a record field
+                // allocated by InlineFields. Reserve its member holders
+                // here even when every alternative uses the same array type.
+                if nominal_builtin(types, defs, ty) == Some(BuiltinType::Array) {
                     let element = environment_element_type(types, defs, ty);
                     let paths = MemberLayout::for_type(types, defs, element)
                         .ok_or(PrepareError::EnvironmentTooLarge)?;
@@ -643,11 +592,30 @@ impl<'a> MemberLayout<'a> {
         types: &'a TypeInterner,
         definitions: &'a Definitions,
         element: TypeId,
-    ) -> Option<Vec<Vec<MemberStep>>> {
+    ) -> Option<MemberPaths> {
         let mut layout = Self::new(types, definitions);
         layout.arrays = Some(Vec::new());
         layout.collect(element)?;
-        layout.arrays
+        let mut callbacks = BTreeSet::new();
+        let mut references = BTreeSet::new();
+        for (path, ty) in layout.fields {
+            if path.contains(&MemberStep::Each) {
+                continue;
+            }
+            let prefixes = match ty.and_then(|ty| types.get(ty)) {
+                Some(TypeKind::Function(_) | TypeKind::Closure { .. }) => &mut callbacks,
+                Some(TypeKind::Reference { .. }) => &mut references,
+                _ => continue,
+            };
+            for len in 0..=path.len() {
+                prefixes.insert(path[..len].to_vec());
+            }
+        }
+        Some(MemberPaths {
+            arrays: layout.arrays?,
+            callbacks: callbacks.into_iter().collect(),
+            references: references.into_iter().collect(),
+        })
     }
 
     pub(super) fn for_type(

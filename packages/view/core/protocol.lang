@@ -1,0 +1,96 @@
+// Translate the platform's overloaded kind and key fields at the View boundary.
+import view/platform as p;
+import ./widget;
+
+export fn role_code(role: Role) -> i32 {
+    match (role) {
+        Role::None => 0, Role::Label => 1, Role::Button => 2, Role::Field => 3,
+        Role::Group => 4, Role::Slider => 5, Role::Checkbox => 6, Role::Radio => 7,
+        Role::Switch => 8, Role::Progress => 9,
+    }
+}
+
+fn key(code: i32) -> Key {
+    match (code) {
+        1 => Key::Tab, 2 => Key::Enter, 3 => Key::Space, 4 => Key::Escape,
+        5 => Key::Left, 6 => Key::Right, 7 => Key::Up, 8 => Key::Down,
+        9 => Key::Home, 10 => Key::End, 11 => Key::Backspace, 12 => Key::Delete,
+        13 => Key::SelectAll, 14 => Key::Copy, 15 => Key::Cut, 16 => Key::Paste,
+        17 => Key::Undo, 18 => Key::Redo, 19 => Key::PageUp, 20 => Key::PageDown,
+        21 => Key::DocumentStart, 22 => Key::DocumentEnd,
+        23 => Key::PreviousWord, 24 => Key::NextWord,
+        25 => Key::DeletePreviousWord, 26 => Key::DeleteNextWord,
+        _ => if (code >= 1001 && code <= 1024) { Key::Function(code - 1000) }
+            else if ((code >= 48 && code <= 57) || (code >= 65 && code <= 90)) { Key::Character(code) }
+            else { Key::Other(code) },
+    }
+}
+
+export enum Commit { Text, Cut, Paste }
+
+// Physical keys do not edit text. The platform sends a separate commit.
+export fn physical_key(key: Key) -> bool {
+    match (key) {
+        Key::Character(_) => true, Key::Function(_) => true,
+        Key::Other(code) => code >= 48, _ => false,
+    }
+}
+
+export enum Action {
+    Ready, Resize, Move, Down(i32), Up, Wheel, Cancel, Tick, Close(bool), Error, Appearance, Presented, Leave,
+    KeyDown(Key), KeyUp(Key), Commit(Commit), Preedit, Selection(bool),
+    Activate, Focus, Value(ValueAction), Reveal, Ignore,
+}
+
+export fn uses_displayed_text(action: Action) -> bool {
+    match (action) { Action::Commit(_) => true, Action::Selection(focus) => focus, _ => false, }
+}
+
+// Decode once, before a window queues input for a pending focus change.
+// Observers still receive the platform event, including extension payloads.
+export struct Delivery { action: Action; raw: p::Event; }
+
+export fn incoming(event: p::Event) -> Delivery {
+    Delivery { action: decode(event.input), raw: move event }
+}
+
+export fn changes_theme(action: Action) -> bool {
+    match (action) { Action::Ready => true, Action::Appearance => true, _ => false, }
+}
+
+export fn shift(e: p::Input) -> bool { (e.mods & 1) != 0 }
+export fn repeating(e: p::Input) -> bool { (e.mods & 16) != 0 }
+
+fn decode(e: p::Input) -> Action {
+    match (e.kind) {
+        1 => Action::Ready, 2 => Action::Resize, 3 => Action::Move,
+        4 => Action::Down(e.key), 5 => Action::Up, 6 => Action::Wheel,
+        7 => Action::KeyDown(key(e.key)), 8 => Action::KeyUp(key(e.key)),
+        9 => Action::Commit(match (key(e.key)) {
+            Key::Cut => Commit::Cut, Key::Paste => Commit::Paste, _ => Commit::Text,
+        }),
+        10 => Action::Preedit, 11 => Action::Cancel, 12 => Action::Tick,
+        13 => Action::Close(e.key == 0), 14 => Action::Error, 15 => Action::Appearance, 16 => Action::Presented,
+        17 => match (e.key) {
+            0 => Action::Activate, 1 => Action::Focus,
+            2 => Action::Value(ValueAction::Set(e.x)),
+            3 => Action::Value(ValueAction::Increment),
+            4 => Action::Value(ValueAction::Decrement),
+            5 => Action::Reveal, _ => Action::Ignore,
+        },
+        18 => Action::Leave,
+        20 => Action::Selection(e.key == 0),
+        _ => Action::Ignore,
+    }
+}
+
+export fn context(delivery: &Delivery) -> WidgetInput {
+    let e = (*delivery).raw.input;
+    let (pointer, clicks) = match ((*delivery).action) {
+        Action::Down(n) => (true, n), Action::Move => (true, 0), Action::Up => (true, 0), _ => (false, 0),
+    };
+    WidgetInput { window: e.window, frame: e.frame, time_ms: e.time_ms,
+        x: if (pointer) { e.x } else { 0.0 }, y: if (pointer) { e.y } else { 0.0 }, clicks: clicks,
+        shift: shift(e), control: (e.mods & 2) != 0, alt: (e.mods & 4) != 0,
+        meta: (e.mods & 8) != 0, repeat: repeating(e) }
+}

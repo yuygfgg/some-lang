@@ -57,22 +57,20 @@ fn text_flow() -> View<i64> {
     scrollable(move body).into_view()
 }
 
-fn activate(signal: Signal) -> i64 {
-    match (move signal) { Signal::Press => 3, _ => abort(), }
-}
+fn activate(press: ()) -> i64 { 3 }
 
 fn compound(first: bool) -> View<i64> {
     let items = [button("Child").on_press(2).width(72).height(28).into_view()];
-    let control = custom::<i64>(77, "Group", button_state(), []).role(2);
+    let control = custom::<ButtonState, i64>("Group", button_state(), ()).role(Role::Button);
     let inset = if (first) { 2.0 } else { 48.0 };
     let place = |space: &layout::Space, children: &mut [layout::Child]| {
         children[0].bounds.x = inset;
         layout::Size { w: inset + children[0].bounds.w, h: children[0].bounds.h }
     };
     if (first) {
-        (move control).on_action(activate).children(move items, move place).into_view()
+        (move control).on_event(activate).children(move items, move place).into_view()
     } else {
-        (move control).children(move items, move place).on_action(activate).into_view()
+        (move control).children(move items, move place).on_event(activate).into_view()
     }
 }
 

@@ -9,12 +9,12 @@ or handle interaction between application updates.
 
 | Topic | Reference |
 | --- | --- |
-| State | [`Widget`](#widget-interface) · [Mount and refresh](#mount-and-refresh) |
-| Input | [`interact`](#interact) · [`Interaction`](#interaction-struct) · [`Phase`](#phase) · [`Capture`](#capture) · [Capture and activation](#capture-and-activation) |
+| State | [`Widget`](#widget-interface) · [`Instance`](#instance-struct) · [Mount and refresh](#mount-and-refresh) |
+| Input | [`interact`](#interact) · [`Interaction`](#interaction-struct) · [`WidgetInput`](#widgetinput-struct) · [`widget_input`](#widget_input) · [`Phase`](#phase) · [`Key`](#key) · [`ValueAction`](#valueaction) · [`Capture`](#capture) · [Capture and activation](#capture-and-activation) |
 | Hit regions | [`Region`](#region-struct) · [`region`](#region) · [`.named`](#name_region) · [`.regions`](builders.md#custom_regions) |
-| Results | [`Reply`](#reply-struct) · [`idle`](#idle) · [`Signal`](#signal) · [Redraw and timers](#redraw-and-timers) |
+| Results | [`Reply`](#reply-struct) · [`Effects`](#effects-struct) · [`idle`](#idle) · [Events](#events) · [Redraw and timers](#redraw-and-timers) |
 | Drawing | [`Drawing`](#drawing-struct) · [`draw_widget`](#draw_widget) |
-| Examples | [`button_state`](#button_state) · [Timed feedback](#timed-feedback) · [Palette](controls/README.md#color-palette) |
+| Examples | [`ButtonState`](#buttonstate-struct) · [`button_state`](#button_state) · [Timed feedback](#timed-feedback) · [Palette](controls/README.md#color-palette) |
 
 See the [application guide](README.md), [builders](builders.md),
 [styles](styles.md), [layout and hit testing](layout.md) and
@@ -26,46 +26,74 @@ covers owned receivers with dynamic dispatch.
 
 ### `Widget` interface
 
-Group the interaction and drawing operations required for a state object.
+Associate each state type `S` with its props `P` and event type `E`.
 
-`interface Widget = interact + draw_widget;`
+`interface Widget<P, E> = interact<P, E> + draw_widget<P>;`
 
-Implement both operations for the same type. Pass `boxed(state)` to
-[`custom`](builders.md#custom) as a `Box<dyn Widget>`. Give the control a
-size and an accessible name. Add [children](custom_layout.md#custom_children)
-when it manages other views. Set [`.role(...)`](builders.md#custom_role)
+Implement [`interact`](#interact) and [`draw_widget`](#draw_widget) for
+the same state and props. Use a distinct state struct for each control
+that needs independent state on replacement. A control with no local
+data can use an empty struct. Use `()` for empty props or a press event.
+
+Pass the state and props to [`custom`](builders.md#custom). Give the
+control a size and an accessible name. Add [children](custom_layout.md#custom_children)
+when the control manages other views. Set [`.role(...)`](builders.md#custom_role)
 when the default group role does not describe the control.
+
+### `Instance` struct
+
+Keep a widget's state, props and optional callbacks together before conversion.
+
+```text
+struct Instance<S: Widget<P = _, E = _>> {
+    state: S;
+    props: P;
+    range: Option<fn(&Drawing, &P) -> platform::ValueRange>;
+    regions: Option<fn(platform::Rect, platform::Rect, &P) -> Array<Region>>;
+}
+```
+
+- `state` — Local state that survives a compatible build.
+- `props` — Owned inputs for this build. Copy borrowed model data before
+  the model changes.
+- `range` — Optional [accessibility range](builders.md#custom_range).
+- `regions` — Optional [hit targets](builders.md#custom_regions).
+
+The [`Custom`](builders.md#custom-struct) builder exposes the instance as
+`widget`. A test can call `interact` directly on that instance.
+[`.into_view()`](builders.md#custom_view) hides the concrete instance type
+and keeps the application's message type.
 
 ### Mount and refresh
 
-1. The view supplies a type tag, an initial state object and an owned
-   `Array<i64>` of inputs.
-2. A new node takes the state object and receives `Mount`.
-3. A compatible node keeps its previous state, drops the unused initial
-   object and receives `Refresh` with the new inputs.
-4. Each callback borrows the current input slice for that call only.
+The runtime validates all sibling keys and node matches before moving
+state. A failed plan leaves the mounted tree intact.
 
-Use one data format per tag. Copy stable IDs into the widget when a drag
-must survive a rebuild. On `Refresh`, check that those IDs still exist.
-A changed tag, different parent or incompatible [key](builders.md#key)
-creates new state. Put durable values such as saved edits in the model.
-Use normal ownership and drop handlers for cleanup. `Cancel` only ends
-a pending interaction.
+| Match | State | Props and callbacks | First phase after the build |
+| --- | --- | --- | --- |
+| New node | Initial state | Current build | `Mount` |
+| Compatible node | Previous state | Current build | `Refresh` |
+
+A different parent, [key](builders.md#key) or state type creates a new
+instance. A compatible build drops the unused initial state, previous
+props and old handlers. Check saved item IDs against the new props on
+`Refresh`. Keep durable values such as saved edits in the model.
+Use drop handlers for cleanup. `Cancel` only ends a pending interaction.
 
 ## Input
 
 ### `interact`
 
-Handle one phase and return requests for the runtime.
+Handle one phase and return local requests and an optional event.
 
-`interface<W> fn interact(w: &mut W, event: &Interaction, data: &[i64]) -> Reply;`
+`interface<S -> P, E> fn interact(state: &mut S, props: &P, input: &Interaction) -> Reply<E>;`
 
 **Args**
-- `w` — Exclusive borrow of the mounted state.
-- `event` — Phase, displayed bounds and platform input for this call.
-- `data` — Current build's input values. The widget author defines their units.
+- `state` — Exclusive borrow of the mounted state.
+- `props` — Current build's inputs for this call.
+- `input` — Phase, displayed bounds and input context for this call.
 
-**Returns** — A [`Reply`](#reply-struct). Start with [`idle()`](#idle).
+**Returns** — A [`Reply<E>`](#reply-struct). Start with [`idle::<E>()`](#idle).
 Set only the requests for this phase. Finish the call promptly so the UI
 task can drain other events.
 
@@ -75,7 +103,7 @@ Describe the current delivery to one widget.
 
 ```text
 struct Interaction {
-    phase: Phase; bounds: platform::Rect; input: platform::Input;
+    phase: Phase; bounds: platform::Rect; input: WidgetInput;
     inside: bool; region: Option<i64>; displayed_range: platform::ValueRange;
     focused: bool; reduced_motion: bool;
 }
@@ -85,9 +113,8 @@ struct Interaction {
 - `bounds` — Logical window rectangle of the displayed widget. Before the
   first presentation it can be empty. During `Refresh` it can still describe
   the previous layout.
-- `input` — [Platform record](platform/README.md#input-struct).
-  Subtract the bounds origin to obtain local pointer coordinates.
-  `Mount` and `Refresh` use kind zero and the current UI time.
+- `input` — [Pointer coordinates, time and modifiers](#widgetinput-struct).
+  The phase carries the key or value request.
 - `inside` — For captured input, the current hit still belongs to this widget.
   Clipping or a control above the pointer can make this false.
 - `region` — Local key under the pointer or the target of an accessibility
@@ -100,23 +127,80 @@ struct Interaction {
 - `reduced_motion` — Resolved motion preference. Skip unnecessary animation
   when this value is true.
 
+### `WidgetInput` struct
+
+Describe the context of a widget interaction.
+
+```text
+struct WidgetInput {
+    window: u64; frame: u64; time_ms: u64;
+    x: f64; y: f64; clicks: i32;
+    shift: bool; control: bool; alt: bool; meta: bool; repeat: bool;
+}
+```
+
+- `window`, `frame` — Application window key and displayed frame number.
+- `time_ms` — Monotonic time in milliseconds. `Mount` and `Refresh` use the current UI time.
+- `x`, `y` — Logical window coordinates for pointer phases. Subtract the bounds origin for local coordinates.
+- `clicks` — Click count on `Down`. Zero for other phases.
+- `shift`, `control`, `alt`, `meta` — Modifier keys held during delivery.
+- `repeat` — Whether the platform repeated the key.
+
+### `widget_input`
+
+Create an empty input context for a direct call to `interact`.
+
+`fn widget_input() -> WidgetInput`
+
+**Returns** — A context with zero coordinates, counts and time, and all flags clear.
+See [the button example](#button_state) and [timed feedback](#timed-feedback).
+
 ### `Phase`
 
 Distinguish setup, pointer routing, keyboard actions and timer delivery.
 
-`enum Phase { Mount, Refresh, Down, Move, Up, Cancel, Key, Activate, Tick }`
+`enum Phase { Mount, Refresh, Down, Move, Up, Cancel, Key(Key), Value(ValueAction), Activate, Tick }`
 
 | Phase | When to handle it |
 | --- | --- |
 | `Mount` | Initialize a new object before its first layout. |
-| `Refresh` | Reconcile retained state with the latest input data. |
+| `Refresh` | Reconcile retained state with the latest props. |
 | `Down` | A primary press hit this widget on the displayed frame. |
 | `Move` | Update a captured interaction, including motion outside the widget. |
 | `Up` | Finish the captured press or drag. Check `inside` before a normal click. |
 | `Cancel` | Discard a captured interaction without committing it. |
-| `Key` | Process a focused key press or a [slider request](platform/README.md#accessibility-actions). Inspect `input.kind`, `input.key` and `input.mods`. |
+| `Key(key)` | Handle a focused [key press](#key). Check `input.shift` for modified navigation. |
+| `Value(action)` | Apply an [accessibility request](#valueaction) to a slider. |
 | `Activate` | Perform one keyboard or accessibility activation. |
 | `Tick` | Process the widget's elapsed deadline. |
+
+### `Key`
+
+Identify a physical key or an editing command.
+
+```text
+enum Key {
+    Tab, Enter, Space, Escape, Left, Right, Up, Down, Home, End,
+    Backspace, Delete, SelectAll, Copy, Cut, Paste, Undo, Redo, PageUp, PageDown,
+    DocumentStart, DocumentEnd, PreviousWord, NextWord, DeletePreviousWord, DeleteNextWord,
+    Character(i32), Function(i32), Other(i32),
+}
+```
+
+`Character` carries an uppercase ASCII letter or digit code. `Function` carries
+a number from 1 to 24. `Other` preserves an unrecognized platform key code.
+Text insertion uses a separate commit. View handles focus traversal and
+delivers Enter and Space activation as `Phase::Activate` on release.
+
+### `ValueAction`
+
+Request a change in the units of the widget's [range](builders.md#custom_range).
+
+`enum ValueAction { Set(f64), Increment, Decrement }`
+
+- `Set(value)` — Request an absolute value. Check that it is finite before converting it.
+- `Increment`, `Decrement` — Move by one step toward the maximum or minimum.
+  The widget decides how arrow keys map to those directions.
 
 ### `Capture`
 
@@ -139,7 +223,7 @@ timeline inside a carousel.
 Request `Capture::Click` or `Capture::Drag` on `Down` to receive the
 subsequent `Move` and `Up` events.
 Ordinary hover updates [`Drawing.hovered`](#drawing-struct). Hover alone
-does not deliver a drag. A plain click emits `Signal::Press` once on
+does not deliver a drag. A button emits `()` once on
 an inside release. Handle `Activate` as an alternative trigger. Emitting
 also on `Down` would perform the action twice.
 
@@ -201,15 +285,15 @@ import view;
 import /fmt as fmt;
 
 fn main() -> void {
-    let bar = custom::<i64>(1, "Direction", button_state(), [])
-        .regions(|r, clip, data| [
+    let bar = custom::<ButtonState, i64>("Direction", button_state(), ())
+        .regions(|r, clip, props| [
             region(7, platform::rect(r.x, r.y, 40.0, r.h), 4.0).named("Back"),
             region(9, platform::rect(r.x + 48.0, r.y, 40.0, r.h), 4.0).named("Next"),
-        ]).into_view();
+        ]);
     let rect = platform::rect(0.0, 0.0, 88.0, 40.0);
-    match (move bar.root.regions) {
+    match (move bar.widget.regions) {
         Option::Some(@prepare) => {
-            let areas = prepare(rect, rect, &[]);
+            let areas = prepare(rect, rect, &bar.widget.props);
             @(fmt::println) { areas[1].key };
         },
         _ => abort(),
@@ -228,12 +312,22 @@ local size changes, activation after reordering and a popup on one region.
 
 ### `Reply` struct
 
-Request changes to capture, focus, drawing, scheduling or the model.
+Return local effects and an event of the control's own type.
+
+`struct Reply<E> { effects: Effects; event: Option<E>; }`
+
+- `effects` — Requests for the runtime. These apply even without a listener.
+- `event` — At most one owned [event](#events) for the application binding.
+  The runtime discards events from `Mount`, `Refresh` and `Cancel`.
+
+### `Effects` struct
+
+Request changes to capture, focus, drawing, layout or scheduling.
 
 ```text
-struct Reply {
+struct Effects {
     capture: Capture; focus: bool; redraw: bool;
-    size: Option<layout::Size>; deadline: Option<u64>; signal: Option<Signal>;
+    size: Option<layout::Size>; deadline: Option<u64>;
 }
 ```
 
@@ -245,46 +339,40 @@ struct Reply {
   and paint. A compatible rebuild keeps the request. Explicit dimensions
   and parent constraints still apply.
 - `deadline` — Optional absolute monotonic time in milliseconds for this widget.
-- `signal` — At most one owned signal for the application binding.
-  The runtime discards signals from `Mount`, `Refresh` and `Cancel`.
 
 ### `idle`
 
 Create a reply with no requests.
 
-`fn idle() -> Reply`
+`fn idle<E>() -> Reply<E>`
 
 **Returns** — Capture is `Capture::None`. Focus and redraw are false.
 All three optional fields are `Option::None`. An idle reply preserves the
 current intrinsic size and deadline.
 
-### `Signal`
+### Events
 
-Carry an owned action from the widget to its message converter.
+Use the smallest type that expresses the control's output. For example,
+a [scrollbar](controls/README.md#scrollbar) proposes a new offset as `f64`.
+The [palette](controls/README.md#color-palette) distinguishes selection
+and reordering with its own enum. Events can contain owned arrays or boxes.
 
-`enum Signal { Press, Input(str::String), Scroll(f64), ScrollXY(f64, f64), Value(i64), Reorder(i64, i64) }`
+Use [`.on_event(...)`](builders.md#custom_event) to convert an event to `M`.
+The handler takes ownership of the event. A handler can receive
+successive events. Each [`.map(...)`](builders.md#map) converts the
+resulting message once. The runtime processes the batch before the next
+application build.
 
-- `Press` — One activation without a payload.
-- `Input` — Complete proposed text as an owned string from `import /string as str;`.
-- `Scroll` — Absolute vertical scroll position in logical units.
-- `ScrollXY` — Absolute horizontal and vertical offsets of a horizontal
-  or [two-axis viewport](builders.md#both_axes) in logical units.
-- `Value` — Integer value or stable item ID defined by the widget.
-- `Reorder` — Source and destination IDs for moving an item.
-
-Use [`.on_action(...)`](builders.md#on_action) to convert a custom
-signal to `M`. Without a binding, local requests still take effect.
 A built-in [`.on_press(...)`](builders.md#on_press) binding transfers
 one owned message. The next application build supplies a new binding.
-The custom converter can handle successive signals.
 
 ### Redraw and timers
 
-Set `redraw` when local state changes pixels. This can repaint the window
+Set `reply.effects.redraw` when local state changes pixels. This can repaint the window
 without invoking the application's view function. To change layout,
 emit a message and return new dimensions from the next build.
 
-Set `deadline = Option::Some(time)` to replace the current deadline.
+Set `reply.effects.deadline = Option::Some(time)` to replace the current deadline.
 Use the same clock as `event.input.time_ms`. The runtime schedules the
 earliest pending work across widgets. A wake can arrive late or serve
 several widgets. The runtime clears a due deadline before delivering
@@ -320,12 +408,12 @@ struct Drawing {
 
 Append drawing commands for the mounted state.
 
-`interface<W> fn draw_widget(w: &mut W, drawing: &Drawing, data: &[i64], scene: &mut platform::Scene) -> void;`
+`interface<S, P> fn draw_widget(state: &mut S, props: &P, drawing: &Drawing, scene: &mut platform::Scene) -> void;`
 
 **Args**
-- `w` — Exclusive borrow of the state, available for a local drawing cache.
+- `state` — Exclusive borrow of the state, available for a local drawing cache.
+- `props` — Current build's inputs.
 - `drawing` — Context for this paint pass.
-- `data` — Current build's inputs.
 - `scene` — Exclusive borrow of the window's partially recorded frame.
 
 **Effect** — Append [drawing commands](platform/README.md#drawing-operations)
@@ -338,14 +426,22 @@ Use [`.clip()`](builders.md#clip) to limit output to the widget bounds.
 The callback can run more than once for the same state. Advance animation
 in `interact` so that a repaint alone cannot advance the model.
 
+### `ButtonState` struct
+
+Handle pointer and keyboard activation for a button.
+
+`struct ButtonState {}`
+
+The state has no fields. Its props and event types are both `()`.
+
 ### `button_state`
 
 Create the built-in pointer and keyboard behavior for a button.
 
-`fn button_state() -> Box<dyn Widget>`
+`fn button_state() -> ButtonState`
 
 **Returns** — A fresh state object. It requests focus and `Capture::Click` on
-`Down`. It emits `Press` on an inside `Up` or `Activate`. Its drawing
+`Down`. It emits `()` on an inside `Up` or `Activate`. Its drawing
 operation is empty. The [button builder](builders.md#button) supplies
 the content and style.
 
@@ -358,16 +454,16 @@ import /fmt as fmt;
 fn main() -> void {
     let @button = button_state();
     let @event = Interaction { phase: Phase::Down,
-        bounds: platform::rect(0.0, 0.0, 64.0, 32.0), input: platform::input(4),
+        bounds: platform::rect(0.0, 0.0, 64.0, 32.0), input: widget_input(),
         inside: true, region: Option::None, displayed_range: platform::no_range(), focused: false, reduced_motion: false };
-    let down = interact(&mut *button, &event, &[]);
-    match (down.capture) { Capture::Click => {}, _ => abort(), }
-    if (!down.focus) { abort(); }
+    let props = ();
+    let down = interact(&mut button, &props, &event);
+    match (down.effects.capture) { Capture::Click => {}, _ => abort(), }
+    if (!down.effects.focus) { abort(); }
     event.phase = Phase::Up;
-    event.input.kind = 5;
-    let up = interact(&mut *button, &event, &[]);
-    match (move up.signal) {
-        Option::Some(Signal::Press) => { @(fmt::println) { "pressed" }; },
+    let up = interact(&mut button, &props, &event);
+    match (move up.event) {
+        Option::Some(_) => { @(fmt::println) { "pressed" }; },
         _ => abort(),
     }
 }
@@ -381,8 +477,7 @@ pressed
 
 **Example — flash a custom control on activation**
 
-The widget owns the flash state. Its first input value gives the resting
-color. The test calls the handler directly and checks the absolute deadline.
+The widget owns the flash state. Its props supply the resting color. The test calls the handler directly and checks the absolute deadline.
 A real window also calls `draw_widget` after the redraw request.
 
 ```some-lang
@@ -390,60 +485,60 @@ import view;
 import /fmt as fmt;
 
 struct Pad { lit: bool; }
+struct Colors { resting: u32; }
+enum PadEvent { Fired }
 
-impl interact(s: &mut Pad, e: &Interaction, data: &[i64]) -> Reply {
-    let @reply = idle();
+impl interact<Colors, PadEvent>(s: &mut Pad, props: &Colors, e: &Interaction) {
+    let @reply = idle::<PadEvent>();
     let activate = match ((*e).phase) {
-        Phase::Down => { reply.capture = Capture::Click; reply.focus = true; false },
+        Phase::Down => { reply.effects.capture = Capture::Click; reply.effects.focus = true; false },
         Phase::Up => (*e).inside,
         Phase::Activate => true,
         Phase::Tick => {
-            reply.redraw = (*s).lit;
+            reply.effects.redraw = (*s).lit;
             (*s).lit = false;
             false
         },
         _ => false,
     };
     if (activate) {
-        reply.signal = Option::Some(Signal::Press);
+        reply.event = Option::Some(PadEvent::Fired);
         if (!(*e).reduced_motion) {
             (*s).lit = true;
-            reply.redraw = true;
-            reply.deadline = Option::Some((*e).input.time_ms + 100);
+            reply.effects.redraw = true;
+            reply.effects.deadline = Option::Some((*e).input.time_ms + 100);
         }
     }
     move reply
 }
 
-impl draw_widget(s: &mut Pad, d: &Drawing, data: &[i64],
+impl draw_widget<Colors>(s: &mut Pad, props: &Colors, d: &Drawing,
     scene: &mut platform::Scene) -> void {
-    let color = if ((*s).lit) { (*d).theme.accent } else { data[0] as u32 };
+    let color = if ((*s).lit) { (*d).theme.accent } else { (*props).resting };
     push(&mut (*scene).commands, platform::draw(1, (*d).bounds, color));
 }
 
-fn pad() -> View<Signal> {
-    custom(10, "Pulse", boxed(Pad { lit: false }), [0xff687080])
-        .role(2).on_action(|signal| move signal).width(64).height(32).into_view()
+fn pad() -> Custom<Pad, i64> {
+    custom("Pulse", Pad { lit: false }, Colors { resting: 0xff687080 })
+        .role(Role::Button).on_event(|event| match (event) { PadEvent::Fired => 1, })
+        .width(64).height(32)
 }
 
 fn main() -> void {
     let @item = pad();
-    let @input = platform::input(17);
+    let @input = widget_input();
     input.time_ms = 300;
     let event = Interaction { phase: Phase::Activate,
         bounds: platform::rect(0.0, 0.0, 64.0, 32.0), input: input,
         inside: true, region: Option::None, displayed_range: platform::no_range(), focused: true, reduced_motion: false };
-    match (move item.root.widget) {
-        Option::Some(@w) => {
-            let r = interact(&mut *w, &event, &item.root.data[..]);
-            if (!r.redraw) { abort(); }
-            match (r.deadline) {
-                Option::Some(due) => { @(fmt::println) { due }; },
-                _ => abort(),
-            }
-        },
+    let reply = interact(&mut item.widget.state, &item.widget.props, &event);
+    if (!reply.effects.redraw) { abort(); }
+    match (move reply.event) { Option::Some(PadEvent::Fired) => {}, _ => abort(), }
+    match (reply.effects.deadline) {
+        Option::Some(due) => { @(fmt::println) { due }; },
         _ => abort(),
     }
+    let view = (move item).into_view();
 }
 ```
 

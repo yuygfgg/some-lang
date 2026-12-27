@@ -1727,10 +1727,13 @@ impl<'a> ProgramSolver<'a> {
                         | CallTarget::Join
                 )
             {
+                // A reference can be in a field or in an array's member
+                // summary. Keep the referent's Full fact with the partition
+                // that supplies its loan when argument tags disappear.
                 let holders: BTreeSet<_> = arguments
                     .iter()
                     .filter_map(|a| shape.direct_local_slot(a.operand.as_local()?))
-                    .flat_map(|s| std::iter::once(s).chain(shape.field_descendants(s)))
+                    .flat_map(|s| shape.value_slots(s))
                     .filter(|&s| {
                         shape.slot_convention(s)
                             == Some(super::shape::OwnershipConvention::Reference)

@@ -12,6 +12,32 @@ use program::{capability_rejection as rejected, checked as accepted};
 const RECORD: &str = "struct R { a: i64; b: i64; }\n";
 
 #[test]
+fn a_field_slice_keeps_its_array_borrowed_and_its_siblings_writable() {
+    let source = r#"
+struct Counter { value: i64; }
+struct Row { counter: Counter; values: Array<i64>; }
+fn add(n: &mut Counter, data: &mut [i64]) -> i64 {
+    (*n).value += 1;
+    data[0] + (*n).value
+}
+fn main() -> void {
+    let @row = Row { counter: Counter { value: 1 }, values: [4] };
+    if (add(&mut row.counter, &mut row.values[..]) != 6) { abort(); }
+    let view = &row.values[..];
+    row.counter.value += 1;
+    if (view[0] != 4) { abort(); }
+}
+"#;
+    program::run("borrow_field_slice.lang", source);
+    for conflict in ["push(&mut row.values, 5);", "drop row.values;", "drop row;"] {
+        rejected(
+            "live_field_slice.lang",
+            &source.replace("row.counter.value += 1;", conflict),
+        );
+    }
+}
+
+#[test]
 fn matching_an_unknown_tag_restores_only_its_present_inline_fields() {
     let source = r#"
         import /fmt/raw as out;

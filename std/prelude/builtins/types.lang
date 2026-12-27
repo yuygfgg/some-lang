@@ -19,6 +19,11 @@ enum Option<T> { Some(T), None }
 // The ? operator extracts Ok and returns early on Err.
 enum Result<T, E> { Ok(T), Err(E) }
 
+// D is the dynamic receiver. The caller supplies T explicitly. The compiler
+// checks the receiver tag and borrows the matching payload in place.
+interface<D, T> fn dyn_ref(view: &D) -> Option<&T>;
+interface<D, T> fn dyn_mut(view: &mut D) -> Option<&mut T>;
+
 // Physical row indices form the sequence first + i * step for 0 <= i < count.
 struct RowLayout {
     first: usize;

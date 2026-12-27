@@ -2,6 +2,7 @@ import /bytes as bytes;
 import /collections as c;
 import ./layout as l;
 import ./widget as w;
+import ./protocol as protocol;
 import ./tree as t;
 import view/platform as p;
 
@@ -89,7 +90,7 @@ export fn describe(groups: &[Group], owner: u64, clip: p::Rect, out: &mut p::Sce
             if (r.w <= 0.0 || r.h <= 0.0 || len(name) == 0) { continue; }
             let offset = len(&(*out).bytes[..]);
             bytes::append(&mut (*out).bytes, name);
-            push(&mut (*out).nodes, p::Semantic { id: (*item).id, role: 2, flags: 0,
+            push(&mut (*out).nodes, p::Semantic { id: (*item).id, role: protocol::role_code(w::Role::Button), flags: 0,
                 rect: r, caret: r, offset: offset, length: len(name), value_offset: 0,
                 value_length: 0, anchor: 0, cursor: 0, range: p::no_range(),
                 replace_start: 0, replace_length: 0 });

@@ -19,8 +19,8 @@ fn wrong_paint() -> Paint {
 }
 
 struct Partial {}
-impl interact(state: &mut Partial, input: &Interaction, data: &[i64]) -> Reply { idle() }
+impl interact<(), ()>(state: &mut Partial, props: &(), input: &Interaction) -> Reply<()> { idle() }
 
 fn main() -> void {
-    let item: View<i64> = custom(1, "Partial", boxed(Partial {}), []).into_view();
+    let item: View<i64> = custom("Partial", Partial {}, ()).into_view();
 }

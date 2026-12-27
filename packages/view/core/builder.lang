@@ -6,9 +6,13 @@ import ./layout as l;
 import ./style as s;
 import ./actions as a;
 import ./widget as w;
+import ./control as control;
 import ./document as doc;
 
-export enum Kind { Label, Row, Column, Fragment, Stack, Container, Scroll, Button, Field, Image, Video, Custom, Carousel, Overlay, Canvas, Editor, Dialog }
+export enum Kind {
+    Label, Row, Column, Fragment, Stack, Container, Scroll, Button, Field,
+    Image, Video(u64), Custom, Carousel(CarouselProps), Overlay, Canvas, Editor(i64), Dialog,
+}
 
 export struct Settings {
     box: l::BoxSpec;
@@ -40,17 +44,13 @@ export struct Description {
     label: Array<u8>;
     value: Array<u8>;
     buffer: Option<doc::Buffer>;
-    resource: u64;
-    data: Array<i64>;
     rule: Rule;
-    widget: Option<Box<dyn w::Widget>>;
+    widget: Option<control::Control>;
     painter: Option<fn(&w::Drawing, &mut p::Scene) -> void>;
     layout_rule: Option<fn(&l::Space, &mut [l::Child]) -> l::Size>;
-    range: Option<fn(&w::Drawing, &[i64]) -> p::ValueRange>;
-    regions: Option<fn(p::Rect, p::Rect, &[i64]) -> Array<w::Region>>;
     anchor_region: Option<i64>;
     bound: bool;
-    role: i32;
+    role: w::Role;
     checked: bool;
 }
 
@@ -73,7 +73,11 @@ export struct Field<M> {
     private submit: Option<M>;
 }
 export struct TextEditor<M> { private view: View<M>; private changed: Option<M>; }
-export struct Custom<M> { private view: View<M>; private listener: Option<fn(w::Signal) -> M>; }
+export struct Custom<S: w::Widget<P = _, E = _>, M> {
+    widget: w::Instance<S>;
+    private view: View<M>;
+    private listener: Option<fn(E) -> M>;
+}
 
 fn settings(flow: l::Flow) -> Settings {
     Settings { box: l::spec(flow, -1, 1), key: Option::None, focus: Option::None, theme: s::theme(),
@@ -83,9 +87,9 @@ fn settings(flow: l::Flow) -> Settings {
 
 fn description(kind: Kind, flow: l::Flow) -> Description {
     Description { kind: kind, settings: settings(flow), span: 1, label: array(), value: array(),
-        resource: 0, buffer: Option::None, data: array(), rule: Rule::Default, widget: Option::None,
-        layout_rule: Option::None, painter: Option::None, range: Option::None,
-        regions: Option::None, anchor_region: Option::None, bound: false, role: 0, checked: false }
+        buffer: Option::None, rule: Rule::Default, widget: Option::None,
+        layout_rule: Option::None, painter: Option::None,
+        anchor_region: Option::None, bound: false, role: w::Role::None, checked: false }
 }
 
 fn leaf<M>(root: Description) -> View<M> {
@@ -160,14 +164,14 @@ export fn scrollable<M>(body: View<M>) -> Scroll<M> {
 export fn text(label: &[u8]) -> Label {
     let @root = description(Kind::Label, l::Flow::Leaf);
     bytes::append(&mut root.label, label);
-    root.role = 1;
+    root.role = w::Role::Label;
     Label { root: move root }
 }
 
 export fn text_owned(value: str::String) -> Label {
     let @root = description(Kind::Label, l::Flow::Leaf);
     root.label = str::into_bytes(move value);
-    root.role = 1;
+    root.role = w::Role::Label;
     Label { root: move root }
 }
 
@@ -185,15 +189,12 @@ export fn image(path: &[u8]) -> Label {
 }
 
 export fn video_surface(stream: u64) -> Label {
-    let @root = description(Kind::Video, l::Flow::Leaf);
-    root.resource = stream;
-    Label { root: move root }
+    Label { root: description(Kind::Video(stream), l::Flow::Leaf) }
 }
 
 fn button_root() -> Description {
     let @root = description(Kind::Button, l::Flow::Stack);
-    root.role = 2;
-    root.widget = Option::Some(w::button_state());
+    root.role = w::Role::Button;
     root.settings.box.padding = l::edges(9.0, 16.0);
     root.settings.box.align = l::Align::Center;
     root.settings.box.justify = l::Align::Center;
@@ -231,7 +232,7 @@ export fn layout_style<M>(@b: Layout<M>, f: fn(&s::Theme) -> s::Paint) -> Layout
 
 fn field(kind: Kind, name: &[u8]) -> Description {
     let @root = description(kind, l::Flow::Leaf);
-    root.role = 3;
+    root.role = w::Role::Field;
     root.settings.box.radius = 8.0;
     root.settings.box.padding = l::edges(9.0, 12.0);
     root.settings.box.min_w = 72.0;
@@ -248,12 +249,11 @@ export fn text_input<M>(placeholder: &[u8], value: &[u8]) -> Field<M> {
 }
 
 export fn text_editor<M>(label: &[u8], buffer: &doc::Buffer) -> TextEditor<M> {
-    let @root = field(Kind::Editor, label);
+    let @root = field(Kind::Editor((*buffer).id), label);
     root.settings.box.hit = true;
     root.settings.box.height = l::Length::Fill;
     root.settings.box.min_h = 42.0;
     root.settings.flags = 16;
-    root.resource = bit_cast((*buffer).id);
     root.buffer = Option::Some(clone(buffer));
     TextEditor { view: leaf(move root), changed: Option::None }
 }
@@ -297,23 +297,25 @@ export fn on_submit<M>(@field: Field<M>, message: M) -> Field<M> = .on_submit {
     move field
 }
 
-export fn custom<M>(tag: u64, label: &[u8], state: Box<dyn w::Widget>, data: Array<i64>) -> Custom<M> {
+fn instance<S: w::Widget<P = _, E = _>>(state: S, props: P) -> w::Instance<S> {
+    w::Instance { state: move state, props: move props, range: Option::None, regions: Option::None }
+}
+
+export fn custom<S: w::Widget<P = _, E = _>, M>(label: &[u8], state: S, props: P) -> Custom<S, M> {
     let @root = description(Kind::Custom, l::Flow::Leaf);
-    root.widget = Option::Some(move state);
-    root.resource = tag;
-    root.role = 4;
+    root.role = w::Role::Group;
     root.settings.box.hit = true;
-    root.data = move data;
     bytes::append(&mut root.label, label);
-    Custom { view: leaf(move root), listener: Option::None }
+    Custom { widget: instance(move state, move props), view: leaf(move root), listener: Option::None }
 }
 
-export fn custom_children<M>(c: Custom<M>, children: Array<View<M>>,
-    rule: fn(&l::Space, &mut [l::Child]) -> l::Size) -> Custom<M> = .children {
-    Custom { view: arranged(move c.view.root, move children, move rule), listener: move c.listener }
+export fn custom_children<S: w::Widget<P = _, E = _>, M>(c: Custom<S, M>, children: Array<View<M>>,
+    rule: fn(&l::Space, &mut [l::Child]) -> l::Size) -> Custom<S, M> = .children {
+    Custom { widget: move c.widget, view: arranged(move c.view.root, move children, move rule),
+        listener: move c.listener }
 }
 
-export fn on_action<M>(@c: Custom<M>, f: fn(w::Signal) -> M) -> Custom<M> = .on_action {
+export fn custom_event<S: w::Widget<P = _, E = _>, M>(@c: Custom<S, M>, f: fn(E) -> M) -> Custom<S, M> = .on_event {
     c.listener = Option::Some(move f);
     move c
 }
@@ -337,7 +339,8 @@ fn bind_root<M>(@view: View<M>, action: a::Binding<M>) -> View<M> {
     move view
 }
 
-export fn custom_view<M>(b: Custom<M>) -> View<M> = .into_view {
+export fn custom_view<S: w::Widget<P = _, E = _>, M>(@b: Custom<S, M>) -> View<M> = .into_view {
+    b.view.root.widget = Option::Some(control::erase(move b.widget));
     match (move b.listener) {
         Option::Some(f) => bind_root(move b.view, a::listen(move f)),
         _ => move b.view,
@@ -345,6 +348,7 @@ export fn custom_view<M>(b: Custom<M>) -> View<M> = .into_view {
 }
 
 export fn button_view<M>(@b: Button<M>) -> View<M> = .into_view {
+    b.view.root.widget = Option::Some(control::erase(instance(w::button_state(), ())));
     match (move b.message) {
         Option::Some(msg) => {
             b.view.root.settings.box.hit = true;
@@ -369,7 +373,7 @@ impl<M> configure(w: &mut Button<M>) { &mut (*w).view.root.settings }
 impl<M> configure(w: &mut Scroll<M>) { &mut (*w).view.root.settings }
 impl<M> configure(w: &mut Field<M>) { &mut (*w).view.root.settings }
 impl<M> configure(w: &mut TextEditor<M>) { &mut (*w).view.root.settings }
-impl<M> configure(w: &mut Custom<M>) { &mut (*w).view.root.settings }
+impl<S: w::Widget<P = _, E = _>, M> configure(w: &mut Custom<S, M>) { &mut (*w).view.root.settings }
 
 export interface<T> fn dimension(value: T) -> l::Length;
 export interface Dimension = dimension;
@@ -561,7 +565,7 @@ export fn label_button<M>(@v: Button<M>, label: &[u8]) -> Button<M> = .label {
 
 // The parent supplies the accessible label for a compound control.
 export fn decorative(@label: Label) -> Label = .decorative {
-    label.root.role = 0;
+    label.root.role = w::Role::None;
     move label
 }
 
@@ -569,33 +573,36 @@ export enum CheckRole { Checkbox, Radio, Switch }
 
 export fn checkable<M>(@b: Button<M>, role: CheckRole, checked: bool) -> Button<M> = .checkable {
     b.view.root.role = match (role) {
-        CheckRole::Checkbox => 6, CheckRole::Radio => 7, CheckRole::Switch => 8,
+        CheckRole::Checkbox => w::Role::Checkbox,
+        CheckRole::Radio => w::Role::Radio,
+        CheckRole::Switch => w::Role::Switch,
     };
     b.view.root.checked = checked;
     move b
 }
 
-export fn custom_role<M>(@c: Custom<M>, role: i32) -> Custom<M> = .role {
+export fn custom_role<S: w::Widget<P = _, E = _>, M>(@c: Custom<S, M>, role: w::Role) -> Custom<S, M> = .role {
     c.view.root.role = role;
-    c.view.root.settings.box.hit = role != 9;
-    if (role != 5 && role != 9) { c.view.root.range = Option::None; }
+    c.view.root.settings.box.hit = role != w::Role::Progress;
+    if (role != w::Role::Slider && role != w::Role::Progress) { c.widget.range = Option::None; }
     move c
 }
 
-export fn custom_range<M>(@c: Custom<M>, read: fn(&w::Drawing, &[i64]) -> p::ValueRange) -> Custom<M> = .range {
-    c.view.root.role = 5;
+export fn custom_range<S: w::Widget<P = _, E = _>, M>(@c: Custom<S, M>, read: fn(&w::Drawing, &P) -> p::ValueRange) -> Custom<S, M> = .range {
+    c.view.root.role = w::Role::Slider;
     c.view.root.settings.box.hit = true;
-    c.view.root.range = Option::Some(move read);
+    c.widget.range = Option::Some(move read);
     move c
 }
 
-export fn custom_regions<M>(@c: Custom<M>, prepare: fn(p::Rect, p::Rect, &[i64]) -> Array<w::Region>) -> Custom<M> = .regions {
-    c.view.root.regions = Option::Some(move prepare);
+export fn custom_regions<S: w::Widget<P = _, E = _>, M>(@c: Custom<S, M>, prepare: fn(p::Rect, p::Rect, &P) -> Array<w::Region>) -> Custom<S, M> = .regions {
+    c.widget.regions = Option::Some(move prepare);
     move c
 }
 
 export enum Transition { Instant, Slide }
 export struct CarouselOptions { interval: u32; duration: u32; }
+export struct CarouselProps { options: CarouselOptions; selected: Option<i64>; }
 
 export fn carousel_options() -> CarouselOptions {
     CarouselOptions { interval: 5000, duration: 260 }
@@ -611,21 +618,24 @@ export fn transition(@options: CarouselOptions, kind: Transition) -> CarouselOpt
     options
 }
 
-export fn carousel<M>(options: CarouselOptions, pages: Array<View<M>>) -> Layout<M> {
-    let @result = group(Kind::Carousel, l::Flow::Stack, move pages);
+fn carousel_view<M>(options: CarouselOptions, pages: Array<View<M>>, selected: Option<i64>) -> View<M> {
+    let props = CarouselProps { options: options, selected: selected };
+    let @result = group(Kind::Carousel(props), l::Flow::Stack, move pages);
     result.view.root.settings.box.clip = true;
     result.view.root.settings.box.hit = true;
     result.view.root.settings.box.align = l::Align::Stretch;
     result.view.root.settings.box.justify = l::Align::Stretch;
-    result.view.root.data = [options.interval as i64, options.duration as i64];
-    move result
+    move result.view
+}
+
+export fn carousel<M>(options: CarouselOptions, pages: Array<View<M>>) -> Layout<M> {
+    Layout { view: carousel_view(options, move pages, Option::None) }
 }
 
 export fn selected_carousel<M>(options: CarouselOptions, pages: Array<View<M>>, selected: i64,
     on_change: fn(i64) -> M) -> Layout<M> {
-    let @result = carousel(options, move pages);
-    push(&mut result.view.root.data, selected);
-    Layout { view: bind_root(move result.view, a::page(move on_change)) }
+    let result = carousel_view(options, move pages, Option::Some(selected));
+    Layout { view: bind_root(move result, a::listen(move on_change)) }
 }
 
 // The anchor keeps its position when the popup opens. The overlay owns
@@ -664,14 +674,11 @@ fn overlay<M>(v: Popover<M>, kind: Kind) -> View<M> {
     root.anchor_region = v.region;
     root.settings.box.insets.top = 0.0;
     root.settings.box.insets.left = 0.0;
-    let @overlay = leaf::<M>(move root);
-    match (move v.dismiss) {
-        Option::Some(message) => {
-            overlay.root.bound = true;
-            push(&mut overlay.bindings, a::once(move message));
-        },
-        _ => {},
-    }
+    let view = leaf::<M>(move root);
+    let @overlay = match (move v.dismiss) {
+        Option::Some(message) => bind_root(move view, a::once(move message)),
+        _ => move view,
+    };
     append(&mut overlay, move v.popup);
     stack([move v.anchor, move overlay]).into_view()
 }

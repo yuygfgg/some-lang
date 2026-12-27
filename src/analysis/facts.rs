@@ -393,6 +393,9 @@ pub enum FamilyMemberKey {
     Relative(SlotId, u64),
     /// An index supplied by one body local.
     Dynamic(LocalId),
+    /// An exclusive grant fixes one element for the lifetime of the loan.
+    /// The place identifies a structural path inside that element.
+    Borrowed(LoanRoleId, crate::ids::BodyId, crate::ids::PlaceId),
     /// The position in the parent array is unknown after a view or layout change.
     Unknown,
 }
@@ -405,7 +408,7 @@ impl FamilyMemberKey {
     /// A boundary cannot transport a body-local index or descriptor identity.
     pub(super) fn outside_body(self) -> Self {
         match self {
-            Self::Dynamic(_) | Self::Relative(..) => Self::Unknown,
+            Self::Dynamic(_) | Self::Relative(..) | Self::Borrowed(..) => Self::Unknown,
             other => other,
         }
     }
@@ -413,7 +416,7 @@ impl FamilyMemberKey {
     pub(super) fn shifted(self, offset: Option<u64>) -> Self {
         match (self, offset) {
             // Parameter identities are local to one activation.
-            (Self::Relative(..), _) => Self::Unknown,
+            (Self::Relative(..) | Self::Borrowed(..), _) => Self::Unknown,
             (_, Some(0)) => self,
             (Self::Constant(index), Some(start)) => index
                 .checked_add(start)
@@ -429,6 +432,9 @@ impl fmt::Display for FamilyMemberKey {
             FamilyMemberKey::Constant(index) => write!(f, "Constant({index})"),
             FamilyMemberKey::Relative(view, index) => write!(f, "Relative({view}, {index})"),
             FamilyMemberKey::Dynamic(local) => write!(f, "Dynamic({local})"),
+            FamilyMemberKey::Borrowed(loan, body, place) => {
+                write!(f, "Borrowed({loan}, {body}, {place})")
+            }
             FamilyMemberKey::Unknown => f.write_str("Unknown"),
         }
     }
@@ -465,8 +471,8 @@ pub enum MayFact {
     /// A returned field reference keeps the argument borrowed at its
     /// original extent, while Targets identifies the precise referent.
     Suspends(LoanRoleId, SlotId),
-    /// An exclusive grant to an inner array keeps its path after the
-    /// parent holder dies. The index belongs to the lender's layout.
+    /// A loan to an inner array or callback keeps its member path after
+    /// the parent holder dies. The index belongs to the lender's layout.
     MemberPath(LoanRoleId, Option<(TypeId, u32)>),
     /// A descriptor keeps its own origin even when several live slices
     /// share a borrow site. A missing index represents an unknown start.

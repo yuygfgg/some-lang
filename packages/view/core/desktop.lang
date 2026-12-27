@@ -5,6 +5,8 @@ import ./actions as a;
 import ./builder as b;
 import ./errors;
 import ./input as input;
+import ./protocol;
+import ./widget as widget;
 import ./style as s;
 import ./surface as u;
 import ./window as w;
@@ -19,7 +21,7 @@ struct Mounted<M> {
     phase: Phase;
     pending: bool;
     requested_mode: i32;
-    keys: c::Deque<p::Event>;
+    keys: c::Deque<Delivery>;
     ui: u::Surface;
     bindings: Array<a::Binding<M>>;
 }
@@ -44,7 +46,7 @@ export fn desktop<M>(title: Array<u8>, overrides: Option<s::Theme>, ready: p::In
     ui.now = ready.time_ms;
     ui.viewport = p::rect(0.0, 0.0, ready.width, ready.height);
     let main = Mounted { key: 0, handle: 0, title: move title, phase: Phase::Active, pending: false, requested_mode: 1,
-        keys: c::deque::<p::Event>(), ui: move ui, bindings: array::<a::Binding<M>>() };
+        keys: c::deque::<Delivery>(), ui: move ui, bindings: array::<a::Binding<M>>() };
     Desktop { windows: [move main], last_handle: 0, theme: overrides }
 }
 
@@ -57,10 +59,14 @@ fn find<M>(windows: &[Mounted<M>], key: u64) -> Option<usize> {
     Option::None
 }
 
-fn waiting<M>(windows: &[Mounted<M>], input: p::Input) -> Option<usize> {
-    if ((input.kind < 7 || input.kind > 10) && input.kind != 20) { return Option::None; }
+fn waiting<M>(windows: &[Mounted<M>], event: &Delivery) -> Option<usize> {
+    match ((*event).action) {
+        Action::KeyDown(_) => {}, Action::KeyUp(_) => {}, Action::Commit(_) => {},
+        Action::Preedit => {}, Action::Selection(_) => {},
+        _ => { return Option::None; },
+    }
     for (i in 0..len(windows)) {
-        if (windows[i].handle == input.window && windows[i].ui.pending_focus != 0) {
+        if (windows[i].handle == (*event).raw.input.window && windows[i].ui.pending_focus != 0) {
             return Option::Some(i);
         }
     }
@@ -70,7 +76,7 @@ fn waiting<M>(windows: &[Mounted<M>], input: p::Input) -> Option<usize> {
 // A newly mounted field cannot accept input until its frame establishes
 // that it is reachable. Keep typing in order in that window. Presentations
 // and input for other windows must still reach the application.
-export fn poll<B: p::Backend, M>(backend: &B, d: &mut Desktop<M>) -> Option<p::Event> {
+export fn poll<B: p::Backend, M>(backend: &B, d: &mut Desktop<M>) -> Option<Delivery> {
     for (w in &mut (*d).windows[..]) {
         if ((*w).ui.pending_focus == 0 && !c::deque_is_empty(&(*w).keys)) {
             return c::deque_pop_front(&mut (*w).keys);
@@ -78,10 +84,10 @@ export fn poll<B: p::Backend, M>(backend: &B, d: &mut Desktop<M>) -> Option<p::E
     }
     while (true) {
         let event = match (p::poll(backend)) {
-            Option::Some(e) => move e,
+            Option::Some(e) => incoming(move e),
             _ => { return Option::None; },
         };
-        match (waiting(&(*d).windows[..], event.input)) {
+        match (waiting(&(*d).windows[..], &event)) {
             Option::Some(i) => c::deque_push_back(&mut (*d).windows[i].keys, move event),
             _ => { return Option::Some(move event); },
         }
@@ -91,20 +97,24 @@ export fn poll<B: p::Backend, M>(backend: &B, d: &mut Desktop<M>) -> Option<p::E
 
 // Reject queued input, timers and presentations for retired handles before
 // allowing either a widget or the application observer to see the event.
-export fn route<M>(d: &Desktop<M>, event: &mut p::Input) -> Option<usize> {
+export fn route<M>(d: &Desktop<M>, event: &mut Delivery) -> Option<usize> {
     let windows = &(*d).windows[..];
+    let ready = match ((*event).action) { Action::Ready => true, _ => false, };
     for (i in 0..len(windows)) {
-        if (windows[i].handle != (*event).window) { continue; }
+        if (windows[i].handle != (*event).raw.input.window) { continue; }
         match (windows[i].phase) {
-            Phase::Opening => { if ((*event).kind != 1) { return Option::None; } },
-            Phase::Active => { if ((*event).kind == 1) { return Option::None; } },
+            Phase::Opening => { if (!ready) { return Option::None; } },
+            Phase::Active => { if (ready) { return Option::None; } },
             Phase::Dismissed => { return Option::None; },
         }
-        (*event).window = windows[i].key;
+        (*event).raw.input.window = windows[i].key;
         // Escape belongs to the displayed modal. An observer can distinguish
         // its dismissal from an unhandled application shortcut.
-        if ((*event).kind == 7 && (*event).key == 4 && windows[i].ui.displayed.modal != 0) {
-            (*event).target = windows[i].ui.displayed.modal;
+        if (windows[i].ui.displayed.modal != 0) {
+            match ((*event).action) {
+                Action::KeyDown(widget::Key::Escape) => { (*event).raw.input.target = windows[i].ui.displayed.modal; },
+                _ => {},
+            }
         }
         return Option::Some(i);
     }
@@ -192,7 +202,7 @@ fn reconcile<B: p::Backend, M>(backend: &B, d: &mut Desktop<M>, item: w::Window<
             // model may supersede this description before that event.
             Mounted { key: item.key, handle: handle, title: move item.title,
                 phase: Phase::Opening, pending: false, requested_mode: 1,
-                keys: c::deque::<p::Event>(), ui: u::surface(s::light_theme()), bindings: array::<a::Binding<M>>() }
+                keys: c::deque::<Delivery>(), ui: u::surface(s::light_theme()), bindings: array::<a::Binding<M>>() }
         },
     };
     push(&mut (*d).windows, move window);
@@ -249,34 +259,16 @@ export fn submit<B: p::Backend, M>(backend: &B, d: &mut Desktop<M>, now: u64,
     Result::Ok(())
 }
 
-fn message<M>(window: &mut Mounted<M>, emission: input::Emission) -> Option<M> {
-    let node = match (u::index(&(*window).ui, emission.id)) {
-        Option::Some(j) => j, _ => { return Option::None; },
-    };
-    match ((*window).ui.tree.nodes[node].action) {
-        Option::Some(index) => a::dispatch(&mut (*window).bindings[..], index, move emission.signal),
-        _ => Option::None,
-    }
-}
-
 export fn dispatch<B: p::Backend, M>(backend: &B, d: &mut Desktop<M>, i: usize,
-    event: &p::Event) -> Array<M> {
+    event: &Delivery) -> Array<M> {
     let @window = remove(&mut (*d).windows, i);
-    let e = (*event).input;
-    if (e.kind == 1 || e.kind == 15) {
+    if (changes_theme((*event).action)) {
         window.phase = Phase::Active;
-        window.ui.theme = theme((*d).theme, e);
+        window.ui.theme = theme((*d).theme, (*event).raw.input);
     }
     let target = p::target(backend, window.handle);
-    let signals = input::dispatch(&target, &mut window.ui, event);
+    let messages = input::dispatch(&target, &mut window.ui, event, &mut window.bindings[..]);
     window.pending = true;
-    let @messages = array::<M>();
-    for (signal in move signals) {
-        match (message(&mut window, move signal)) {
-            Option::Some(m) => push(&mut messages, move m),
-            _ => {},
-        }
-    }
     push(&mut (*d).windows, move window);
     move messages
 }

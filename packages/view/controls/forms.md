@@ -10,11 +10,11 @@ combines all five controls in one window.
 | --- | --- |
 | Independent choices | [`checkbox`](#checkbox) · [`switch`](#switch) |
 | Exclusive choices | [`radio`](#radio) |
-| Numeric values | [`slider`](#slider) · [`progress`](#progress) |
+| Numeric values | [`Slider`](#slider-state) · [`slider`](#slider) · [`progress`](#progress) |
 
 See [message ownership](../README.md#application),
 [button activation](../builders.md#on_press),
-[widget signals](../widget.md#signal) and the
+[widget events](../builders.md#custom_event) and the
 [ownership tutorial](../../../skills/some-lang/references/02-ownership.md).
 
 ## Choices
@@ -99,11 +99,20 @@ must fit within the exact integer range from −9,007,199,254,740,991 to
 [numeric values](../platform/README.md#valuerange-struct).
 The application supplies a separate visible caption when needed.
 
+### `Slider` state
+
+Keep the grab point on the thumb and the latest pointer position.
+
+`struct Slider { private grab: Option<Grab>; }`
+
+The [`slider`](#slider) builder starts with no grab. A compatible build
+can update the range during a drag. Release or cancellation ends the grab.
+
 ### `slider`
 
 Build a horizontal slider with a draggable thumb.
 
-`fn slider<M>(label: &[u8], minimum: i64, maximum: i64, current: i64, step: i64) -> Custom<M>`
+`fn slider<M>(label: &[u8], minimum: i64, maximum: i64, current: i64, step: i64) -> Custom<Slider, M>`
 
 **Args**
 - `label` — UTF-8 accessible name to copy.
@@ -114,9 +123,9 @@ Build a horizontal slider with a draggable thumb.
   The final interval can be shorter.
 
 **Returns** — A full-width slider with a default height of 28 logical
-units. Use [`.on_action(...)`](../builders.md#on_action) to map
-`Signal::Value(n)` to a message. The slider sends a message for each
-proposed change. The application supplies the resulting value on rebuild.
+units. Use [`.on_event(...)`](../builders.md#custom_event) to convert each
+proposed `i64` value to a message. The application supplies the resulting
+value on rebuild.
 
 Click the track to choose the nearest stop. Dragging starts at the point
 where the pointer grabbed the thumb. Left and Down move back one stop.
@@ -155,16 +164,9 @@ import /fmt as fmt;
 
 enum Msg { Page(i64) }
 
-fn turn(signal: Signal) -> Msg {
-    match (move signal) {
-        Signal::Value(page) => Msg::Page(page),
-        _ => abort(),
-    }
-}
-
 fn screen(page: i64) -> View<Msg> {
     column([
-        forms::slider("Page", 1, 12, page, 1).on_action(turn).into_view(),
+        forms::slider("Page", 1, 12, page, 1).on_event(|n| Msg::Page(n)).into_view(),
         forms::progress("Reading progress", 0, 12, page),
     ]).into_view()
 }

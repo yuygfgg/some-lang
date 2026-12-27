@@ -451,6 +451,18 @@ pub(super) fn cleanup_failure(
     must: &MustSet,
 ) -> FailureReason {
     if let Some((slot, holder)) = target {
+        if member_moves::pending(may).any(|(_, grant, scope, path)| {
+            scope == body.id
+                && shape.direct_local_slot(body.places[path].base) == Some(slot)
+                && loans_held_by(may, slot).contains(&grant)
+        }) {
+            return FailureReason::new(
+                Code::VacancyViolation,
+                "the borrowed member still has a moved field at the end of this scope",
+            )
+            .with_declaration(body, root)
+            .with_note("restore the field through the same reference on every path");
+        }
         if let Some(reason) = cleanup_obligation_failure(shape, body, slot, may) {
             return reason;
         }

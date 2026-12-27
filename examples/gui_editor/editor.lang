@@ -207,9 +207,7 @@ fn excerpt(d: &doc::Document, i: usize, h: i64, limit: usize, t: Theme) -> View<
         .width(layout::Length::Fill).height(h).on_press(Msg::Select(i, id)).into_view()
 }
 
-fn drag(signal: Signal) -> Msg {
-    match (move signal) { Signal::Scroll(offset) => Msg::Scroll(offset), _ => abort(), }
-}
+fn scrolled(offset: f64) -> Msg { Msg::Scroll(offset) }
 
 fn outline(m: &Model, s: Sizes, t: Theme) -> View<Msg> {
     let d = &(*m).document;
@@ -227,9 +225,9 @@ fn outline(m: &Model, s: Sizes, t: Theme) -> View<Msg> {
     let limit: usize = if (s.stacked && (*m).width >= 420.0) { 30 } else { 20 };
     for (i in shown.first..shown.end) { push(&mut items, excerpt(d, i, s.row, limit, t)); }
     let body = lists::windowed(shown, move items).into_view();
-    let scroll = scrollable(move body).offset_y(shown.offset).on_scroll(|y| Msg::Scroll(y))
+    let scroll = scrollable(move body).offset_y(shown.offset).on_scroll(scrolled)
         .width(layout::Length::Fill).height(layout::Length::Fill).into_view();
-    let bar = scrollbar(shown.total, shown.offset, s.row as f64).on_action(drag).into_view();
+    let bar = scrollbar(shown.total, shown.offset, s.row as f64).on_event(scrolled).into_view();
     let rows = row([move scroll, move bar]).width(layout::Length::Fill)
         .height(layout::Length::Fill).padding([0, 4]).into_view();
     let panel = column([move head, move rows]).rounded(16).style(themes::card).clip();

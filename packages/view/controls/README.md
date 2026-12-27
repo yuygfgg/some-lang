@@ -8,13 +8,13 @@ controls use public widget and drawing operations. They have no Qt dependency.
 
 | Module | Reference |
 | --- | --- |
-| `view/controls/forms` | [`checkbox`](forms.md#checkbox) · [`radio`](forms.md#radio) · [`switch`](forms.md#switch) · [`slider`](forms.md#slider) · [`progress`](forms.md#progress) |
+| `view/controls/forms` | [`checkbox`](forms.md#checkbox) · [`radio`](forms.md#radio) · [`switch`](forms.md#switch) · [`Slider`](forms.md#slider-state) · [`slider`](forms.md#slider) · [`progress`](forms.md#progress) |
 | `view/controls/grid` | [`grid`](#grid) |
-| `view/controls/palette` | [`Swatch`](#swatch) · [`swatches`](#swatches) · [`palette`](#palette) · [`selected_palette`](#selected_palette) · [`reorder`](#reorder) |
+| `view/controls/palette` | [`Swatch`](#swatch) · [`swatches`](#swatches) · [`Palette`](#palette-state) · [`PaletteEvent`](#paletteevent) · [`palette`](#palette) · [`selected_palette`](#selected_palette) · [`reorder`](#reorder) |
 | `view/controls/themes` | [`light`](#light) · [`dark`](#dark) · [`glass`](#glass) · [`card`](#card) · [`quiet`](#quiet) |
 | `view/controls/virtual_list` | [Fixed heights](virtual_list.md#fixed) · [Measured heights](virtual_list.md#rows) · [View composition](virtual_list.md#windowed) |
-| `view/controls/scrollbar` | [`scrollbar`](#scrollbar) |
-| `view/controls/timeline` | [`timeline`](timeline.md#timeline) |
+| `view/controls/scrollbar` | [`Scrollbar`](#scrollbar-state) · [`scrollbar`](#scrollbar) |
+| `view/controls/timeline` | [`Timeline`](timeline.md#timeline-state) · [`TimelineEvent`](timeline.md#timelineevent) · [`timeline`](timeline.md#timeline) |
 
 Each module also has a separate import. Use `import view/controls/themes as t;`
 for an application that needs only themes and styles. The complete import
@@ -106,27 +106,46 @@ Create the default palette.
 **Returns** — An owned array of 24 colors with IDs 1 through 24. Four
 columns group the colors into six rows.
 
+### `Palette` state
+
+Keep the selection and pending drag across compatible builds.
+
+`struct Palette { private selection: Option<i64>; private drag: Option<Drag>; }`
+
+The mounted palette tracks the selected swatch by ID. A drag also
+retains the source ID and the grab point. Removing the source cancels
+the drag. Use [`palette`](#palette) or [`selected_palette`](#selected_palette)
+to initialize this state.
+
+### `PaletteEvent`
+
+Report a selection or a request to move a swatch.
+
+`enum PaletteEvent { Select(i64), Reorder(i64, i64) }`
+
+- `Select(id)` — The stable ID of the activated swatch.
+- `Reorder(source, target)` — Move the source swatch to the original index
+  of the target swatch. Call [`reorder`](#reorder) with the two IDs to update the model.
+
 ### `palette`
 
 Build a grid of selectable and draggable color tiles.
 
-`fn palette<M>(items: &[Swatch], columns: usize) -> Custom<M>`
+`fn palette<M>(items: &[Swatch], columns: usize) -> Custom<Palette, M>`
 
 **Args**
 - `items` — A borrowed slice of swatches with distinct IDs.
-- `columns` — The number of columns. Use a positive value that fits in `i64`.
+- `columns` — Positive number of columns.
 
 **Returns** — A custom builder with fill width and a default height of
 96 logical units per row. An empty palette has zero natural height.
 The builder copies each ID and color. It retains no borrow of `items`.
 
-**Failure** — Duplicate IDs, zero columns or a column count outside the
-accepted range abort construction.
+**Failure** — Duplicate IDs or zero columns abort construction.
 
-Bind a function of type `fn(Signal) -> M` with `.on_action`. The palette
-sends `Signal::Value(id)` for a selection and `Signal::Reorder(source, target)`
-for a move. Apply moves in the application model. The mounted widget keeps
-the selected ID through a reorder. Removing the dragged item cancels the drag.
+Use [`.on_event(...)`](../builders.md#custom_event) to bind a function of
+type `fn(PaletteEvent) -> M`. The mounted widget keeps the selected ID
+through a reorder.
 
 Each visible tile has a rounded hit region and an accessible button named
 by its `#RRGGBB` color. The button keeps this name even when a narrow tile
@@ -153,17 +172,16 @@ import view/controls as c;
 
 enum Msg { Choose(i64), Move(i64, i64) }
 
-fn action(signal: Signal) -> Msg {
-    match (move signal) {
-        Signal::Value(id) => Msg::Choose(id),
-        Signal::Reorder(a, b) => Msg::Move(a, b),
-        _ => abort(),
+fn action(event: c::PaletteEvent) -> Msg {
+    match (event) {
+        c::PaletteEvent::Select(id) => Msg::Choose(id),
+        c::PaletteEvent::Reorder(a, b) => Msg::Move(a, b),
     }
 }
 
 fn main() -> void {
     let items = c::swatches();
-    let tiles = c::palette(&items[..], 4).on_action(action).into_view();
+    let tiles = c::palette(&items[..], 4).on_event(action).into_view();
     drop items;
     out::write_i64(len(&tiles.bindings[..]) as i64);
     out::write_bytes("\n");
@@ -178,11 +196,11 @@ fn main() -> void {
 
 Build a palette with a selected ID from the application model.
 
-`fn selected_palette<M>(items: &[Swatch], columns: usize, selected: i64) -> Custom<M>`
+`fn selected_palette<M>(items: &[Swatch], columns: usize, selected: i64) -> Custom<Palette, M>`
 
 **Args**
 - `items` — Swatches with distinct stable IDs.
-- `columns` — Positive column count that fits in `i64`.
+- `columns` — Positive number of columns.
 - `selected` — ID to mark on the first frame and each refresh.
 
 **Returns** — A builder with the same dimensions and events as
@@ -194,6 +212,9 @@ Update the selected ID in the model when handling a selection message.
 
 **Example — activate the initial selection**
 
+This test calls [`interact`](../widget.md#interact) on the builder's
+typed [instance](../widget.md#instance-struct) before `.into_view()`.
+
 ```some-lang
 import /fmt/raw as out;
 import view;
@@ -201,18 +222,13 @@ import view/controls/palette as c;
 
 fn main() -> void {
     let items = c::swatches();
-    let @v: View<i64> = c::selected_palette(&items[..], 4, 9).into_view();
-    let event = Interaction { phase: Phase::Activate, bounds: platform::rect(0.0, 0.0, 480.0, 576.0),
-        input: platform::input(17), region: Option::None, displayed_range: platform::no_range(), focused: true,
+    let @tiles = c::selected_palette::<i64>(&items[..], 4, 9);
+    let input = Interaction { phase: Phase::Activate, bounds: platform::rect(0.0, 0.0, 480.0, 576.0),
+        input: widget_input(), region: Option::None, displayed_range: platform::no_range(), focused: true,
         inside: true, reduced_motion: false };
-    match (move v.root.widget) {
-        Option::Some(@w) => {
-            let reply = interact(&mut *w, &event, &v.root.data[..]);
-            match (move reply.signal) {
-                Option::Some(Signal::Value(id)) => out::write_i64(id),
-                _ => abort(),
-            }
-        },
+    let reply = interact(&mut tiles.widget.state, &tiles.widget.props, &input);
+    match (reply.event) {
+        Option::Some(c::PaletteEvent::Select(id)) => out::write_i64(id),
         _ => abort(),
     }
     out::write_bytes("\n");
@@ -335,11 +351,20 @@ fn main() -> void {
 
 ## Scrolling
 
+### `Scrollbar` state
+
+Keep the pointer position and the grab point on the thumb during a drag.
+
+`struct Scrollbar { private grab: Option<Grab>; }`
+
+The [`scrollbar`](#scrollbar) builder starts with no grab. The model
+owns the offset. Rebuilding with a new offset preserves the grab.
+
 ### `scrollbar`
 
 Build a vertical track with a draggable thumb.
 
-`fn scrollbar<M>(total: f64, offset: f64, step: f64) -> Custom<M>`
+`fn scrollbar<M>(total: f64, offset: f64, step: f64) -> Custom<Scrollbar, M>`
 
 **Args**
 - `total` — Total content height in logical units.
@@ -347,9 +372,10 @@ Build a vertical track with a draggable thumb.
 - `step` — Positive distance per Up or Down key press, in logical units.
 
 **Returns** — A 16-unit wide, fill-height control. The height assigned to
-the track defines the viewport. The control emits `Signal::Scroll(y)` when
-the requested position changes. Store the new offset in the model and
-pass it to both the scrollable content and the track on the next build.
+the track defines the viewport. Use [`.on_event(...)`](../builders.md#custom_event)
+to receive each requested offset as an `f64` in logical units.
+Store the new offset in the model. On the next build, pass the offset
+to both the scrollable content and the track.
 Home and End select the limits. When all content fits, the thumb disappears
 and Tab skips the track. A press uses the thumb position in the displayed
 frame. Releasing the pointer without moving it preserves a more recent
@@ -357,7 +383,7 @@ wheel or model update. Cancellation keeps the last published position.
 The accessible slider reports the same offset and step in logical units.
 Its maximum is the total height minus the viewport height, with a lower
 limit of zero. A resize updates the range. An accessibility request to
-set, increase or decrease the value follows the same `Signal::Scroll` path.
+set, increase or decrease the value calls the same handler.
 See the [station archive](../../../examples/gui_lists/) for a complete window.
 
 **Failure** — Negative total height, nonpositive step or nonfinite
@@ -372,15 +398,11 @@ import view/controls/scrollbar as c;
 
 fn scrolled(y: f64) -> f64 { y }
 
-fn moved(signal: Signal) -> f64 {
-    match (move signal) { Signal::Scroll(y) => y, _ => abort(), }
-}
-
 fn main() -> void {
     let body: View<f64> = text("Content").height(600).into_view();
     let port = scrollable(move body).offset_y(50.0).on_scroll(scrolled)
         .width(layout::Length::Fill).height(layout::Length::Fill).into_view();
-    let track = c::scrollbar(600.0, 50.0, 25.0).on_action(moved).into_view();
+    let track = c::scrollbar(600.0, 50.0, 25.0).on_event(scrolled).into_view();
     let list = row([move port, move track]).height(200).into_view();
     out::write_i64(len(&list.bindings[..]) as i64);
     out::write_bytes("\n");
@@ -402,6 +424,7 @@ some-lang run --manifest-path packages/view/some.toml --entry controls-palette
 some-lang run --manifest-path packages/view/some.toml --entry controls-drawing
 some-lang run --manifest-path packages/view/some.toml --entry controls-virtual_list
 some-lang run --manifest-path packages/view/some.toml --entry controls-scrollbar
+some-lang run --manifest-path packages/view/some.toml --entry controls-timeline
 ```
 
 [Input tests](tests/palette.lang) exercise pointer capture, cancellation,

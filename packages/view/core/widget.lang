@@ -1,21 +1,47 @@
 import view/platform as p;
-import /string as str;
 import /bytes as bytes;
 import ./style as s;
 import ./layout as l;
 
-// A custom widget owns local state. The runtime supplies fresh, owned data
-// from each build. Only signals cross the component's typed message boundary.
-export enum Signal {
-    Press,
-    Input(str::String),
-    Scroll(f64),
-    ScrollXY(f64, f64),
-    Value(i64),
-    Reorder(i64, i64),
+export enum Key {
+    Tab, Enter, Space, Escape, Left, Right, Up, Down, Home, End,
+    Backspace, Delete, SelectAll, Copy, Cut, Paste, Undo, Redo, PageUp, PageDown,
+    DocumentStart, DocumentEnd, PreviousWord, NextWord, DeletePreviousWord, DeleteNextWord,
+    Character(i32), Function(i32), Other(i32),
 }
 
-export enum Phase { Mount, Refresh, Down, Move, Up, Cancel, Key, Activate, Tick }
+export enum ValueAction { Set(f64), Increment, Decrement }
+export enum Phase { Mount, Refresh, Down, Move, Up, Cancel, Key(Key), Value(ValueAction), Activate, Tick }
+
+export enum Role { None, Label, Button, Field, Group, Slider, Checkbox, Radio, Switch, Progress }
+
+impl equal(a: &Role, b: &Role) {
+    match ((*a, *b)) {
+        (Role::None, Role::None) => true,
+        (Role::Label, Role::Label) => true,
+        (Role::Button, Role::Button) => true,
+        (Role::Field, Role::Field) => true,
+        (Role::Group, Role::Group) => true,
+        (Role::Slider, Role::Slider) => true,
+        (Role::Checkbox, Role::Checkbox) => true,
+        (Role::Radio, Role::Radio) => true,
+        (Role::Switch, Role::Switch) => true,
+        (Role::Progress, Role::Progress) => true,
+        _ => false,
+    }
+}
+
+// The phase carries the action. This record holds only its context.
+export struct WidgetInput {
+    window: u64; frame: u64; time_ms: u64;
+    x: f64; y: f64; clicks: i32;
+    shift: bool; control: bool; alt: bool; meta: bool; repeat: bool;
+}
+
+export fn widget_input() -> WidgetInput {
+    WidgetInput { window: 0, frame: 0, time_ms: 0, x: 0.0, y: 0.0, clicks: 0,
+        shift: false, control: false, alt: false, meta: false, repeat: false }
+}
 
 // A carousel can turn a pending click into a swipe. A drag owns the motion.
 export enum Capture { None, Click, Drag }
@@ -39,7 +65,7 @@ export fn name_region(@area: Region, label: &[u8]) -> Region = .named {
 export struct Interaction {
     phase: Phase;
     bounds: p::Rect;
-    input: p::Input;
+    input: WidgetInput;
     inside: bool;
     region: Option<i64>;
     displayed_range: p::ValueRange;
@@ -47,18 +73,23 @@ export struct Interaction {
     reduced_motion: bool;
 }
 
-export struct Reply {
+export struct Effects {
     capture: Capture;
     focus: bool;
     redraw: bool;
     size: Option<l::Size>;
     deadline: Option<u64>;
-    signal: Option<Signal>;
 }
 
-export fn idle() -> Reply {
-    Reply { capture: Capture::None, focus: false, redraw: false,
-        size: Option::None, deadline: Option::None, signal: Option::None }
+export struct Reply<E> {
+    effects: Effects;
+    event: Option<E>;
+}
+
+export fn idle<E>() -> Reply<E> {
+    let effects = Effects { capture: Capture::None, focus: false, redraw: false,
+        size: Option::None, deadline: Option::None };
+    Reply { effects: effects, event: Option::None }
 }
 
 export struct Drawing {
@@ -71,25 +102,37 @@ export struct Drawing {
     pressed: bool;
 }
 
-export interface<W> fn interact(w: &mut W, event: &Interaction, data: &[i64]) -> Reply;
-export interface<W> fn draw_widget(w: &mut W, drawing: &Drawing, data: &[i64], scene: &mut p::Scene) -> void;
-export interface Widget = interact + draw_widget;
+// Each state type determines one props type and one event type.
+export interface<S -> P, E> fn interact(state: &mut S, props: &P, input: &Interaction) -> Reply<E>;
+export interface<S, P> fn draw_widget(state: &mut S, props: &P, drawing: &Drawing, scene: &mut p::Scene) -> void;
+export interface Widget<P, E> = interact<P, E> + draw_widget<P>;
 
-struct ButtonState {}
+// The builder keeps all four operations on the same owned props.
+export struct Instance<S: Widget<P = _, E = _>> {
+    state: S;
+    props: P;
+    range: Option<fn(&Drawing, &P) -> p::ValueRange>;
+    regions: Option<fn(p::Rect, p::Rect, &P) -> Array<Region>>;
+}
 
-impl interact(w: &mut ButtonState, event: &Interaction, data: &[i64]) -> Reply {
-    let @reply = idle();
-    match ((*event).phase) {
-        Phase::Down => { reply.capture = Capture::Click; reply.focus = true; },
-        Phase::Activate => { reply.signal = Option::Some(Signal::Press); },
+export struct ButtonState {}
+
+impl interact<(), ()>(state: &mut ButtonState, props: &(), input: &Interaction) {
+    let @reply = idle::<()>();
+    match ((*input).phase) {
+        Phase::Down => {
+            reply.effects.capture = Capture::Click;
+            reply.effects.focus = true;
+        },
+        Phase::Activate => { reply.event = Option::Some(()); },
         Phase::Up => {
-            if ((*event).inside) { reply.signal = Option::Some(Signal::Press); }
+            if ((*input).inside) { reply.event = Option::Some(()); }
         },
         _ => {},
     }
     move reply
 }
 
-impl draw_widget(w: &mut ButtonState, drawing: &Drawing, data: &[i64], scene: &mut p::Scene) -> void {}
+impl draw_widget<()>(state: &mut ButtonState, props: &(), drawing: &Drawing, scene: &mut p::Scene) {}
 
-export fn button_state() -> Box<dyn Widget> { boxed(ButtonState {}) }
+export fn button_state() -> ButtonState { ButtonState {} }

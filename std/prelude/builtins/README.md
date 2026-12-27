@@ -9,6 +9,7 @@ creates an empty array and `push(&mut values, 3)` appends an element.
 | --- | --- |
 | [Values and type properties](#values-and-type-properties) | [`Option`](#option-enum) · [`Result`](#result-enum) · [`Copy`](#copy-interface) · [`Send`](#send-interface) · [`Sync`](#sync-interface) |
 | [Arrays and boxes](#arrays-and-boxes) | [`Array`](#array-struct) · [`array`](#array) · [`len`](#len) · [`push`](#push) · [`remove`](#remove) · [`clear`](#clear) · [`Box`](#box-struct) · [`boxed`](#boxed) · [`unbox`](#unbox) |
+| [Dynamic receivers](#dynamic-receivers) | [`dyn_ref`](#dyn_ref) · [`dyn_mut`](#dyn_mut) |
 | [Exclusive slices](#exclusive-slices) | [`split_at`](#split_at) · [`recombine_slices`](#recombine_slices) |
 | [Iteration](#iteration) | [`Range`](#range-struct) · [`Frame`](#frame-struct) · [`Iterator`](#iterator-interface) · [`next`](#next) |
 | [Matrix ownership](#matrix-ownership) | [`Matrix`](#matrix-struct) · [`RowView`](#rowview-struct) · [`matrix_from_values`](#matrix_from_values) · [`matrix_rows`](#matrix_rows) · [`row_count`](#row_count) · [`column_count`](#column_count) · [`element_mut`](#element_mut) |
@@ -172,6 +173,102 @@ Extract a boxed value.
 - `owner` — Box to consume after ending its borrows.
 
 **Returns** — The owned payload `T`. The box storage is released without cloning the payload.
+
+**Failure** — An interface box cannot be unboxed. Borrow its receiver with
+[`dyn_ref`](#dyn_ref) or [`dyn_mut`](#dyn_mut).
+
+[Quick lookup](#quick-lookup)
+
+## Dynamic receivers
+
+Use these [checked projections](../../../skills/some-lang/references/06-interfaces.md#checking-a-receiver-type)
+when an operation needs a specific receiver type. The compiler supplies
+both implementations. Call each projection directly. A projection cannot
+serve as a function value or a user implementation target. Specify only
+the requested type `T`. The dynamic view determines `D`.
+
+### `dyn_ref`
+
+Check the receiver type and borrow a match for reading.
+
+`interface<D, T> fn dyn_ref(view: &D) -> Option<&T>`
+
+**Args**
+- `view` — An existing `&dyn I` or `&mut dyn I`. For a `Box<dyn I>`, pass
+  `&*owner`. This direct borrow works even if the interface has mutable
+  operations.
+
+**Returns** — `Some` with a shared borrow when the concrete receiver has
+type `T`, including all type arguments. A different type gives `None`.
+The lender must remain live for each use of the borrow.
+
+**Example — inspect a borrowed receiver**
+
+```some-lang
+import /fmt as fmt;
+
+struct Point { x: i64; y: i64; }
+interface<T> fn x_coord(item: &T) -> i64;
+impl x_coord(item: &Point) { (*item).x }
+impl x_coord(item: &i64) { *item }
+
+fn y_coord(item: &dyn x_coord) -> i64 {
+    match (dyn_ref::<Point>(item)) {
+        Option::Some(p) => (*p).y,
+        Option::None => 0,
+    }
+}
+
+fn main() -> void {
+    let p = Point { x: 5, y: 3 };
+    let n = 2;
+    @(fmt::println) { "{} {}", y_coord(&p), y_coord(&n) };
+}
+```
+
+```output
+3 0
+```
+
+### `dyn_mut`
+
+Check the receiver type and borrow a match for writing.
+
+`interface<D, T> fn dyn_mut(view: &mut D) -> Option<&mut T>`
+
+**Args**
+- `view` — An existing `&mut dyn I`. For a mutable `Box<dyn I>`, pass
+  `&mut *owner`.
+
+**Returns** — `Some` with an exclusive borrow when the concrete receiver
+has type `T`. A different type gives `None` and leaves the receiver
+unchanged. End the borrow before using the owner again.
+
+**Failure** — The compiler rejects a shared view and an exclusive borrow
+of an immutable box.
+
+**Example — update a boxed receiver**
+
+```some-lang
+import /fmt as fmt;
+
+struct Counter { count: i64; }
+interface<T> fn read(item: &T) -> i64;
+impl read(item: &Counter) { (*item).count }
+
+fn main() -> void {
+    let @owner: Box<dyn read> = boxed(Counter { count: 4 });
+    match (dyn_mut::<Counter>(&mut *owner)) {
+        Option::Some(item) => { (*item).count += 1; },
+        Option::None => abort(),
+    }
+    @(fmt::println) { read(&*owner) };
+}
+```
+
+```output
+5
+```
 
 [Quick lookup](#quick-lookup)
 
@@ -907,7 +1004,7 @@ represents a separate choice for analysis. Use only inside an extern model.
 
 | Source | Declarations |
 | --- | --- |
-| [types.lang](types.lang) | Owners, views, enums, markers and the iterator interface |
+| [types.lang](types.lang) | Owners, views, checked projections, enums, markers and the iterator interface |
 | [collections.lang](collections.lang) | Arrays, sequence lengths and boxes |
 | [matrix.lang](matrix.lang) | Matrix construction, row access, layout and recombination |
 | [scalars.lang](scalars.lang) | Bit casts, signed integer parsing and program termination |

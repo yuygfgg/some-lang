@@ -1,0 +1,127 @@
+import /unwrap;
+import view;
+import view/platform as p;
+import ../core/actions as a;
+import ../core/control as control;
+import ../core/surface as u;
+
+struct Counter { value: Box<i64>; }
+struct Props { step: Box<i64>; }
+enum Change { Value(Box<i64>), Lifecycle }
+enum Msg { Count(i64, Box<i64>), Press }
+enum App { Forward(Msg) }
+
+impl interact<Props, Change>(state: &mut Counter, props: &Props, input: &Interaction) {
+    let @reply = idle::<Change>();
+    match ((*input).phase) {
+        Phase::Down => {
+            reply.effects.capture = Capture::Drag;
+            reply.effects.deadline = Option::Some(100);
+        },
+        Phase::Move => {
+            *(*state).value += *(*props).step;
+            reply.event = Option::Some(Change::Value(boxed(*(*state).value)));
+        },
+        Phase::Mount => { reply.event = Option::Some(Change::Lifecycle); },
+        Phase::Refresh => { reply.event = Option::Some(Change::Lifecycle); },
+        Phase::Cancel => { reply.event = Option::Some(Change::Lifecycle); },
+        _ => {},
+    }
+    move reply
+}
+
+impl draw_widget<Props>(state: &mut Counter, props: &Props, d: &Drawing, scene: &mut p::Scene) {}
+
+fn counter(key: i64, step: i64, channel: i64) -> View<Msg> {
+    custom("Count", Counter { value: boxed(0) }, Props { step: boxed(step) })
+        .key(key)
+        .regions(|bounds, clip, props| [region(channel + *(*props).step, bounds, 0.0)])
+        .on_event(|event| match (move event) {
+            Change::Value(value) => Msg::Count(channel, move value),
+            Change::Lifecycle => abort(),
+        }).into_view()
+}
+
+fn button_at(key: i64) -> View<Msg> {
+    custom("Press", button_state(), ()).key(key).on_event(|press| Msg::Press).into_view()
+}
+
+fn screen(first: View<Msg>, second: View<Msg>) -> View<App> {
+    row([move first, move second]).into_view().map(|m| App::Forward(move m)).map(|m| move m)
+}
+
+fn check_region(ui: &mut u::Surface, i: usize, key: i64) -> void {
+    if (!(*ui).tree.has_regions) { abort(); }
+    let slot = (*ui).tree.nodes[i].widget.unwrap();
+    let r = p::rect(0.0, 0.0, 20.0, 10.0);
+    let areas = control::areas(&mut (*ui).tree.widgets[slot], r, r);
+    if (len(&areas[..]) != 1 || areas[0].key != key) { abort(); }
+}
+
+fn interact_once(ui: &mut u::Surface, bindings: &mut [a::Binding<App>],
+    i: usize, phase: Phase) -> Array<App> {
+    let @batch = a::Batch { bindings: move bindings, messages: array::<App>() };
+    u::notify(move ui, i, phase, widget_input(), true, Option::None, &mut batch);
+    move batch.messages
+}
+
+fn check_count(messages: Array<App>, expected_channel: i64, expected_value: i64) -> void {
+    if (len(&messages[..]) != 1) { abort(); }
+    for (message in move messages) {
+        match (move message) {
+            App::Forward(Msg::Count(channel, value)) => {
+                if (channel != expected_channel || unbox(move value) != expected_value) { abort(); }
+            },
+            _ => abort(),
+        }
+    }
+}
+
+fn main() -> void {
+    let @ui = u::surface(light_theme());
+    let initial = screen(counter(1, 3, 10), button_at(2));
+    let @bindings = u::rebuild(&mut ui, move initial).unwrap();
+    let id = ui.tree.nodes[1].id;
+    check_region(&mut ui, 1, 13);
+    let _ = interact_once(&mut ui, &mut bindings[..], 1, Phase::Down);
+    if (ui.capture != id) { abort(); }
+    check_count(interact_once(&mut ui, &mut bindings[..], 1, Phase::Move), 10, 3);
+
+    // A failed plan leaves the original state, handler and capture usable.
+    let invalid = screen(button_at(1), counter(1, 100, 99));
+    match (u::rebuild(&mut ui, move invalid)) {
+        Result::Err(BuildError::DuplicateKey(1)) => {},
+        _ => abort(),
+    }
+    if (ui.capture != id) { abort(); }
+    check_count(interact_once(&mut ui, &mut bindings[..], 1, Phase::Move), 10, 6);
+
+    // State follows the key. Props and the listener come from this build.
+    let reordered = screen(button_at(2), counter(1, 5, 20));
+    bindings = u::rebuild(&mut ui, move reordered).unwrap();
+    if (ui.capture != id || ui.tree.nodes[2].id != id) { abort(); }
+    check_region(&mut ui, 2, 25);
+    match (ui.tree.nodes[2].state.deadline) { Option::Some(100) => {}, _ => abort(), }
+    check_count(interact_once(&mut ui, &mut bindings[..], 2, Phase::Move), 20, 11);
+
+    // Removing the listener disables delivery, but the drag still updates state.
+    let silent: View<Msg> = custom("Count", Counter { value: boxed(0) }, Props { step: boxed(7) })
+        .key(1).into_view();
+    bindings = u::rebuild(&mut ui, screen(button_at(2), move silent)).unwrap();
+    if (ui.tree.has_regions) { abort(); }
+    let ignored = interact_once(&mut ui, &mut bindings[..], 2, Phase::Move);
+    if (len(&ignored[..]) != 0 || ui.capture != id) { abort(); }
+    bindings = u::rebuild(&mut ui, screen(button_at(2), counter(1, 1, 30))).unwrap();
+    check_count(interact_once(&mut ui, &mut bindings[..], 2, Phase::Move), 30, 19);
+
+    // Reusing the key with a different state type retires the old handle.
+    let replaced = screen(button_at(2), button_at(1));
+    bindings = u::rebuild(&mut ui, move replaced).unwrap();
+    if (ui.capture != 0 || ui.tree.nodes[2].id == id) { abort(); }
+    match (ui.tree.nodes[2].state.deadline) { Option::None => {}, _ => abort(), }
+    let messages = interact_once(&mut ui, &mut bindings[..], 2, Phase::Activate);
+    if (len(&messages[..]) != 1) { abort(); }
+    for (message in move messages) {
+        match (move message) { App::Forward(Msg::Press) => {}, _ => abort(), }
+    }
+}

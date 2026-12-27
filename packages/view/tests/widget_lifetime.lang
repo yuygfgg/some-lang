@@ -1,0 +1,35 @@
+import ../core/tree as t;
+import view;
+import /unwrap;
+
+// Each instance logs its own destruction. The same key retains the old
+// owner, then replacing the key retires that owner before the last drop.
+struct Probe { serial: i64; dropped: Shared<Array<i64>>; }
+drop(s: &mut Probe) {
+    let @owner = try_claim(&(*s).dropped).unwrap();
+    push(claim_mut(&mut owner), (*s).serial);
+    publish(move owner);
+}
+
+impl interact<(), ()>(s: &mut Probe, props: &(), input: &Interaction) { idle() }
+impl draw_widget<()>(s: &mut Probe, props: &(), d: &Drawing, out: &mut platform::Scene) {}
+
+fn probe(log: &Shared<Array<i64>>, serial: i64, key: i64) -> View<i64> {
+    let state = Probe { serial: serial, dropped: retain(log) };
+    custom("Probe", move state, ()).key(key).into_view()
+}
+
+fn main() -> void {
+    let log = shared(array::<i64>());
+    let @tree = t::empty();
+    let _ = t::reconcile(&mut tree, probe(&log, 1, 10), light_theme()).unwrap();
+    // The new initial state is redundant.
+    let _ = t::reconcile(&mut tree, probe(&log, 2, 10), light_theme()).unwrap();
+    // A new key gives the third state its own lifetime.
+    let _ = t::reconcile(&mut tree, probe(&log, 3, 20), light_theme()).unwrap();
+    drop tree;
+    let @owner = try_claim(&log).unwrap();
+    let ids = claim_mut(&mut owner);
+    if (len(&(*ids)[..]) != 3 || (*ids)[0] != 2 || (*ids)[1] != 1 || (*ids)[2] != 3) { abort(); }
+    publish(move owner);
+}

@@ -1,0 +1,97 @@
+// Only the view boundary erases the instance. The state type determines
+// the props and event types for every operation on the same instance.
+import /mem as mem;
+import /unwrap;
+import view/platform as p;
+import ./actions as a;
+import ./widget as w;
+
+export struct Control {
+    private instance: Box<dyn Mounted>;
+    has_range: bool;
+    has_regions: bool;
+}
+
+interface<T> fn accepts(next: &T, old: &Control) -> bool;
+interface<T> fn inherit(next: &mut T, old: &mut Control) -> void;
+interface<T> fn react(item: &mut T, input: &w::Interaction,
+    sink: &mut dyn a::receive, action: Option<usize>) -> w::Effects;
+interface<T> fn paint(item: &mut T, drawing: &w::Drawing, scene: &mut p::Scene) -> void;
+interface<T> fn range(item: &mut T, drawing: &w::Drawing) -> p::ValueRange;
+interface<T> fn regions(item: &mut T, bounds: p::Rect, clip: p::Rect) -> Array<w::Region>;
+interface Mounted = accepts + inherit + react + paint + range + regions;
+
+impl<S: w::Widget<P = _, E = _>> accepts(next: &w::Instance<S>, old: &Control) {
+    match (dyn_ref::<w::Instance<S>>(&*(*old).instance)) {
+        Option::Some(_) => true,
+        _ => false,
+    }
+}
+
+impl<S: w::Widget<P = _, E = _>> inherit(next: &mut w::Instance<S>, old: &mut Control) {
+    // Planning already checked both types. The old owner drops the unused
+    // initial state and all props and callbacks from the preceding build.
+    let prior = dyn_mut::<w::Instance<S>>(&mut *(*old).instance).unwrap();
+    let state = mem::replace(&mut (*prior).state, move (*next).state);
+    (*next).state = move state;
+}
+
+impl<S: w::Widget<P = _, E = _>> react(item: &mut w::Instance<S>, input: &w::Interaction,
+    sink: &mut dyn a::receive, action: Option<usize>) {
+    let reply = w::interact(&mut (*item).state, &(*item).props, input);
+    match (move reply.event) {
+        Option::Some(event) => a::send(move sink, action, move event),
+        _ => {},
+    }
+    reply.effects
+}
+
+impl<S: w::Widget<P = _, E = _>> paint(item: &mut w::Instance<S>, drawing: &w::Drawing, scene: &mut p::Scene) {
+    w::draw_widget(&mut (*item).state, &(*item).props, drawing, move scene);
+}
+
+impl<S: w::Widget<P = _, E = _>> range(item: &mut w::Instance<S>, drawing: &w::Drawing) {
+    match (&mut (*item).range) {
+        Option::Some(read) => (*read)(drawing, &(*item).props),
+        _ => p::no_range(),
+    }
+}
+
+impl<S: w::Widget<P = _, E = _>> regions(item: &mut w::Instance<S>, bounds: p::Rect, clip: p::Rect) {
+    match (&mut (*item).regions) {
+        Option::Some(prepare) => (*prepare)(bounds, clip, &(*item).props),
+        _ => array(),
+    }
+}
+
+export fn erase<S: w::Widget<P = _, E = _>>(item: w::Instance<S>) -> Control {
+    let has_range = match (&item.range) { Option::Some(_) => true, _ => false, };
+    let has_regions = match (&item.regions) { Option::Some(_) => true, _ => false, };
+    Control { instance: boxed(move item), has_range: has_range, has_regions: has_regions }
+}
+
+export fn compatible(next: &Control, old: &Control) -> bool {
+    let check: &dyn accepts = &*(*next).instance;
+    accepts(check, old)
+}
+
+export fn transfer(next: &mut Control, old: &mut Control) -> void {
+    inherit(&mut *(*next).instance, move old);
+}
+
+export fn notify(item: &mut Control, input: &w::Interaction, sink: &mut dyn a::receive,
+    action: Option<usize>) -> w::Effects {
+    react(&mut *(*item).instance, input, move sink, action)
+}
+
+export fn draw(item: &mut Control, drawing: &w::Drawing, scene: &mut p::Scene) -> void {
+    paint(&mut *(*item).instance, drawing, move scene);
+}
+
+export fn value_range(item: &mut Control, drawing: &w::Drawing) -> p::ValueRange {
+    range(&mut *(*item).instance, drawing)
+}
+
+export fn areas(item: &mut Control, bounds: p::Rect, clip: p::Rect) -> Array<w::Region> {
+    regions(&mut *(*item).instance, bounds, clip)
+}

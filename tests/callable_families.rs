@@ -783,6 +783,37 @@ fn main() -> void {
 }
 
 #[test]
+fn a_field_reborrow_preserves_array_emptiness_until_a_real_append() {
+    let source = r#"
+struct Tree { rules: Array<fn() -> i64>; }
+fn once() -> fn() -> i64 { || with (n = boxed(3)) unbox(move n) }
+fn add(rules: &mut Array<fn() -> i64>, callback: Option<fn() -> i64>) -> void {
+    match (move callback) {
+        Option::Some(f) => push(rules, move f),
+        Option::None => {},
+    }
+}
+fn visit(tree: &mut Tree, callback: Option<fn() -> i64>) -> void {
+    add(&mut (*tree).rules, move callback);
+    for (i in 0..len(&(*tree).rules[..])) {
+        if ((*tree).rules[i]() != 3) { abort(); }
+    }
+}
+fn main() -> void {
+    let @tree = Tree { rules: array() };
+    visit(&mut tree, Option::None);
+    visit(&mut tree, Option::Some(|| 3));
+}
+"#;
+    program::run("optional_rule.lang", source);
+    let spent = source.replace(
+        "visit(&mut tree, Option::Some(|| 3));",
+        "let @f = once(); let _ = f(); visit(&mut tree, Option::Some(move f));",
+    );
+    program::capability_rejection("spent_rule.lang", &spent);
+}
+
+#[test]
 fn an_empty_callable_array_has_no_live_capture_beyond_its_layout() {
     use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
 
@@ -847,6 +878,71 @@ fn main() -> void {
 }
 "#;
     assert_eq!(program::run("nested_handlers.lang", source), b"123684");
+}
+
+#[test]
+fn boxed_receivers_dispatch_only_their_active_callback_fields() {
+    let source = r#"
+interface<T> fn read(item: &mut T) -> i64;
+struct Cell<P> { props: P; get: Option<fn(&P) -> i64>; }
+impl<P> read(item: &mut Cell<P>) {
+    let value = match (&mut (*item).get) {
+        Option::Some(f) => (*f)(&(*item).props),
+        Option::None => 0,
+    };
+    value
+}
+fn cell<P>(p: P, f: fn(&P) -> i64) -> Box<dyn read> {
+    boxed(Cell { props: move p, get: Option::Some(move f) })
+}
+fn blank(p: i64) -> Box<dyn read> { boxed(Cell { props: p, get: Option::None }) }
+fn invoke(items: &mut [Box<dyn read>], i: usize) -> i64 {
+    read(&mut *items[i])
+}
+fn sum(@items: Array<Box<dyn read>>) -> i64 {
+    let @total = 0;
+    for (item in &mut items[..]) { total += read(&mut **item); }
+    total
+}
+fn main() -> void {
+    let @offset = 2;
+    let @items = [cell(3, |n| with (p = &offset) *n + *p), blank(5),
+        cell(true, |b| if (*b) { 2 } else { 0 })];
+    let @value = 0;
+    for (i in 0..len(&items[..])) { value += invoke(&mut items[..], i); }
+    if (value != 7 || sum(move items) != 7) { abort(); }
+    offset += 1;
+}
+"#;
+    program::run("boxed_callback.lang", source);
+    let empty = source
+        .replace("get: Option::Some(move f)", "get: Option::None")
+        .replace("!= 7", "!= 0");
+    program::run("absent_callback.lang", &empty);
+    program::capability_rejection(
+        "stored_borrow.lang",
+        &source.replace("let @value = 0;", "offset += 1; let @value = 0;"),
+    );
+    let exclusive = source.replace("p = &offset", "p = &mut offset");
+    program::run("stored_exclusive.lang", &exclusive);
+    program::capability_rejection(
+        "borrowed_capture.lang",
+        &exclusive.replace("let @value = 0;", "let @value = offset;"),
+    );
+
+    // Delegation to the callback does not grant access to a first
+    // exclusive borrow of its argument.
+    let conflict = source
+        .replace(
+            "let value = match",
+            "let held = &mut (*item).props; let value = match",
+        )
+        .replace("\n    value\n", "\n    drop held; value\n");
+    program::capability_rejection("borrowed_props.lang", &conflict);
+    let once = source
+        .replace("p = &offset", "p = boxed(2)")
+        .replace("*n + *p", "*n + unbox(move p)");
+    program::capability_rejection("spent_receiver.lang", &once);
 }
 
 #[test]
@@ -949,6 +1045,46 @@ fn main() -> void { out::write_i64(take([make(1), make(19)], 1)); }
     assert_eq!(program::run("moved_record.lang", source), b"42");
     let moved = source.replace("row.g(0)", "rows[i].g(0)");
     program::capability_rejection("moved_row_alias.lang", &moved);
+}
+
+#[test]
+fn a_join_of_callback_grants_cannot_overwrite_an_unknown_row() {
+    let source = r#"
+struct Handler { call: fn() -> i64; }
+struct Pair { left: Handler; right: Handler; }
+struct Holder { slot: &mut Handler; }
+fn once() -> fn() -> i64 { || with (n = boxed(5)) unbox(move n) }
+fn pair() -> Pair {
+    Pair { left: Handler { call: || 1 }, right: Handler { call: || 2 } }
+}
+fn install(slot: &mut Handler, f: fn() -> i64) -> void {
+    (*slot).call = move f;
+}
+fn choose() -> usize { 0 }
+fn main() -> void {
+    let @rows = [pair(), pair()];
+    let selected = if (choose() == 0) {
+        &mut rows[choose()].left
+    } else {
+        &mut rows[choose()].right
+    };
+    let @spent = once();
+    let _ = spent();
+    install(move selected, move spent);
+    let _ = rows[choose()].left.call();
+}
+"#;
+    for write in [
+        "install(move selected, move spent);",
+        "(*selected).call = move spent;",
+        "let h = Holder { slot: move selected }; (*h.slot).call = move spent;",
+        "let @refs = [move selected]; let view = &mut refs[..];
+         (*view[choose()]).call = move spent; drop refs;",
+        "drop (*selected).call;",
+    ] {
+        let update = source.replace("install(move selected, move spent);", write);
+        program::capability_rejection("store_after_join.lang", &update);
+    }
 }
 
 #[test]

@@ -724,6 +724,23 @@ The usual relocation checks apply to `unbox`. The erased payload can
 only be borrowed. A bare `dyn I` and `unbox(move b)` are invalid.
 See the [widget dispatch example](gui-core.md#owned-widget-dispatch).
 
+### Checked receiver projections
+
+Use `dyn_ref::<T>(view)` to borrow a dynamic receiver as `Option<&T>`.
+Use `dyn_mut::<T>(view)` for `Option<&mut T>`. Supply one explicit
+type argument. A type parameter from the enclosing function is valid.
+The result is `Some` only when the receiver has exactly that type,
+including all generic arguments. Otherwise the result is `None`.
+
+Pass an existing `&dyn I` or `&mut dyn I` to `dyn_ref`. The mutable
+projection requires `&mut dyn I`. For a `Box<dyn I>`, write
+`dyn_ref::<T>(&*owner)` or `dyn_mut::<T>(&mut *owner)`. A direct
+shared projection can inspect the box even if `I` contains mutable
+operations. The projection only lends the receiver.
+
+The compiler supplies both operations. Use them in direct calls.
+See the [projection examples](../std/prelude/builtins/README.md#dynamic-receivers).
+
 ### Operator selectors
 
 The [operator prelude](../std/prelude/ops.lang) assigns each symbol and

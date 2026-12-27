@@ -1,4 +1,5 @@
 use super::expressions::{result_args, unbound, Expectation};
+use super::receivers::{NominalHint, ReceiverInputs};
 use super::*;
 use crate::frontend::check::strip_parens;
 
@@ -29,6 +30,9 @@ fn infer_return(
     {
         registry::match_type(&function.result, ret, vars, env);
     }
+    if let Some(hint) = context.nominal {
+        hint.constrain(&function.result, vars, env);
+    }
     Bindings::new()
 }
 
@@ -41,12 +45,78 @@ pub(super) fn with_hints(env: &Bindings, hints: &Bindings) -> Option<Bindings> {
     Some(combined)
 }
 
-// Selector lookup uses only the nominal head. Argument inference also
-// needs to know whether the producer can determine its own type arguments.
-#[derive(Clone, Copy)]
-struct OpenReceiver<'a> {
-    head: selectors::Receiver<'a>,
-    needs_context: bool,
+// The constructor can need the result of a callback, while the callback
+// can need a type determined by the constructor's inputs. Only change the
+// order of analysis. The call retains its original argument order.
+struct DeferredArguments<'a> {
+    receivers: VecDeque<usize>,
+    callbacks: VecDeque<usize>,
+    parent: Option<&'a ReceiverInputs>,
+    prepared: Option<BTreeMap<usize, ReceiverInputs>>,
+}
+
+impl DeferredArguments<'_> {
+    fn next(
+        &mut self,
+        elab: &mut Elaborator,
+        f: &FnDef,
+        call: &CallExpr,
+        scope: &mut Scope,
+        vars: &BTreeSet<String>,
+        env: &mut Bindings,
+    ) -> Outcome<Option<usize>> {
+        if self.callbacks.is_empty() {
+            return Ok(self.receivers.pop_front());
+        }
+        loop {
+            // Known arguments can supply associated types. Check remaining
+            // obligations after inference, as for an ordinary call.
+            let _ = elab
+                .registry
+                .check_bounds_in(&f.generics, env, &scope.assumptions, call.span);
+            if self.receivers.is_empty() {
+                return Ok(self.callbacks.pop_front());
+            }
+            // An annotation can select a coercion for an explicit parameter.
+            // A hidden output comes from the receiver's implementation.
+            let hidden: BTreeSet<_> = GenericParam::with_hidden(&f.generics)
+                .skip(f.generics.len())
+                .map(|p| p.name.clone())
+                .collect();
+            if let Some(ready) = self.callbacks.iter().position(|&i| {
+                let formal = &f.params[i].ty;
+                if self.prepared.is_none() && unbound(formal, &hidden, env) {
+                    return false;
+                }
+                elab.callback_hint(&call.args[i].expr, formal, scope, vars, env)
+                    .is_some()
+            }) {
+                return Ok(self.callbacks.remove(ready));
+            }
+            if self.prepared.is_some() {
+                return Ok(self.receivers.pop_front());
+            }
+            let mut inputs = BTreeMap::new();
+            for &i in &self.receivers {
+                if self.parent.is_some_and(|outer| outer.forwards(f, i)) {
+                    continue;
+                }
+                if let Some(args) =
+                    elab.prepare_receiver(&call.args[i].expr, &f.params[i].ty, scope, vars, env)?
+                {
+                    inputs.insert(i, args);
+                }
+            }
+            self.prepared = Some(inputs);
+        }
+    }
+
+    fn inputs(&self, f: &FnDef, index: usize) -> Option<&ReceiverInputs> {
+        self.prepared
+            .as_ref()
+            .and_then(|items| items.get(&index))
+            .or_else(|| self.parent.filter(|outer| outer.forwards(f, index)))
+    }
 }
 
 impl Elaborator {
@@ -82,113 +152,6 @@ impl Elaborator {
             }
         }
         Some(hint)
-    }
-
-    // Lookup only needs the nominal head. The enclosing call can still
-    // supply missing type arguments during ordinary inference.
-    fn open_receiver(&self, expr: &Expr, scope: &Scope) -> Option<selectors::Receiver<'_>> {
-        use selectors::Receiver;
-        let path = match &expr.kind {
-            ExprKind::Paren(inner) => return self.open_receiver(inner, scope),
-            ExprKind::Record(record) => {
-                let name = &expr_name(&record.path)?.segments.first()?.name;
-                return self.records.get(name).map(Receiver::OpenRecord);
-            }
-            ExprKind::Call(call) => expr_name(&call.callee)?,
-            _ => expr_name(expr)?,
-        };
-        match path.segments.as_slice() {
-            [ty, variant] => self
-                .enums
-                .get(&ty.name)
-                .filter(|en| en.variants.iter().any(|v| v.name == variant.name))
-                .map(Receiver::OpenEnum),
-            [f] if matches!(expr.kind, ExprKind::Call(_))
-                && !scope.locals.contains_key(&f.name) =>
-            {
-                self.open_result(&f.name)
-            }
-            _ => None,
-        }
-    }
-
-    fn open_result(&self, name: &str) -> Option<selectors::Receiver<'_>> {
-        let function = self.functions.get(name)?;
-        if function.generics.is_empty() || self.generators.contains(name) {
-            return None;
-        }
-        let TypeKind::Path(result) = &function.result.kind else {
-            return None;
-        };
-        let name = &result.segments.last()?.name;
-        self.records
-            .get(name)
-            .map(selectors::Receiver::OpenRecord)
-            .or_else(|| self.enums.get(name).map(selectors::Receiver::OpenEnum))
-    }
-
-    fn open_call(&self, expr: &Expr, scope: &Scope) -> Option<OpenReceiver<'_>> {
-        let ExprKind::Call(call) = &strip_parens(expr).kind else {
-            return None;
-        };
-        let (f, input) = match &call.callee.kind {
-            ExprKind::Field(field) => {
-                let (sel, input) = self.open_selector(field, scope)?;
-                (
-                    self.functions.get(&sel.name)?,
-                    sel.borrow.is_none().then_some((sel.parameter, input)),
-                )
-            }
-            ExprKind::Path(path) if path.segments.len() == 1 => {
-                let name = &path.segments[0].name;
-                let f = self
-                    .functions
-                    .get(name)
-                    .filter(|_| !scope.locals.contains_key(name))?;
-                let input = f.selector.as_ref().and_then(|sel| {
-                    let arg = &call.args.get(sel.parameter)?.expr;
-                    Some((sel.parameter, self.open_call(arg, scope)?))
-                });
-                (f, input)
-            }
-            _ => return None,
-        };
-        if self.generators.contains(&f.name) {
-            return None;
-        }
-        // A modifier returning its receiver preserves both the nominal head
-        // and any need for context that its other arguments cannot supply.
-        let passthrough = input.filter(|(i, _)| registry::same_type(&f.params[*i].ty, &f.result));
-        let head = passthrough
-            .map(|(_, input)| input.head)
-            .or_else(|| self.open_result(&f.name))?;
-        let open = passthrough
-            .filter(|(_, input)| input.needs_context)
-            .map(|(i, _)| i);
-        Some(OpenReceiver {
-            head,
-            needs_context: self.registry.needs_result_context(f, open),
-        })
-    }
-
-    // Only commit when the nominal receiver alone selects one declaration.
-    // Otherwise infer the receiver first to distinguish concrete overloads.
-    fn open_selector(
-        &self,
-        field: &FieldExpr,
-        scope: &Scope,
-    ) -> Option<(selectors::SelectorCall, OpenReceiver<'_>)> {
-        let receiver = self.open_call(&field.base, scope)?;
-        selectors::resolve(
-            field,
-            receiver.head,
-            false,
-            self.functions.values(),
-            &self.registry,
-        )
-        .ok()
-        .flatten()
-        .map(|selection| (selection, receiver))
     }
 
     pub(super) fn call(
@@ -320,6 +283,12 @@ impl Elaborator {
             self.functions.get(name).cloned()
         };
         let Some(fun) = fun else {
+            if !s.locals.contains_key(name) && path.as_ref().is_some_and(|p| p.segments.len() == 1)
+            {
+                if let Some(mode) = dynamic::projection_mode(name) {
+                    return self.project_receiver(expr, s, mode, &explicit).map(Some);
+                }
+            }
             if name == frames::FRAME_NEXT
                 && !s.locals.contains_key(name)
                 && c.args.len() == 1
@@ -423,7 +392,7 @@ impl Elaborator {
                 .params
                 .iter()
                 .any(|p| matches!(p.ty.kind, TypeKind::Function { .. }));
-        let mut pending: Vec<_> = order
+        let mut pending: VecDeque<_> = order
             .extract_if(.., |&mut i| {
                 callbacks
                     && fun
@@ -439,37 +408,30 @@ impl Elaborator {
         order.extend_from_slice(&literals);
         if let Some((index, needs_context)) = deferred {
             if callbacks && needs_context {
-                pending.push(index);
+                pending.push_back(index);
             } else {
                 order.push(index);
             }
         }
-        let first_callback = (!contextual.is_empty()).then_some(order.len());
-        let reorder = !pending.is_empty();
-        order.extend(pending);
-        order.extend(contextual);
+        let mut ordinary = order.into_iter().enumerate();
+        let mut delayed = DeferredArguments {
+            receivers: pending,
+            callbacks: contextual.into(),
+            parent: context.inputs,
+            prepared: None,
+        };
         let mut unknown_locals = Vec::new();
-        for position in 0..order.len() {
-            if position == first_literal && !literals.is_empty() {
-                self.infer_literal_inputs(&fun, &widths, &mut env, s, c.span)?;
-            }
-            if Some(position) == first_callback {
-                // Known determinants can supply the input types of a callback.
-                // Obligations still missing arguments are checked after inference.
-                let _ =
-                    self.registry
-                        .check_bounds_in(&fun.generics, &mut env, &s.assumptions, c.span);
-                if reorder {
-                    // Ordinary arguments now constrain the callback inputs.
-                    // Check ready callbacks before pending constructors.
-                    // Keep callbacks that need a receiver type at the end.
-                    order[position..].sort_by_cached_key(|&i| {
-                        self.callback_hint(&c.args[i].expr, &fun.params[i].ty, s, &vars, &env)
-                            .is_none()
-                    });
+        loop {
+            let i = if let Some((position, i)) = ordinary.next() {
+                if position == first_literal && !literals.is_empty() {
+                    self.infer_literal_inputs(&fun, &widths, &mut env, s, c.span)?;
                 }
-            }
-            let i = order[position];
+                i
+            } else if let Some(i) = delayed.next(self, &fun, c, s, &vars, &mut env)? {
+                i
+            } else {
+                break;
+            };
             let a = &mut c.args[i];
             let p = fun.params.get(i);
             let contextual = with_hints(&env, &result_hints);
@@ -484,8 +446,20 @@ impl Elaborator {
             if let Some(p) = p {
                 s.constrain_literal(&a.expr, &p.ty);
             }
-            let checked = receiver.as_ref().filter(|(j, _)| *j == i).map(|(_, t)| t);
-            let actual = self.argument(&mut a.expr, s, hint.as_ref(), p.map(|p| &p.ty), checked)?;
+            let checked = receiver
+                .as_ref()
+                .filter(|(j, _)| *j == i)
+                .map(|(_, t)| t)
+                .or_else(|| context.inputs?.argument(&fun, i, &mut a.expr));
+            let formal = p.map(|p| &p.ty);
+            let mut argument = Expectation::from(hint.as_ref());
+            argument.inputs = delayed.inputs(&fun, i);
+            if argument.value.is_none() {
+                argument.nominal = formal.and_then(|ty| {
+                    NominalHint::parameter(ty, &fun.result, &vars, known, context.nominal)
+                });
+            }
+            let actual = self.argument(&mut a.expr, s, argument, formal, checked)?;
             // A selector has now been lowered to its ordinary function.
             // Its result can have a known head but unresolved type arguments.
             let actual = actual.or_else(|| {

@@ -17,10 +17,6 @@ export fn update(m: &mut Reader, msg: Msg) -> void {
     }
 }
 
-fn turn(signal: Signal) -> Msg {
-    match (move signal) { Signal::Value(n) => Msg::Page(n), _ => abort(), }
-}
-
 fn passage(page: i64) -> (&[u8], &[u8]) {
     match (page) {
         1 => ("1 / 5", "Our boat left before sunrise. The town was still a string of lights along the hill."),
@@ -57,7 +53,7 @@ export fn screen(m: &Reader) -> View<Msg> {
         preview(m, t),
         row([
             text("Page").size(15).bold().width(62).into_view(),
-            c::slider("Page", 1, 5, (*m).page, 1).on_action(turn).into_view(),
+            c::slider("Page", 1, 5, (*m).page, 1).on_event(|page| Msg::Page(page)).into_view(),
         ]).width(layout::Length::Fill).align_y(layout::Align::Center).into_view(),
         row([
             c::radio("System", !(*m).fixed).on_press(Msg::Font(false)).into_view(),

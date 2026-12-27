@@ -97,6 +97,13 @@ pub(crate) enum MemberStep {
 }
 
 impl MemberStep {
+    pub(super) fn field(self) -> Option<FieldStep> {
+        match self {
+            Self::Field(field) => Some(field),
+            Self::Each => None,
+        }
+    }
+
     /// A family keeps the structural path but erases individual indices.
     pub(super) fn from_projection(projection: &Projection) -> Option<Self> {
         Some(match *projection {
@@ -871,11 +878,29 @@ pub(super) struct DropAccess {
     pub construction_owner: Option<LocalId>,
 }
 
+/// The information needed to move a field of a selected array member.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum MemberKind {
+    Independent,
+    /// Each reference and callback has a structural path in the member.
+    Projected,
+    Opaque,
+}
+
+/// A member grant stores an index in this shared layout. Only the first
+/// group participates in array length and emptiness facts.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct MemberPaths {
+    pub arrays: Vec<Vec<MemberStep>>,
+    pub callbacks: Vec<Vec<MemberStep>>,
+    pub references: Vec<Vec<MemberStep>>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ArraySlot {
     depth: u32,
     ty: Option<TypeId>,
-    paths: std::sync::Arc<[Vec<MemberStep>]>,
+    paths: std::sync::Arc<MemberPaths>,
 }
 
 /// How a slice obtains its start in the current body's coordinates.
@@ -909,8 +934,8 @@ pub struct ContextShape {
     pub(super) non_handle_references: BTreeSet<SlotId>,
     pub(super) indexed_reborrows: BTreeMap<LoanRoleId, IndexedReborrow>,
     pub(super) array_referents: BTreeMap<SlotId, ArrayReferent>,
-    /// Concrete place types that carry no loans, captures or completion handles.
-    pub(super) independent_types: BTreeSet<TypeId>,
+    /// Resources a projected value can carry after substitution.
+    pub(super) member_kinds: BTreeMap<TypeId, MemberKind>,
     /// Direct call parameters whose bodies only access a member through its fields.
     pub(super) member_parameters: BTreeSet<(BodyId, usize)>,
     pub(super) independent_result: bool,
@@ -1253,8 +1278,17 @@ impl ContextShape {
     }
 
     pub(super) fn independent_place(&self, place: PlaceId) -> bool {
+        self.member_kind(place) == MemberKind::Independent
+    }
+
+    pub(super) fn independent_type(&self, ty: TypeId) -> bool {
+        self.member_kinds.get(&ty) == Some(&MemberKind::Independent)
+    }
+
+    pub(super) fn member_kind(&self, place: PlaceId) -> MemberKind {
         self.place_value_type(place)
-            .is_some_and(|ty| self.independent_types.contains(&ty))
+            .and_then(|ty| self.member_kinds.get(&ty).copied())
+            .unwrap_or(MemberKind::Opaque)
     }
 
     pub(super) fn accepts_member(&self, body: BodyId, parameter: usize) -> bool {
@@ -2267,18 +2301,37 @@ impl ContextShape {
     /// Paths begin at an element of this array. A path without a
     /// selector denotes the element itself, as in Array<Array<T>>.
     pub(crate) fn array_paths(&self, slot: SlotId) -> &[Vec<MemberStep>] {
-        self.array_slot(slot).map_or(&[], |array| &array.paths)
+        self.array_slot(slot)
+            .map_or(&[], |array| &array.paths.arrays)
+    }
+
+    pub(super) fn callback_paths(&self, slot: SlotId) -> &[Vec<MemberStep>] {
+        self.array_slot(slot)
+            .map_or(&[], |array| &array.paths.callbacks)
+    }
+
+    pub(super) fn reference_paths(&self, slot: SlotId) -> &[Vec<MemberStep>] {
+        self.array_slot(slot)
+            .map_or(&[], |array| &array.paths.references)
+    }
+
+    pub(super) fn grant_paths(&self, slot: SlotId) -> impl Iterator<Item = &[MemberStep]> {
+        self.array_paths(slot)
+            .iter()
+            .chain(self.callback_paths(slot))
+            .chain(self.reference_paths(slot))
+            .map(Vec::as_slice)
     }
 
     pub(super) fn array_path_count(&self, slot: SlotId) -> u32 {
         self.array_slot(slot)
-            .map_or(0, |array| 1 + array.paths.len() as u32)
+            .map_or(0, |array| 1 + array.paths.arrays.len() as u32)
     }
 
     pub(crate) fn nested_arrays(&self) -> impl Iterator<Item = SlotId> + '_ {
         self.array_slots
             .iter()
-            .filter_map(|(&slot, array)| (!array.paths.is_empty()).then_some(slot))
+            .filter_map(|(&slot, array)| (!array.paths.arrays.is_empty()).then_some(slot))
     }
 
     pub(super) fn array_layout_type(&self, slot: SlotId) -> Option<TypeId> {
@@ -3127,7 +3180,7 @@ impl ContextShapeBuilder {
         slot: SlotId,
         depth: u32,
         ty: Option<TypeId>,
-        paths: std::sync::Arc<[Vec<MemberStep>]>,
+        paths: std::sync::Arc<MemberPaths>,
     ) -> Self {
         self.shape
             .array_slots

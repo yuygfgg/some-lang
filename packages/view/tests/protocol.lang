@@ -1,0 +1,36 @@
+// The same wire code has different meanings in different event kinds.
+import view;
+import view/platform as p;
+import ../core/protocol as wire;
+
+fn receive(kind: i32, code: i32) -> wire::Delivery {
+    let @event = p::event(kind);
+    event.input.key = code;
+    event.input.x = 12.5;
+    event.input.mods = 17;
+    wire::incoming(move event)
+}
+
+fn main() -> void {
+    let pointer = receive(4, 2);
+    let click = wire::context(&pointer);
+    if (click.clicks != 2 || click.x != 12.5) { abort(); }
+    let enter = receive(7, 2);
+    match (enter.action) { wire::Action::KeyDown(Key::Enter) => {}, _ => abort(), }
+    let key = wire::context(&enter);
+    if (!key.shift || !key.repeat || key.control || key.clicks != 0) { abort(); }
+    let request = receive(17, 2);
+    match (request.action) {
+        wire::Action::Value(ValueAction::Set(x)) => { if (x != 12.5) { abort(); } },
+        _ => abort(),
+    }
+    if (wire::context(&request).x != 0.0 || request.raw.input.x != 12.5) { abort(); }
+    match (receive(17, 3).action) { wire::Action::Value(ValueAction::Increment) => {}, _ => abort(), }
+    match (receive(17, 4).action) { wire::Action::Value(ValueAction::Decrement) => {}, _ => abort(), }
+    match (receive(17, 5).action) { wire::Action::Reveal => {}, _ => abort(), }
+    match (receive(7, 5).action) { wire::Action::KeyDown(Key::Left) => {}, _ => abort(), }
+    match (receive(8, 65).action) { wire::Action::KeyUp(Key::Character(65)) => {}, _ => abort(), }
+    match (receive(7, 1024).action) { wire::Action::KeyDown(Key::Function(24)) => {}, _ => abort(), }
+    match (receive(7, 777).action) { wire::Action::KeyDown(Key::Other(777)) => {}, _ => abort(), }
+    match (receive(17, 777).action) { wire::Action::Ignore => {}, _ => abort(), }
+}

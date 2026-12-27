@@ -105,9 +105,6 @@ export fn update(m: &mut Model, msg: Msg) -> void {
 
 fn scrolled(y: f64) -> Msg { Msg::Scroll(y) }
 fn query(s: str::String) -> Msg { Msg::Query(move s) }
-fn dragged(signal: Signal) -> Msg {
-    match (move signal) { Signal::Scroll(y) => Msg::Scroll(y), _ => abort(), }
-}
 
 fn archive_title(t: Theme, width: f64, subtitle: bool) -> View<Msg> {
     let @heading = array::<View<Msg>>();
@@ -288,7 +285,7 @@ fn body(m: &Model, t: Theme, s: Sizes) -> View<Msg> {
     let content = lists::windowed(r, move rows).into_view();
     let port = scrollable(move content).offset_y(r.offset).on_scroll(scrolled)
         .width(layout::Length::Fill).height(layout::Length::Fill).into_view();
-    let bar = scrollbar(r.total, r.offset, s.row as f64).on_action(dragged).into_view();
+    let bar = scrollbar(r.total, r.offset, s.row as f64).on_event(scrolled).into_view();
     row([move port, move bar]).width(layout::Length::Fill).height(layout::Length::Fill).into_view()
 }
 

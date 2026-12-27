@@ -185,11 +185,13 @@ The [reconciler](../packages/view/core/tree.lang) assigns a positive,
 monotonically increasing `u64` handle to each new node. Zero denotes no
 target. A key identifies a sibling across builds. A handle identifies one
 mounted instance. A removed instance never lends its handle to a new node.
-A custom control also identifies its state type with a resource tag.
+For a custom control the new widget must accept the previous
+`Instance<S>`. The state type `S` determines the props and event types.
+Changing the state type at the same key retires the old handle.
 
 The [surface](../packages/view/core/surface.lang) validates the whole match before
 moving state. It cancels a removed capture while the old widget still has
-its data and bounds. Removed timers disappear with their nodes. Input that
+its props and bounds. Removed timers disappear with their nodes. Input that
 names a retired handle cannot activate a replacement.
 
 ### Document editing
@@ -521,6 +523,7 @@ offscreen platform. The media suite needs a desktop, FFmpeg and a
 | Model ownership, key reuse, reorder and duplicate rejection | [Picker](../packages/view/tests/picker.lang), [tree](../packages/view/tests/tree.lang) |
 | Independent deadlines, page removal and stale presses | [Carousels](../packages/view/tests/carousel.lang), [model selection](../packages/view/tests/selected_carousel.lang), [frames](../packages/view/tests/frame.lang), [input](../packages/view/tests/input.lang) |
 | Popup focus, clipping and theme changes | [Popover](../packages/view/tests/popover.lang), [Swatches](../examples/gui/tests/showcase.lang) |
+| Typed state, props and events across rebuilds | [Widget state and event tests](../packages/view/tests/widget.lang) |
 | Custom layout, local resizing and keyed activation | [Containers](../packages/view/tests/custom_layout.lang), [regions](../packages/view/tests/regions.lang) |
 | Baseline alignment, grid sizing, inherited spacing and motion | [First lines](../packages/view/tests/baseline.lang), [grid](../packages/view/tests/grid.lang), [themes](../packages/view/tests/appearance.lang) |
 | Curves, transformed clips and filtered layers | [Path encoding](../packages/view/platform/tests/vector.lang), [raster checks](../packages/view/qt/renderer_tests/pixels.cpp) |

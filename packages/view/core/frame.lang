@@ -1,5 +1,6 @@
 import view/platform as p;
 import ./builder as b;
+import ./control as control;
 import ./layout as l;
 import ./pages as pages;
 import ./tree as t;
@@ -267,16 +268,17 @@ export fn prepare(nodes: &[t::Node], number: u64, specs: Array<l::BoxSpec>,
 // Visit anchors before their popups and move a popup before preparing its
 // descendants. The next frame never changes an already displayed region.
 export fn finish(f: &mut Snapshot, tree: &mut t::Tree, prior: &Snapshot) -> Result<void, t::BuildError> {
-    if (len(&(*f).overlays[..]) == 0 && len(&(*tree).regions[..]) == 0) {
+    if (len(&(*f).overlays[..]) == 0 && !(*tree).has_regions) {
         return Result::Ok(());
     }
     for (i in 0..len(&(*tree).nodes[..])) {
         let n = &(*tree).nodes[i];
         if (overlay((*n).kind)) { unclip(&mut *f, i, (*n).anchor_region, (*n).kind); }
         if (!(*f).visible[i]) { continue; }
-        let slot = match ((*n).regions) { Option::Some(s) => s, _ => { continue; }, };
+        let slot = match ((*n).widget) { Option::Some(s) => s, _ => { continue; }, };
+        if (!(*tree).widgets[slot].has_regions) { continue; }
         let place = (*f).places[i];
-        let regions = (*tree).regions[slot](place.bounds, place.clip, &(*n).data[..]);
+        let regions = control::areas(&mut (*tree).widgets[slot], place.bounds, place.clip);
         let group = areas::prepare((*n).id, move regions, &(*prior).groups[..], &mut (*tree).next_id)?;
         push(&mut (*f).groups, move group);
     }

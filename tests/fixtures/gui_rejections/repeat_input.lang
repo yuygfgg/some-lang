@@ -1,10 +1,13 @@
 import view;
+import ../../../packages/view/core/actions as a;
 import /string as str;
 
 fn main() -> void {
     let @field = text_input("Name", "").on_input(
         |value| with (data = boxed(42)) move data
     ).into_view();
-    let first = field.bindings[0].emit(0, Signal::Input(str::new()));
-    let second = field.bindings[0].emit(0, Signal::Input(str::new()));
+    let @one = a::event(a::Edit::Input(str::new()));
+    let @two = a::event(a::Edit::Input(str::new()));
+    let first = field.bindings[0].emit(0, &mut one);
+    let second = field.bindings[0].emit(0, &mut two);
 }

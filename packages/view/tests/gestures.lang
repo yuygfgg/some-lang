@@ -8,8 +8,8 @@ struct Model { position: i64; seeks: Array<i64>; }
 
 fn boot() -> Model { Model { position: 3000, seeks: array() } }
 
-fn seek(signal: Signal) -> i64 {
-    match (move signal) { Signal::Value(ms) => ms, _ => abort(), }
+fn seek(event: media::TimelineEvent) -> i64 {
+    match (event) { media::TimelineEvent::Seek(ms) => ms, media::TimelineEvent::Toggle => -1, }
 }
 
 fn update(model: &mut Model, ms: i64) -> void {
@@ -20,7 +20,7 @@ fn update(model: &mut Model, ms: i64) -> void {
 fn screen(model: &Model) -> View<i64> {
     let options = carousel_options().interval_ms(0).transition(Transition::Instant);
     carousel(options, [
-        media::timeline((*model).position, 20000).on_action(seek).into_view(),
+        media::timeline((*model).position, 20000).on_event(seek).into_view(),
         button("Other page").on_press(-1).into_view(),
     ]).into_view()
 }

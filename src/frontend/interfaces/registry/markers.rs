@@ -83,7 +83,7 @@ impl Markers {
     }
 
     fn add(&mut self, i: &MarkerImpl) -> Result<(), Diagnostic> {
-        let marker = path_name(&i.interface);
+        let marker = implementation_target(&i.interface)?;
         let span = i.interface.span;
         let Some(&unsafe_marker) = self.names.get(&marker) else {
             return Err(error(

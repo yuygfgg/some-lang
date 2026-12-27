@@ -18,12 +18,12 @@ for a named owner. Creating a description does not open a window.
 | Buttons | [`Button`](#button-struct) · [`button`](#button) · [`.label`](#label_button) · [`CheckRole`](#checkrole) · [`.checkable`](#checkable) · [`.on_press`](#on_press) · [`.style`](#button_style) |
 | Editing | [`Field`](#field-struct) · [`text_input`](#text_input) · [`.on_input`](#on_input) · [`.on_submit`](#on_submit) |
 | Documents | [`TextEditor`](#texteditor-struct) · [`text_editor`](#text_editor) · [`.on_edit`](#on_edit) · [`.size`](#editor_size) · [`.word_wrap`](#editor_wrap) · [`.read_only`](#read_only) · [`.accept_tab`](#accept_tab) · [Document operations](document.md) |
-| Custom controls | [`Custom`](#custom-struct) · [`custom`](#custom) · [`.children`](custom_layout.md#custom_children) · [`.role`](#custom_role) · [`.range`](#custom_range) · [`.regions`](#custom_regions) · [`.on_action`](#on_action) |
+| Custom controls | [`Custom`](#custom-struct) · [`custom`](#custom) · [`.children`](custom_layout.md#custom_children) · [`Role`](#role) · [`.role`](#custom_role) · [`.range`](#custom_range) · [`.regions`](#custom_regions) · [`.on_event`](#custom_event) |
 | Geometry | [`.width`](#width) · [`.height`](#height) · [`.padding`](#padding) · [`.constraints`](#constraints) · [`.flex`](#flex) |
 | Insets | [`.insets`](#insets) · [`.inset_top`](#inset_top) · [`.inset_horizontal`](#inset_horizontal) |
 | Appearance | [`.theme`](#local_theme) · [Layout `.style`](#layout_style) · [`.fill`](#fill) · [`.foreground`](#foreground) · [`.rounded`](#rounded) · [`.clip`](#clip) |
 | Effects | [`.opacity`](#opacity) · [`.mask`](#mask) · [`.filter`](#filter) · [`.backdrop_filter`](#backdrop_filter) · [`.blur`](#blur) · [`.backdrop_blur`](#backdrop_blur) |
-| Pages | [`carousel`](#carousel) · [`selected_carousel`](#selected_carousel) · [`CarouselOptions`](#carouseloptions-struct) · [`carousel_options`](#carousel_options) · [`.interval_ms`](#interval_ms) · [`Transition`](#transition-enum) · [`.transition`](#transition) |
+| Pages | [`carousel`](#carousel) · [`selected_carousel`](#selected_carousel) · [`CarouselOptions`](#carouseloptions-struct) · [`CarouselProps`](#carouselprops-struct) · [`carousel_options`](#carousel_options) · [`.interval_ms`](#interval_ms) · [`Transition`](#transition-enum) · [`.transition`](#transition) |
 | Overlays | [`Popover`](#popover-struct) · [`popover`](#popover) · [`.anchor_region`](#anchor_region) · [`.on_dismiss`](#on_dismiss) · [`dialog`](#dialog) |
 | Generic code | [`Builder`](#builder) · [`configure`](#configure) · [`Dimension`](#dimension-interface) · [`dimension`](#dimension) · [`Padding`](#padding-interface) · [`edges`](#edges) |
 | Description records | [`Kind`](#kind) · [`Settings`](#settings) · [`Rule`](#rule) · [`Description`](#description) |
@@ -131,12 +131,13 @@ Finish a continuous text editor.
 
 Finish a custom control.
 
-`fn custom_view<M>(b: Custom<M>) -> View<M> = .into_view`
+`fn custom_view<S: Widget<P = _, E = _>, M>(@b: Custom<S, M>) -> View<M> = .into_view`
 
 **Args**
 - `b` — Configured custom widget.
 
-**Returns** — A view with its initial state, current data and optional action handler.
+**Returns** — A view with an erased [instance](widget.md#instance-struct)
+and its optional event binding. The view retains the message type `M`.
 
 #### `popover_view`
 
@@ -174,7 +175,7 @@ Identify a child across changes in sibling order.
 - `id` — Stable integer unique among keyed children of this logical parent.
 
 **Returns** — The builder with a key. Without a key, identity follows
-sibling position. A change of parent, kind or custom widget tag starts
+sibling position. A change of parent, kind or custom widget state type starts
 new state. Keyed children inside a fragment belong to that fragment.
 
 **Failure** — Repeated sibling keys produce `BuildError::DuplicateKey` at
@@ -1017,95 +1018,140 @@ fn main() -> void {
 
 ### `Custom` struct
 
-Build an interactive control with private widget state.
+Build a control with typed state, props and events.
 
-`struct Custom<M> { private view: View<M>; private listener: Option<fn(Signal) -> M>; }`
+```text
+struct Custom<S: Widget<P = _, E = _>, M> {
+    widget: Instance<S>;
+    private view: View<M>;
+    private listener: Option<fn(E) -> M>;
+}
+```
 
-The view owns the initial widget, current inputs and optional children.
-The listener converts signals to messages. Apply [`.children(...)`](custom_layout.md#custom_children)
-and [`.on_action(...)`](#on_action) in either order.
+- `widget` — [Initial state, current props and callbacks](widget.md#instance-struct).
+- `view` — Layout settings, accessible name and optional children.
+- `listener` — Optional function that converts an event `E` to a message `M`.
+
+Apply [`.children(...)`](custom_layout.md#custom_children) and
+[`.on_event(...)`](#custom_event) in either order. Finish with
+[`.into_view()`](#custom_view).
 
 ### `custom`
 
-Supply the state and inputs of a custom widget.
+Supply the initial state and current props of a custom widget.
 
-`fn custom<M>(tag: u64, label: &[u8], state: Box<dyn Widget>, data: Array<i64>) -> Custom<M>`
+`fn custom<S: Widget<P = _, E = _>, M>(label: &[u8], state: S, props: P) -> Custom<S, M>`
 
 **Args**
-- `tag` — Stable widget type identifier. Change it for incompatible state.
 - `label` — UTF-8 accessible name to copy.
-- `state` — Owned [widget](widget.md) for a fresh mount.
-- `data` — Owned inputs for this build. Reuse the same format for one tag.
+- `state` — Initial [widget state](widget.md#widget-interface) for a new mount.
+  Its type determines the props and event types.
+- `props` — Owned inputs for this build.
 
-**Returns** — A hit target with the group role. A compatible rebuild keeps
-the mounted state, drops the unused initial widget and supplies the new data.
+**Returns** — A hit target with the group role. A [compatible rebuild](widget.md#mount-and-refresh)
+keeps the old state and uses the new props and callbacks.
+
+### `Role`
+
+Describe a node to accessibility clients.
+
+`enum Role { None, Label, Button, Field, Group, Slider, Checkbox, Radio, Switch, Progress }`
+
+`None` omits the node. `Group` is the default for custom controls.
+`Slider` accepts [value requests](widget.md#valueaction). `Progress` reports
+a value without taking focus. View converts the role to a
+[platform semantic node](platform/README.md#semantic-struct) when recording the scene.
 
 ### `custom_role`
 
 Change the semantic role of a custom control.
 
-`fn custom_role<M>(@c: Custom<M>, role: i32) -> Custom<M> = .role`
+`fn custom_role<S: Widget<P = _, E = _>, M>(@c: Custom<S, M>, role: Role) -> Custom<S, M> = .role`
 
 **Args**
 - `c` — Custom control.
-- `role` — [Semantic role](platform/README.md#semantic-struct).
-  Use zero to omit the semantic node. The default is group (4).
+- `role` — [Semantic role](#role). Use `Role::None` to omit the semantic node.
 
-**Returns** — The control with the supplied role. Slider (5) and progress
-bar (9) preserve a configured range. Other roles remove it. A progress
+**Returns** — The control with the supplied role. `Role::Slider` and
+`Role::Progress` preserve a configured range. Other roles remove it. A progress
 bar takes no pointer input or focus.
 
 ### `custom_range`
 
 Expose the control as a slider with a range in its own units.
 
-`fn custom_range<M>(@c: Custom<M>, read: fn(&Drawing, &[i64]) -> platform::ValueRange) -> Custom<M> = .range`
+`fn custom_range<S: Widget<P = _, E = _>, M>(@c: Custom<S, M>, read: fn(&Drawing, &P) -> platform::ValueRange) -> Custom<S, M> = .range`
 
 **Args**
 - `c` — Custom control.
 - `read` — Return a [range](platform/README.md#valuerange-struct)
-  for the final drawing bounds and current widget data. The step must be
+  for the final drawing bounds and current props. The step must be
   positive. Keep the current value between the two endpoints.
 
 **Returns** — A slider builder. Equal endpoints disable the control.
 The runtime skips it during Tab traversal and cancels a captured drag
-when that frame reaches the window. Handle the platform's numeric
-requests in `Phase::Key`.
-For an invoke event, key 2 requests the absolute value in `input.x`.
-Keys 3 and 4 request one increment and one decrement.
+when that frame reaches the window. Match `Phase::Key(key)` for keyboard
+navigation and `Phase::Value(action)` for [value requests](widget.md#valueaction).
 See the [timeline](controls/timeline.lang) and [scrollbar](controls/scrollbar.lang).
 
-**Example — report the current position in seconds**
+**Example — handle keyboard and accessibility requests in seconds**
 
 ```some-lang
 import view;
 import /fmt as fmt;
+import /math as math;
 
-fn read(d: &Drawing, data: &[i64]) -> platform::ValueRange {
+struct Position {}
+impl interact<f64, f64>(s: &mut Position, seconds: &f64, input: &Interaction) {
+    let @reply = idle::<f64>();
+    let next = match ((*input).phase) {
+        Phase::Key(Key::Left) => *seconds - 5.0,
+        Phase::Key(Key::Right) => *seconds + 5.0,
+        Phase::Value(ValueAction::Set(value)) => value,
+        Phase::Value(ValueAction::Increment) => *seconds + 5.0,
+        Phase::Value(ValueAction::Decrement) => *seconds - 5.0,
+        _ => { return move reply; },
+    };
+    if (math::is_finite(next)) { reply.event = Option::Some(math::clamp(next, 0.0, 60.0)); }
+    move reply
+}
+impl draw_widget<f64>(s: &mut Position, seconds: &f64, d: &Drawing, scene: &mut platform::Scene) {}
+
+fn read(d: &Drawing, seconds: &f64) -> platform::ValueRange {
     platform::ValueRange { minimum: 0.0, maximum: 60.0,
-        current: data[0] as f64, step: 5.0 }
+        current: *seconds, step: 5.0 }
 }
 
 fn main() -> void {
-    let slider = custom::<i64>(7, "Position", button_state(), [12])
-        .range(read).width(240).height(32).into_view();
-    @(fmt::println) { slider.root.role };
+    let @slider = custom::<Position, f64>("Position", Position {}, 12.0)
+        .range(read).width(240).height(32);
+    let input = Interaction { phase: Phase::Value(ValueAction::Increment),
+        bounds: platform::rect(0.0, 0.0, 240.0, 32.0), input: widget_input(),
+        inside: true, region: Option::None, displayed_range: platform::no_range(),
+        focused: true, reduced_motion: false };
+    let reply = interact(&mut slider.widget.state, &slider.widget.props, &input);
+    let view = (move slider).into_view();
+    if (view.root.role != Role::Slider) { abort(); }
+    match (reply.event) {
+        Option::Some(value) => { @(fmt::println) { value as i64 }; },
+        _ => abort(),
+    }
 }
 ```
 
 ```output
-5
+17
 ```
 
 ### `custom_regions`
 
 Replace whole-control hit testing with local targets.
 
-`fn custom_regions<M>(@c: Custom<M>, prepare: fn(platform::Rect, platform::Rect, &[i64]) -> Array<Region>) -> Custom<M> = .regions`
+`fn custom_regions<S: Widget<P = _, E = _>, M>(@c: Custom<S, M>, prepare: fn(platform::Rect, platform::Rect, &P) -> Array<Region>) -> Custom<S, M> = .regions`
 
 **Args**
 - `c` — Custom control.
-- `prepare` — Receive the final bounds, clip rectangle and input data.
+- `prepare` — Receive the final bounds, clip rectangle and current props.
   Return [regions](widget.md#region-struct) in paint order. Use the same
   coordinate system as `draw_widget`. Include only the visible targets.
 
@@ -1117,18 +1163,42 @@ See the [example with two named regions](widget.md#name_region).
 **Errors** — A repeated key in one control fails the run with
 `RunError::View(BuildError::DuplicateKey(key))` before submission.
 
-### `on_action`
+### `custom_event`
 
-Convert a widget signal to an application message.
+Convert a widget event to an application message.
 
-`fn on_action<M>(@c: Custom<M>, f: fn(Signal) -> M) -> Custom<M> = .on_action`
+`fn custom_event<S: Widget<P = _, E = _>, M>(@c: Custom<S, M>, f: fn(E) -> M) -> Custom<S, M> = .on_event`
 
 **Args**
 - `c` — Custom control.
-- `f` — Owned function that consumes a signal on each call.
+- `f` — Owned function that takes one event of the type declared by the widget.
 
 **Returns** — The control with the supplied binding. Without a handler the
-widget can still update its local state and request drawing.
+widget can still update its local state and request drawing. An event
+can own a value that has no `Copy` or `Clone` implementation.
+
+**Example — map palette events to editor messages**
+
+```some-lang
+import view;
+import view/controls/palette as colors;
+import /fmt as fmt;
+
+enum Msg { Choose(i64), Move(i64, i64) }
+
+fn main() -> void {
+    let items = colors::swatches();
+    let grid = colors::palette(&items[..], 4).on_event(|event| match (event) {
+        colors::PaletteEvent::Select(key) => Msg::Choose(key),
+        colors::PaletteEvent::Reorder(a, b) => Msg::Move(a, b),
+    }).into_view();
+    @(fmt::println) { grid.root.bound };
+}
+```
+
+```output
+true
+```
 
 ## Geometry
 
@@ -1454,6 +1524,16 @@ Set the local page timer and slide duration.
 - `interval` — Milliseconds between advances. Zero disables automatic advance.
 - `duration` — Milliseconds for a slide. Zero switches pages immediately.
 
+### `CarouselProps` struct
+
+Store the carousel settings and the optional model selection for this build.
+
+`struct CarouselProps { options: CarouselOptions; selected: Option<i64>; }`
+
+- `options` — Timing and transition durations in milliseconds.
+- `selected` — Page key for a controlled carousel. `None` lets the carousel
+  keep its own selection.
+
 ### `carousel_options`
 
 Create the default timer and transition settings.
@@ -1656,8 +1736,8 @@ import view;
 import /fmt as fmt;
 
 fn main() -> void {
-    let strip = custom::<i64>(1, "Tools", button_state(), [])
-        .regions(|r, clip, data| [
+    let strip = custom::<ButtonState, i64>("Tools", button_state(), ())
+        .regions(|r, clip, props| [
             region(42, platform::rect(r.x + r.w - 32.0, r.y, 32.0, r.h), 4.0),
         ]).width(160).height(32).into_view();
     let close = button("Close").on_press(1).into_view();
@@ -1720,7 +1800,7 @@ Accept any receiver that exposes root settings.
 `interface Builder = configure;`
 
 The library implements the operation for `Label`, `Layout<M>`, `Scroll<M>`,
-`Button<M>`, `Field<M>`, `Custom<M>` and `View<M>`. Convert a `Popover<M>` to a view
+`Button<M>`, `Field<M>`, `TextEditor<M>`, `Custom<S, M>` and `View<M>`. Convert a `Popover<M>` to a view
 before using common selectors.
 
 ### `configure`
@@ -1811,7 +1891,8 @@ Identify the node category used for reconciliation.
 ```text
 enum Kind {
     Label, Row, Column, Fragment, Stack, Container, Scroll, Button,
-    Field, Image, Video, Custom, Carousel, Overlay, Canvas, Editor, Dialog
+    Field, Image, Video(u64), Custom, Carousel(CarouselProps), Overlay,
+    Canvas, Editor(i64), Dialog
 }
 ```
 
@@ -1819,7 +1900,9 @@ enum Kind {
 `Fragment`, `Stack`, `Container` and `Scroll` describe groups. `Button`,
 `Field` and `Custom` can own interaction state. `Carousel` manages the
 selected page. `Overlay` moves a popup to the window overlay pass.
-`Editor` mounts a document. `Dialog` limits input to a modal subtree.
+The `Video` payload identifies a media stream. `Editor` mounts a document
+by its buffer ID. `Carousel` carries the [page settings](#carouselprops-struct).
+`Dialog` limits input to a modal subtree.
 
 ### `Settings`
 
@@ -1867,29 +1950,24 @@ Own the data for one node in preorder.
 ```text
 struct Description {
     kind: Kind; settings: Settings; span: usize;
-    label: Array<u8>; value: Array<u8>; resource: u64; data: Array<i64>;
-    rule: Rule; widget: Option<Box<dyn Widget>>;
+    label: Array<u8>; value: Array<u8>; buffer: Option<document::Buffer>;
+    rule: Rule; widget: Option<control::Control>;
     painter: Option<fn(&Drawing, &mut platform::Scene) -> void>;
     layout_rule: Option<fn(&layout::Space, &mut [layout::Child]) -> layout::Size>;
-    range: Option<fn(&Drawing, &[i64]) -> platform::ValueRange>;
-    regions: Option<fn(platform::Rect, platform::Rect, &[i64]) -> Array<Region>>;
     anchor_region: Option<i64>;
-    bound: bool; role: i32; checked: bool;
+    bound: bool; role: Role; checked: bool;
 }
 ```
 
 - `kind`, `settings` — Node category and declarations.
 - `span` — Number of nodes in the subtree including this node.
 - `label`, `value` — Owned label, field value or image path bytes.
-- `resource` — Media stream ID or custom widget tag.
-- `data` — Widget inputs or carousel timing settings and an optional page key.
+- `buffer` — Document buffer for a text editor.
 - `rule` — Paint resolver.
-- `widget` — Optional initial state object.
+- `widget` — Optional [erased control](core/control.lang) for this build.
 - `painter` — Optional canvas function from the current build.
 - `layout_rule` — Optional placement rule for the direct children.
-- `range` — Optional slider or progress bar value and limits.
-- `regions` — Optional hit region callback.
 - `anchor_region` — Optional target key for popup placement.
 - `bound` — Whether this node consumes an action slot.
-- `role` — Semantic role. Zero omits this node from the semantic tree.
+- `role` — [Semantic role](#role). `Role::None` omits this node from the semantic tree.
 - `checked` — Selection state of a [checkable button](#checkable).

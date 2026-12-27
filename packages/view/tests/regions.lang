@@ -5,35 +5,36 @@ import view/platform as p;
 import view/headless as h;
 
 struct Strip { pressed: Option<i64>; }
+struct Tiles { left: i64; right: i64; }
 
-fn tiles(r: p::Rect, clip: p::Rect, data: &[i64]) -> Array<Region> {
+fn tiles(r: p::Rect, clip: p::Rect, props: &Tiles) -> Array<Region> {
     let a = p::rect(r.x + 10.0, r.y + 5.0, 60.0, 30.0);
     let b = p::rect(r.x + r.w - 70.0, r.y + 5.0, 60.0, 30.0);
-    [region(data[0], a, 10.0).named("Left"), region(data[1], b, 10.0).named("Right")]
+    [region((*props).left, a, 10.0).named("Left"), region((*props).right, b, 10.0).named("Right")]
 }
 
-impl draw_widget(w: &mut Strip, d: &Drawing, data: &[i64], scene: &mut p::Scene) {
-    for (area in tiles((*d).bounds, (*d).clip, data)) {
+impl draw_widget<Tiles>(w: &mut Strip, props: &Tiles, d: &Drawing, scene: &mut p::Scene) {
+    for (area in tiles((*d).bounds, (*d).clip, props)) {
         let @tile = p::draw(1, area.bounds, (*d).theme.accent);
         tile.radius = area.radius;
         push(&mut (*scene).commands, tile);
     }
 }
 
-impl interact(w: &mut Strip, e: &Interaction, data: &[i64]) -> Reply {
-    let @reply = idle();
+impl interact<Tiles, i64>(w: &mut Strip, props: &Tiles, e: &Interaction) -> Reply<i64> {
+    let @reply = idle::<i64>();
     match ((*e).phase) {
-        Phase::Mount => { reply.size = Option::Some(layout::Size { w: 180.0, h: 40.0 }); },
-        Phase::Key => { reply.size = Option::Some(layout::Size { w: 240.0, h: 40.0 }); },
+        Phase::Mount => { reply.effects.size = Option::Some(layout::Size { w: 180.0, h: 40.0 }); },
+        Phase::Key(Key::Right) => { reply.effects.size = Option::Some(layout::Size { w: 240.0, h: 40.0 }); },
         Phase::Down => {
-            reply.focus = true;
-            reply.capture = Capture::Click;
+            reply.effects.focus = true;
+            reply.effects.capture = Capture::Click;
             (*w).pressed = (*e).region;
         },
         Phase::Up => {
             match (((*w).pressed, (*e).region)) {
                 (Option::Some(a), Option::Some(b)) => {
-                    if (a == b) { reply.signal = Option::Some(Signal::Value(a)); }
+                    if (a == b) { reply.event = Option::Some(a); }
                 },
                 _ => {},
             }
@@ -41,7 +42,7 @@ impl interact(w: &mut Strip, e: &Interaction, data: &[i64]) -> Reply {
         },
         Phase::Cancel => { (*w).pressed = Option::None; },
         Phase::Activate => match ((*e).region) {
-            Option::Some(key) => { reply.signal = Option::Some(Signal::Value(key)); },
+            Option::Some(key) => { reply.event = Option::Some(key); },
             _ => {},
         },
         _ => {},
@@ -49,14 +50,12 @@ impl interact(w: &mut Strip, e: &Interaction, data: &[i64]) -> Reply {
     move reply
 }
 
-fn action(s: Signal) -> i64 {
-    match (move s) { Signal::Value(key) => key, _ => abort(), }
-}
+fn action(key: i64) -> i64 { key }
 
 fn strip(right: i64) -> View<i64> {
     let left = if (right == 7) { 9 } else { 7 };
-    custom(1, "Strip", boxed(Strip { pressed: Option::None }), [left, right])
-        .regions(tiles).on_action(action).into_view()
+    custom("Strip", Strip { pressed: Option::None }, Tiles { left: left, right: right })
+        .regions(tiles).on_event(action).into_view()
 }
 
 enum Case { Tiles, Popup, Duplicate }
@@ -75,8 +74,8 @@ fn screen(m: &Model) -> View<i64> {
             let body = button("Pick").on_press(2).width(96).height(36).into_view();
             popover(strip(9), move body).anchor_region(9).on_dismiss(3).into_view()
         },
-        Case::Duplicate => custom(1, "Duplicate", boxed(Strip { pressed: Option::None }), [7, 7])
-            .regions(tiles).on_action(action).into_view(),
+        Case::Duplicate => custom("Duplicate", Strip { pressed: Option::None }, Tiles { left: 7, right: 7 })
+            .regions(tiles).on_event(action).into_view(),
     }
 }
 

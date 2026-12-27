@@ -102,7 +102,7 @@ fn main() -> void {
 
 Attach child views and a layout rule to a stateful [custom widget](builders.md#custom).
 
-`fn custom_children<M>(c: Custom<M>, children: Array<View<M>>, rule: fn(&layout::Space, &mut [layout::Child]) -> layout::Size) -> Custom<M> = .children`
+`fn custom_children<S: Widget<P = _, E = _>, M>(c: Custom<S, M>, children: Array<View<M>>, rule: fn(&layout::Space, &mut [layout::Child]) -> layout::Size) -> Custom<S, M> = .children`
 
 **Args**
 - `c` — Widget that owns the local interaction state.
@@ -110,7 +110,7 @@ Attach child views and a layout rule to a stateful [custom widget](builders.md#c
 
 **Returns** — The updated widget. Calling `.children()` again replaces
 the previous children and rule. The widget keeps its own handler.
-Call [`.on_action()`](builders.md#on_action) before or after `.children()`.
+Call [`.on_event()`](builders.md#custom_event) before or after `.children()`.
 The widget draws before its children. A child hit takes priority over
 the enclosing widget.
 
@@ -134,8 +134,8 @@ fn indent(space: &layout::Space, items: &mut [layout::Child]) -> layout::Size {
 
 fn screen(n: &i64) -> View<i64> {
     let item = button("Child").on_press(7).width(80).height(32).padding(0).into_view();
-    custom::<i64>(91, "Panel", button_state(), []).role(2)
-        .children([move item], indent).on_action(|signal| 5).into_view()
+    custom("Panel", button_state(), ()).role(Role::Button)
+        .children([move item], indent).on_event(|press| 5).into_view()
 }
 
 fn update(n: &mut i64, hit: i64) -> void { *n = *n * 10 + hit; }

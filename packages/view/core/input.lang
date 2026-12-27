@@ -3,6 +3,8 @@ import ./frame as f;
 import ./focus as traversal;
 import ./tree as t;
 import ./widget as w;
+import ./protocol;
+import ./actions as a;
 import ./surface as u;
 import ./editor as editor;
 import ./editor_page as page;
@@ -12,24 +14,22 @@ import ./scene as scene;
 import ./pages as pages;
 import ./regions as areas;
 
-export struct Emission { id: u64; signal: w::Signal; }
-
-fn send(batch: &mut Array<Emission>, id: u64, signal: Option<w::Signal>) -> void {
-    match (move signal) {
-        Option::Some(value) => push(batch, Emission { id: id, signal: move value }),
+fn dismiss(ui: &u::Surface, batch: &mut dyn a::receive) -> void {
+    match (u::index(ui, (*ui).displayed.modal)) {
+        Option::Some(i) => a::send(move batch, (*ui).tree.nodes[i].action, ()),
         _ => {},
     }
 }
 
-fn page_change(ui: &mut u::Surface, batch: &mut Array<Emission>, id: u64, change: pages::Change) -> void {
+fn page_change(ui: &mut u::Surface, batch: &mut dyn a::receive, i: usize, change: pages::Change) -> void {
     match (change) {
         pages::Change::Idle => {},
         pages::Change::Redraw => u::invalidate(ui, 2),
-        pages::Change::Request(key) => push(batch, Emission { id: id, signal: w::Signal::Value(key) }),
+        pages::Change::Request(key) => a::send(move batch, (*ui).tree.nodes[i].action, key),
     }
 }
 
-fn swipe(ui: &mut u::Surface, event: p::Input, batch: &mut Array<Emission>) -> bool {
+fn swipe(ui: &mut u::Surface, event: p::Input, batch: &mut dyn a::receive) -> bool {
     let press = match ((*ui).swipe) { Option::Some(p) => p, _ => { return false; }, };
     let dx = event.x - (*ui).start_x;
     let dy = event.y - (*ui).start_y;
@@ -38,36 +38,42 @@ fn swipe(ui: &mut u::Surface, event: p::Input, batch: &mut Array<Emission>) -> b
     match (u::index(&*ui, press.owner)) {
         Option::Some(i) => {
             let change = pages::swipe(&mut (*ui).tree.nodes[..], i, press, event.time_ms, dx > 0.0);
-            page_change(move ui, batch, press.owner, change);
+            page_change(move ui, batch, i, change);
             true
         },
         _ => false,
     }
 }
 
-fn select_text<B: p::Display>(backend: &B, ui: &mut u::Surface, i: usize, slot: usize, event: &p::Event) -> void {
-    let e = (*event).input;
+fn select_text<B: p::Display>(backend: &B, ui: &mut u::Surface, i: usize, slot: usize,
+    event: &Delivery) -> void {
+    let e = (*event).raw.input;
     let flags = (*ui).tree.nodes[i].flags;
     let _ = motion::edit(backend, &mut (*ui).tree.pages[..], slot, flags, event);
     let (dx, dy) = motion::overrun(&(*ui).tree.pages[slot], e.x, e.y);
     let now = (*ui).now;
-    (*ui).tree.nodes[i].state.deadline = if (e.kind == 3 && (dx != 0.0 || dy != 0.0)
+    let moving = match ((*event).action) { Action::Move => true, _ => false, };
+    (*ui).tree.nodes[i].state.deadline = if (moving && (dx != 0.0 || dy != 0.0)
         && now <= 0xffffffffffffffff - 32) { Option::Some(now + 32) } else { Option::None };
     u::invalidate(move ui, 1);
 }
 
-fn pointer<B: p::Display>(backend: &B, ui: &mut u::Surface, event: &p::Event, batch: &mut Array<Emission>) -> void {
-    let e = (*event).input;
+fn pointer<B: p::Display>(backend: &B, ui: &mut u::Surface, event: &Delivery,
+    batch: &mut dyn a::receive) -> void {
+    let e = (*event).raw.input;
+    let action = (*event).action;
+    let down = match (action) { Action::Down(_) => true, _ => false, };
+    let up = match (action) { Action::Up => true, _ => false, };
     if (e.frame != (*ui).displayed.number || e.frame == 0) {
-        if (e.kind == 5) { u::cancel(move ui); }
+        if (up) { u::cancel(move ui); }
         return;
     }
-    if (e.kind == 4) {
+    if (down) {
         match (f::handle_index(&(*ui).displayed, (*ui).displayed.modal)) {
             Option::Some(root) => {
                 if (!f::contains(&(*ui).displayed, root, e.x, e.y)) {
                     u::cancel(&mut *ui);
-                    send(batch, (*ui).displayed.handles[root], Option::Some(w::Signal::Press));
+                    dismiss(&*ui, move batch);
                     return;
                 }
             },
@@ -82,21 +88,21 @@ fn pointer<B: p::Display>(backend: &B, ui: &mut u::Surface, event: &p::Event, ba
         (*ui).status.hover = hit;
         u::invalidate(&mut *ui, 1);
     }
-    if (e.kind == 4) {
+    if (down) {
         u::cancel(&mut *ui);
         (*ui).start_x = e.x;
         (*ui).start_y = e.y;
         (*ui).swipe = f::swipe_targets(&(*ui).displayed, hit);
         if ((*ui).status.focus != hit || (*ui).entering_page != 0) { u::focus(&mut *ui, 0, false); }
     } else if (swipe(&mut *ui, e, &mut *batch)) { return; }
-    let id = if (e.kind == 4) { hit } else { (*ui).capture };
+    let id = if (down) { hit } else { (*ui).capture };
     let inside = id == hit;
-    if (e.kind == 5) {
+    if (up) {
         (*ui).swipe = Option::None;
         (*ui).capture = 0;
         (*ui).status.pressed = 0;
         u::invalidate(&mut *ui, 1);
-    } else if (id != 0 && e.kind == 3) {
+    } else if (id != 0 && !down) {
         (*ui).status.pressed = if (inside) { id } else { 0 };
     }
     let i = match (u::index(&*ui, id)) {
@@ -106,7 +112,7 @@ fn pointer<B: p::Display>(backend: &B, ui: &mut u::Surface, event: &p::Event, ba
     if (!scene::enabled(&(*ui).tree.nodes[i])) { return; }
     match ((*ui).tree.nodes[i].state.page) {
         Option::Some(slot) => {
-            if (e.kind == 5) {
+            if (up) {
                 (*ui).tree.pages[slot].drag = Option::None;
                 (*ui).tree.nodes[i].state.deadline = Option::None;
                 return;
@@ -120,7 +126,7 @@ fn pointer<B: p::Display>(backend: &B, ui: &mut u::Surface, event: &p::Event, ba
         _ => {},
     }
     if (g::is_field((*ui).tree.nodes[i].kind)) {
-        if (e.kind == 5) { return; }
+        if (up) { return; }
         (*ui).capture = id;
         (*ui).swipe = Option::None;
         u::focus(&mut *ui, id, false);
@@ -129,14 +135,15 @@ fn pointer<B: p::Display>(backend: &B, ui: &mut u::Surface, event: &p::Event, ba
         u::invalidate(move ui, 3);
         return;
     }
-    let phase = match (e.kind) {
-        4 => w::Phase::Down, 5 => w::Phase::Up, _ => w::Phase::Move,
-    };
-    let signal = u::notify(&mut *ui, i, phase, e, inside);
-    send(batch, id, move signal);
+    let phase = if (down) { w::Phase::Down } else if (up) { w::Phase::Up } else { w::Phase::Move };
+    let region = if (inside) {
+        let (_, key) = areas::hit(&(*ui).displayed.groups[..], id, e.x, e.y);
+        key
+    } else { Option::None };
+    u::notify(move ui, i, phase, context(event), inside, region, move batch);
 }
 
-fn wheel(ui: &mut u::Surface, e: p::Input, batch: &mut Array<Emission>) -> void {
+fn wheel(ui: &mut u::Surface, e: p::Input, batch: &mut dyn a::receive) -> void {
     if (e.frame != (*ui).displayed.number || (e.dx == 0.0 && e.dy == 0.0)) { return; }
     if (scroll(&(*ui).displayed, &mut (*ui).tree.nodes[..], &mut (*ui).tree.pages[..], e, batch)) {
         u::invalidate(move ui, 2);
@@ -158,7 +165,7 @@ fn advance(offset: &mut f64, remaining: &mut f64, limit: f64) -> bool {
 }
 
 fn scroll(frame: &f::Snapshot, nodes: &mut [t::Node], editors: &mut [page::Page],
-    e: p::Input, batch: &mut Array<Emission>) -> bool {
+    e: p::Input, batch: &mut dyn a::receive) -> bool {
     // Only the topmost branch participates. At a scroll limit pass the
     // remaining motion to a containing viewport, never to a lower sibling.
     let @count = len(&(*frame).order[..]);
@@ -170,7 +177,7 @@ fn scroll(frame: &f::Snapshot, nodes: &mut [t::Node], editors: &mut [page::Page]
     }
     // Shift lets a vertical wheel drive a horizontal viewport. A device
     // that supplies its own horizontal component already chose the axes.
-    let across = e.dx == 0.0 && (e.mods & 1) != 0;
+    let across = e.dx == 0.0 && shift(e);
     let @dx = if (across) { e.dy } else { e.dx };
     let @dy = if (across) { 0.0 } else { e.dy };
     let @changed = false;
@@ -200,10 +207,7 @@ fn scroll(frame: &f::Snapshot, nodes: &mut [t::Node], editors: &mut [page::Page]
         let y = advance(&mut nodes[i].state.scroll_y, &mut dy, place.max_scroll);
         if (!x && !y) { continue; }
         changed = true;
-        match (nodes[i].action) {
-            Option::Some(_) => push(&mut *batch, Emission { id: id, signal: t::scroll_signal(&nodes[i]) }),
-            _ => {},
-        }
+        a::send(&mut *batch, nodes[i].action, t::scroll_offset(&nodes[i]));
     }
     changed
 }
@@ -218,77 +222,117 @@ fn accepts_tab(ui: &u::Surface) -> bool {
     }
 }
 
-fn keyboard<B: p::Display>(backend: &B, ui: &mut u::Surface, event: &p::Event, batch: &mut Array<Emission>) -> void {
-    let e = (*event).input;
-    let down = e.kind == 7;
-    if (down && e.key == 1 && ((e.mods & 15) != 0 || !accepts_tab(&*ui))) {
-        u::cancel(&mut *ui);
-        u::next_focus(move ui, (e.mods & 1) != 0);
-        return;
+fn activation_key(key: w::Key) -> bool {
+    match (key) { w::Key::Enter => true, w::Key::Space => true, _ => false, }
+}
+
+fn widget_action(ui: &mut u::Surface, id: u64, role: w::Role, action: Action, repeat: bool) -> Option<w::Phase> {
+    match (action) {
+        Action::KeyDown(key) => {
+            if (!activation_key(key)) { return Option::Some(w::Phase::Key(key)); }
+            if (repeat) { return Option::None; }
+            (*ui).key_press = Option::Some(key);
+            (*ui).status.pressed = id;
+            (*ui).status.keyboard = true;
+            u::invalidate(move ui, 1);
+            Option::None
+        },
+        Action::KeyUp(key) => {
+            if (repeat || !activation_key(key)) { return Option::None; }
+            let same = match (((*ui).key_press, key)) {
+                (Option::Some(w::Key::Enter), w::Key::Enter) => true,
+                (Option::Some(w::Key::Space), w::Key::Space) => true,
+                _ => false,
+            };
+            let activate = same && (*ui).status.pressed == id;
+            (*ui).key_press = Option::None;
+            (*ui).status.pressed = 0;
+            u::invalidate(move ui, 1);
+            if (activate) { Option::Some(w::Phase::Activate) } else { Option::None }
+        },
+        Action::Activate => Option::Some(w::Phase::Activate),
+        Action::Value(request) => if (role == w::Role::Slider) {
+            Option::Some(w::Phase::Value(request))
+        } else { Option::None },
+        _ => Option::None,
     }
-    if (down && e.key == 4) {
-        u::cancel(&mut *ui);
-        if ((*ui).displayed.modal != 0) {
-            send(batch, (*ui).displayed.modal, Option::Some(w::Signal::Press));
-            return;
-        }
+}
+
+fn keyboard<B: p::Display>(backend: &B, ui: &mut u::Surface, event: &Delivery,
+    batch: &mut dyn a::receive) -> void {
+    let e = (*event).raw.input;
+    let action = (*event).action;
+    let input = context(event);
+    match (action) {
+        Action::KeyDown(w::Key::Tab) => {
+            if (input.shift || input.control || input.alt || input.meta || !accepts_tab(&*ui)) {
+                u::cancel(&mut *ui);
+                u::next_focus(move ui, input.shift);
+                return;
+            }
+        },
+        Action::KeyDown(w::Key::Escape) => {
+            u::cancel(&mut *ui);
+            if ((*ui).displayed.modal != 0) { dismiss(&*ui, move batch); return; }
+        },
+        _ => {},
     }
     // A selection from an input method belongs to the current editor.
     // Only an accessibility action can move focus to another control.
-    let directed = e.kind == 17 || (e.kind == 20 && e.key == 0);
-    let id = if (directed) {
-        let (owner, _) = areas::resolve(&(*ui).displayed.groups[..], e.target);
-        owner
-    } else { (*ui).status.focus };
+    let directed = match (action) {
+        Action::Activate => true, Action::Focus => true, Action::Value(_) => true,
+        Action::Reveal => true, Action::Selection(focus) => focus, _ => false,
+    };
+    let (id, region) = if (directed) {
+        areas::resolve(&(*ui).displayed.groups[..], e.target)
+    } else { ((*ui).status.focus, Option::None) };
     if (id == 0) { return; }
     if (!u::valid_focus(&*ui, id)) { return; }
     let i = match (u::index(&*ui, id)) { Option::Some(j) => j, _ => { return; }, };
     // Printable keys have a separate text commit. A physical key report
     // must not clear preedit or advance the field's selection.
-    if ((e.kind == 7 || e.kind == 8) && e.key >= 48 && (*ui).tree.nodes[i].role == 3) { return; }
-    if (directed && !(e.kind == 17 && e.key == 5)) {
-        u::focus(&mut *ui, id, true);
-        if (e.kind == 17 && e.key == 1) { return; }
+    let role = (*ui).tree.nodes[i].role;
+    if (role == w::Role::Field) {
+        match (action) {
+            Action::KeyDown(key) => { if (physical_key(key)) { return; } },
+            _ => {},
+        }
+    }
+    match (action) {
+        Action::Reveal => {},
+        Action::Focus => { u::focus(move ui, id, true); return; },
+        _ => { if (directed) { u::focus(&mut *ui, id, true); } },
     }
     match ((*ui).tree.nodes[i].state.page) {
         Option::Some(slot) => {
-            if (e.kind == 8 || (e.target != 0 && e.target != id)) { return; }
+            match (action) { Action::KeyUp(_) => { return; }, _ => {}, }
+            if (e.target != 0 && e.target != id) { return; }
             let flags = (*ui).tree.nodes[i].flags;
             let changed = motion::edit(backend, &mut (*ui).tree.pages[..], slot, flags, event);
-            if (changed) { send(batch, id, Option::Some(w::Signal::Press)); }
+            if (changed) { a::send(move batch, (*ui).tree.nodes[i].action, ()); }
             u::invalidate(move ui, 1);
             return;
         },
         _ => {},
     }
     if (g::is_field((*ui).tree.nodes[i].kind)) {
-        if (e.kind == 8 || e.kind == 17) { return; }
+        match (action) {
+            Action::KeyUp(_) => { return; },
+            Action::Activate => { return; }, Action::Value(_) => { return; }, Action::Reveal => { return; },
+            _ => {},
+        }
         let rect = u::bounds(&*ui, id);
-        let signal = editor::edit(backend, &mut (*ui).tree.nodes[..], i, rect, event);
+        let edit = editor::edit(backend, &mut (*ui).tree.nodes[..], i, rect, event);
+        match (move edit) {
+            Option::Some(event) => a::send(move batch, (*ui).tree.nodes[i].action, move event),
+            _ => {},
+        }
         u::invalidate(move ui, 3);
-        send(batch, id, move signal);
         return;
     }
-    let @activate = e.kind == 17 && e.key == 0;
-    if ((e.kind == 7 || e.kind == 8) && (e.key == 2 || e.key == 3)) {
-        if ((e.mods & 16) != 0) { return; }
-        if (down) {
-            (*ui).key_press = e.key;
-            (*ui).status.pressed = id;
-            (*ui).status.keyboard = true;
-        } else {
-            activate = (*ui).key_press == e.key && (*ui).status.pressed == id;
-            (*ui).key_press = 0;
-            (*ui).status.pressed = 0;
-        }
-        u::invalidate(&mut *ui, 1);
-    } else if (down || (e.kind == 17 && e.key >= 2 && e.key <= 4 && (*ui).tree.nodes[i].role == 5)) {
-        let signal = u::notify(&mut *ui, i, w::Phase::Key, e, true);
-        send(&mut *batch, id, move signal);
-    }
-    if (activate) {
-        let signal = u::notify(move ui, i, w::Phase::Activate, e, true);
-        send(batch, id, move signal);
+    match (widget_action(&mut *ui, id, role, action, input.repeat)) {
+        Option::Some(phase) => u::notify(move ui, i, phase, input, true, region, move batch),
+        _ => {},
     }
 }
 
@@ -317,19 +361,18 @@ fn drag_selection<B: p::Display>(backend: &B, ui: &mut u::Surface, i: usize, slo
     let (dx, dy) = motion::overrun(&(*ui).tree.pages[slot], x, y);
     if (dx == 0.0 && dy == 0.0) { return; }
     let _ = page::scroll(&mut (*ui).tree.pages[slot], dx, dy);
-    let @event = p::event(3);
-    event.input.x = x;
-    event.input.y = y;
+    let @event = Delivery { action: Action::Move, raw: p::event(0) };
+    event.raw.input.x = x;
+    event.raw.input.y = y;
     select_text(backend, move ui, i, slot, &event);
 }
 
-fn tick<B: p::Display>(backend: &B, ui: &mut u::Surface, e: p::Input, batch: &mut Array<Emission>) -> void {
+fn tick<B: p::Display>(backend: &B, ui: &mut u::Surface, e: w::WidgetInput, batch: &mut dyn a::receive) -> void {
     for (i in 0..len(&(*ui).tree.nodes[..])) {
         if (!scheduled(&*ui, i)) { continue; }
-        let id = (*ui).tree.nodes[i].id;
         if (pages::is_carousel((*ui).tree.nodes[i].kind)) {
             let change = pages::tick(&mut (*ui).tree.nodes[..], i, e.time_ms);
-            page_change(&mut *ui, &mut *batch, id, change);
+            page_change(&mut *ui, &mut *batch, i, change);
         } else {
             match ((*ui).tree.nodes[i].state.deadline) {
                 Option::Some(due) => {
@@ -339,8 +382,7 @@ fn tick<B: p::Display>(backend: &B, ui: &mut u::Surface, e: p::Input, batch: &mu
                             Option::Some(slot) => { drag_selection(backend, &mut *ui, i, slot); continue; },
                             _ => {},
                         }
-                        let signal = u::notify(&mut *ui, i, w::Phase::Tick, e, false);
-                        send(&mut *batch, id, move signal);
+                        u::notify(&mut *ui, i, w::Phase::Tick, e, false, Option::None, &mut *batch);
                     }
                 },
                 _ => {},
@@ -349,7 +391,7 @@ fn tick<B: p::Display>(backend: &B, ui: &mut u::Surface, e: p::Input, batch: &mu
     }
 }
 
-fn reveal_focus(ui: &mut u::Surface, batch: &mut Array<Emission>) -> void {
+fn reveal_focus(ui: &mut u::Surface, batch: &mut dyn a::receive) -> void {
     let frame = &(*ui).displayed;
     let at = match (f::handle_index(frame, (*ui).status.focus)) {
         Option::Some(i) => i, _ => { return; },
@@ -364,49 +406,45 @@ fn reveal_focus(ui: &mut u::Surface, batch: &mut Array<Emission>) -> void {
         let node = &mut (*ui).tree.nodes[i];
         (*node).state.scroll_y = step.y;
         (*node).state.scroll_x = step.x;
-        match ((*node).action) {
-            Option::Some(_) => push(&mut *batch, Emission { id: step.handle, signal: t::scroll_signal(&*node) }),
-            _ => {},
-        }
+        a::send(&mut *batch, (*node).action, t::scroll_offset(&*node));
         u::invalidate(&mut *ui, 2);
     }
 }
 
-export fn dispatch<B: p::Display>(backend: &B, ui: &mut u::Surface, event: &p::Event) -> Array<Emission> {
-    let e = (*event).input;
-    let @batch = array::<Emission>();
+export fn dispatch<B: p::Display, M>(backend: &B, ui: &mut u::Surface, event: &Delivery,
+    bindings: &mut [a::Binding<M>]) -> Array<M> {
+    let e = (*event).raw.input;
+    let @batch = a::Batch { bindings: move bindings, messages: array::<M>() };
     let previous = (*ui).status.focus;
     if (e.time_ms > (*ui).now) { (*ui).now = e.time_ms; }
-    match (e.kind) {
-        1 => { (*ui).viewport = p::rect(0.0, 0.0, e.width, e.height); u::invalidate(&mut *ui, 3); },
-        2 => {
+    let action = (*event).action;
+    match (action) {
+        Action::Ready => { (*ui).viewport = p::rect(0.0, 0.0, e.width, e.height); u::invalidate(&mut *ui, 3); },
+        Action::Resize => {
             (*ui).viewport = p::rect(0.0, 0.0, e.width, e.height);
             u::cancel(&mut *ui);
             u::invalidate(&mut *ui, 3);
         },
-        3 => pointer(backend, &mut *ui, event, &mut batch),
-        4 => pointer(backend, &mut *ui, event, &mut batch),
-        5 => pointer(backend, &mut *ui, event, &mut batch),
-        6 => wheel(&mut *ui, e, &mut batch),
-        11 => u::cancel(&mut *ui),
-        12 => tick(backend, &mut *ui, e, &mut batch),
-        16 => u::present(&mut *ui, e.frame),
-        18 => {
+        Action::Move => pointer(backend, &mut *ui, event, &mut batch),
+        Action::Down(_) => pointer(backend, &mut *ui, event, &mut batch),
+        Action::Up => pointer(backend, &mut *ui, event, &mut batch),
+        Action::Wheel => wheel(&mut *ui, e, &mut batch),
+        Action::Cancel => u::cancel(&mut *ui),
+        Action::Tick => tick(backend, &mut *ui, context(event), &mut batch),
+        Action::Presented => u::present(&mut *ui, e.frame),
+        Action::Leave => {
             (*ui).status.hover = 0;
             (*ui).pointer = false;
             u::invalidate(&mut *ui, 1);
         },
-        _ => {
-            if ((e.kind >= 7 && e.kind <= 10) || e.kind == 17 || e.kind == 20) {
-                keyboard(backend, &mut *ui, event, &mut batch);
-            }
-        },
+        Action::Close(_) => {}, Action::Error => {}, Action::Appearance => {}, Action::Ignore => {},
+        _ => keyboard(backend, &mut *ui, event, &mut batch),
     }
-    let traverse = e.kind == 16 || (e.kind == 7 && e.key == 1);
+    let traverse = match (action) { Action::Presented => true, Action::KeyDown(w::Key::Tab) => true, _ => false, };
     if (traverse && (*ui).status.keyboard && (*ui).status.focus != previous) {
         reveal_focus(move ui, &mut batch);
     }
-    move batch
+    move batch.messages
 }
 
 export fn schedule<B: p::Display>(backend: &B, ui: &u::Surface, subscription: Option<u64>) -> void {

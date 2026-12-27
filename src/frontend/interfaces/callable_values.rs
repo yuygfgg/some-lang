@@ -217,6 +217,12 @@ impl Elaborator {
             }
             return Ok(local.ty.clone().or_else(|| expected.cloned()));
         }
+        if dynamic::projection_mode(&segment.name).is_some() {
+            return Err(error(
+                span,
+                "checked receiver projections require a direct call",
+            ));
+        }
         let Some(f) = self.functions.get(&segment.name).cloned() else {
             return Err(crate::frontend::check::unresolved_name(segment));
         };

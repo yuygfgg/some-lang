@@ -972,6 +972,45 @@ fn builtin_names_resolve_to_their_sdk_declarations() {
 }
 
 #[test]
+fn checked_receiver_projections_use_the_prelude_signatures() {
+    let snapshot = check(
+        "interface<T> fn read(x: &T) -> i64;
+        impl read(x: &i64) { *x }
+        fn main() -> void {
+            let @owner: Box<dyn read> = boxed(4);
+            let a = dyn_ref::<i64>(&*owner);
+            let b = dyn_mut::<i64>(&mut *owner);
+        }",
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let names = labels(&snapshot, "dyn_");
+    let tokens = token_kinds(&snapshot);
+    for (name, parameter, result) in [
+        ("dyn_ref", "view: &D", "Option<&T>"),
+        ("dyn_mut", "view: &mut D", "Option<&mut T>"),
+    ] {
+        assert!(names.iter().any(|s| s == name));
+        assert!(tokens.contains(&(name.into(), "interface".into(), 2)));
+        assert!(hover(&snapshot, name).contains(result));
+        let signature = snapshot
+            .signature_help(after(&snapshot, &format!("{name}::<i64>(")))
+            .unwrap();
+        let params = signature.signatures[0].parameters.as_ref().unwrap();
+        assert_eq!(params[0].label, ParameterLabel::Simple(parameter.into()));
+        let location = snapshot.definition(after(&snapshot, name)).unwrap();
+        assert!(location
+            .uri
+            .path()
+            .ends_with("/prelude/builtins/types.lang"));
+    }
+}
+
+#[test]
 fn named_table_headers_and_generated_code_use_their_own_locations() {
     let snapshot = check(
         "import /sql;\n/* 🦀 */ @(table)\nstruct Player { id: i64; }\n\

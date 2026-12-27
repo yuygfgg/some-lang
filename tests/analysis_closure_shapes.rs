@@ -331,6 +331,77 @@ fn main() -> void {
 }
 
 #[test]
+fn a_single_array_capture_inside_a_record_keeps_the_child_callbacks() {
+    program::run(
+        "captured_children.lang",
+        r#"
+struct View<M> { run: fn(usize) -> M; }
+enum Parent { Forward(i64) }
+
+fn leaf(n: i64) -> View<i64> {
+    View { run: |i| n + i as i64 }
+}
+
+fn map<A, B>(items: Array<View<A>>, f: fn(A) -> B) -> Array<View<B>> {
+    [View { run: |i| with (rows = move items, send = move f) send(rows[i].run(i)) }]
+}
+
+fn pair(a: View<i64>, b: View<i64>) -> Array<View<Parent>> {
+    map([move a, move b], |m| Parent::Forward(m))
+}
+
+fn main() -> void {
+    let @items = pair(leaf(1), leaf(4));
+    match (items[0].run(1)) { Parent::Forward(5) => {}, _ => abort(), }
+}
+"#,
+    );
+}
+
+#[test]
+fn nonrecursive_captures_do_not_shorten_a_chain_of_callback_wrappers() {
+    let source = r#"
+struct View<M> { run: fn(usize) -> M; }
+fn button<P: Copy, M>(first: usize, count: usize, p: P, send: fn(P) -> M) -> View<M> {
+    View { run: |i| with (min = first, max = first + count, props = move p, handler = move send) {
+        if (i < min || i >= max) { abort(); }
+        handler(props)
+    } }
+}
+fn group<M>(items: Array<View<M>>) -> View<M> {
+    View { run: |i| with (children = move items) children[i].run(i) }
+}
+fn map<A, B>(v: View<A>, f: fn(A) -> B) -> View<B> = .map {
+    View { run: |i| with (child = move v, convert = move f) convert(child.run(i)) }
+}
+fn pair(channel: i64) -> View<i64> {
+    group([button(0, 1, 7, |n| n + channel), button(1, 1, true, |b| if (b) { 2 } else { 3 })])
+}
+fn main() -> void {
+    let @v = pair(4).map(|x| x + 1).map(|x| x + 2).map(|x| x + 3);
+    if (v.run(0) != 17 || v.run(1) != 8) { abort(); }
+}
+"#;
+    program::run("wrapper_chain.lang", source);
+    let shallow = source
+        .replace(".map(|x| x + 3)", "")
+        .replace("!= 17", "!= 14")
+        .replace("!= 8", "!= 5");
+    program::run("captured_channel.lang", &shallow);
+    let once = source
+        .replace(
+            "n + channel",
+            "with (saved = boxed(channel)) n + unbox(move saved)",
+        )
+        .replace(" || v.run(1) != 8", "");
+    program::run("single_call.lang", &once);
+    program::capability_rejection(
+        "spent_channel.lang",
+        &once.replace("v.run(0) != 17", "v.run(0) != 17 || v.run(0) != 17"),
+    );
+}
+
+#[test]
 fn two_recursive_positions_keep_the_binary_layout_bounded() {
     program::run(
         "binary_wrappers.lang",

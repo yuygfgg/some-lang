@@ -3,7 +3,7 @@ import view/platform as p;
 import view/headless as h;
 import ../core/surface as ui;
 import ../core/input as input;
-import ../core/actions as a;
+import ../core/protocol as protocol;
 import /wait as wait;
 import /unwrap;
 
@@ -56,7 +56,7 @@ fn test(b: &h::Headless) -> void {
             },
             Step::Replace => {
                 if (s.capture != first) { abort(); }
-                let _ = ui::rebuild(&mut s, button("New").on_press(9).key(9).into_view()).unwrap();
+                bindings = ui::rebuild(&mut s, button("New").on_press(9).key(9).into_view()).unwrap();
                 if (s.capture != 0 || s.tree.nodes[0].id == first) { abort(); }
                 continue;
             },
@@ -64,13 +64,13 @@ fn test(b: &h::Headless) -> void {
             Step::Up(n) => pointer(5, n),
         };
         let stale = event.input.frame != s.displayed.number;
-        let signals = input::dispatch(b, &mut s, &event);
-        if (event.input.kind == 4 && stale && s.capture != 0) { abort(); }
-        for (activation in move signals) {
-            if (activation.id != first || event.input.frame != 1 || event.input.kind != 5) { abort(); }
-            match (a::dispatch(&mut bindings[..], 0, move activation.signal)) {
-                Option::Some(7) => { presses += 1; }, _ => abort(),
-            }
+        let delivery = protocol::incoming(move event);
+        let messages = input::dispatch(b, &mut s, &delivery, &mut bindings[..]);
+        if (delivery.raw.input.kind == 4 && stale && s.capture != 0) { abort(); }
+        for (message in move messages) {
+            if (s.tree.nodes[0].id != first || delivery.raw.input.frame != 1 || delivery.raw.input.kind != 5) { abort(); }
+            if (message != 7) { abort(); }
+            presses += 1;
         }
     }
     if (presses != 1 || s.displayed.number != 3 || h::stats(b).submitted != 3) { abort(); }

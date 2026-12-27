@@ -6,13 +6,11 @@ import view/controls/scrollbar as c;
 enum Case { Thumb, Viewport }
 struct Model { test: Case; offset: f64; history: Array<f64>; }
 
-fn change(s: Signal) -> f64 {
-    match (move s) { Signal::Scroll(y) => y, _ => abort(), }
-}
+fn change(y: f64) -> f64 { y }
 
 fn screen(m: &Model) -> View<f64> {
     match ((*m).test) {
-        Case::Thumb => c::scrollbar(1000.0, (*m).offset, 25.0).on_action(change).into_view(),
+        Case::Thumb => c::scrollbar(1000.0, (*m).offset, 25.0).on_event(change).into_view(),
         Case::Viewport => {
             let height = if (len(&(*m).history[..]) == 0) { 1000 } else { 1046 };
             let body = column(array::<View<f64>>()).height(height).into_view();

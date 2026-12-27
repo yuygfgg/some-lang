@@ -22,16 +22,16 @@ fn main() -> void {
     let @port = scrollable(button("Go").on_press(Msg::Open(7)).into_view())
         .on_scroll(first).on_scroll(second).into_view();
     if (len(&port.bindings[..]) != 2) { abort(); }
-    match (a::dispatch(&mut port.bindings[..], 0, Signal::Scroll(50.0))) {
+    match (a::dispatch(&mut port.bindings[..], 0, a::Offset { x: 0.0, y: 50.0 })) {
         Option::Some(Msg::Open(50)) => {}, _ => abort(),
     }
-    match (a::dispatch(&mut port.bindings[..], 1, Signal::Press)) {
+    match (a::dispatch(&mut port.bindings[..], 1, ())) {
         Option::Some(Msg::Open(7)) => {}, _ => abort(),
     }
     let ids = [7, 9];
     let @v = view(&ids[..]);
     if (v.root.span != 11) { abort(); }
-    match (a::dispatch(&mut v.bindings[..], 1, Signal::Press)) {
+    match (a::dispatch(&mut v.bindings[..], 1, ())) {
         Option::Some(Msg::Open(9)) => {},
         _ => abort(),
     }
