@@ -118,7 +118,7 @@ private def grant (g : Grant) (k : Grant → β) : β :=
   number g.id fun id => mode g.mode fun m =>
   list number g.target fun t => list number g.addresses fun a =>
   list number g.parents fun p => list number g.holders fun h =>
-  flag g.sequence fun s => k ⟨id, m, t, a, p, h, s⟩
+  flag g.sequence fun s => flag g.captures fun c => k ⟨id, m, t, a, p, h, s, c⟩
 
 private def literal : Force (Array UInt8 × Sequence) β
   | (bytes, view), k => array byte bytes fun xs => sequence view fun v => k (xs, v)

@@ -6,6 +6,60 @@ pub mod program;
 use program::{capability_rejection as rejects, run};
 
 #[test]
+fn a_captured_handle_keeps_the_publications_of_its_own_group() {
+    let source = r#"
+import /unwrap;
+fn get(h: Shared<Option<&[u8]>>) -> Option<&[u8]> {
+    let @claim = try_claim(&h).unwrap();
+    let copy = *claim_mut(&mut claim);
+    publish(move claim);
+    copy
+}
+fn test(present: bool) -> void {
+    let @data: Array<u8> = [42];
+    let h = shared(if (present) { Option::Some(&data[..]) } else { Option::None });
+    let child = spawn(|| with (r = retain(&h)) get(move r));
+    drop h;
+    match (join(move child)) {
+        Option::Some(s) => { if (s[0] != 42) { abort(); } },
+        Option::None => { if (present) { abort(); } },
+    }
+    push(&mut data, 1);
+}
+fn main() -> void { test(true); test(false); }
+"#;
+    run("optional_group.lang", source);
+    rejects(
+        "live_result.lang",
+        &source.replace("if (s[0]", "push(&mut data, 1); if (s[0]"),
+    );
+}
+
+#[test]
+fn a_moved_callback_can_reborrow_an_exclusive_claim_field() {
+    let source = r#"
+import /bytes as bytes;
+import /sync;
+fn twice(@write: fn() -> void) -> void { write(); write(); }
+fn main() -> void {
+    let out = mutex(array::<u8>());
+    let @guard = out.lock();
+    twice(|| with (dst = guard.value()) {
+        bytes::append(&mut *dst, "x");
+    });
+    if (len(&(*guard.value())[..]) != 2) { abort(); }
+}
+"#;
+    run("borrow_guard.lang", source);
+    rejects(
+        "pinned_guard.lang",
+        &source
+            .replace("bytes::append", "let view = &(*dst)[..]; bytes::append")
+            .replace("\"x\");", "\"x\"); drop view;"),
+    );
+}
+
+#[test]
 fn destroying_one_holder_keeps_a_copied_literal_readable() {
     let source = r#"
 struct Holder { data: &[u8]; }

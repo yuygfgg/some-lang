@@ -15,7 +15,7 @@ fn sqlite_parameters_and_result_decoders_use_the_callers_values() {
     let checked = compile_file(&mut sources, &entry, None)
         .and_then(|program| check_main(program, &Default::default()))
         .unwrap_or_else(|errors| panic!("{}", errors[0].render_plain(&sources)));
-    native::expect(&checked, &[true], 0, b"ok\n");
+    native::expect(&checked, &[true], 0, b"42\nok\n");
 }
 
 #[test]

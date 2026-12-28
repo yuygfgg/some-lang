@@ -1,0 +1,12 @@
+fn update() -> i64 {
+    let @f = || with (x = 5, y = 0) {
+        let p = &x;
+        y = 7;
+        *p + y
+    };
+    f()
+}
+
+fn main() -> void {
+    if (update() != 12) { abort(); }
+}

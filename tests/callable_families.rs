@@ -559,6 +559,54 @@ fn main() -> void {
 }
 
 #[test]
+fn taking_an_indexed_option_only_dispatches_inhabited_callbacks() {
+    let source = r#"
+import /mem as mem;
+struct Action { run: fn() -> i64; }
+struct Panel { slots: Array<Option<Action>>; }
+fn fire(p: &mut Panel, i: usize) -> i64 {
+    match (mem::take(&mut (*p).slots[i])) {
+        Option::None => 0,
+        Option::Some(@a) => a.run(),
+    }
+}
+fn main() -> void {
+    let @p = Panel { slots: [Option::None, Option::None] };
+    if (fire(&mut p, 0) != 0) { abort(); }
+    let action = Action { run: || with (n = boxed(9)) unbox(move n) };
+    let _ = mem::replace(&mut p.slots[1], Option::Some(move action));
+    if (fire(&mut p, 1) != 9 || fire(&mut p, 1) != 0) { abort(); }
+}
+"#;
+    program::run("take_action.lang", source);
+    program::capability_rejection(
+        "repeat_action.lang",
+        &source.replace("=> a.run()", "=> a.run() + a.run()"),
+    );
+    let fixed = r#"
+import /mem as mem;
+struct Action { run: fn() -> i64; }
+fn index() -> usize { 0 }
+fn main() -> void {
+    let @actions: Array<Option<Action>> = [Option::None, Option::None];
+    match (mem::take(&mut actions[index()])) {
+        Option::None => {},
+        Option::Some(@a) => { let _ = a.run() + a.run(); },
+    }
+}
+"#;
+    program::run("take_empty_action.lang", fixed);
+    program::capability_rejection(
+        "take_mixed_action.lang",
+        &fixed.replacen(
+            "Option::None",
+            "Option::Some(Action { run: || with (n = boxed(9)) unbox(move n) })",
+            1,
+        ),
+    );
+}
+
+#[test]
 fn nested_indices_and_reborrows_preserve_the_callback_path() {
     let source = r#"
 struct Row { actions: Array<fn() -> i64>; }
@@ -584,6 +632,8 @@ fn main() -> void {
     for edit in [
         "let row = &mut pages[index()].nested; push(&mut (*row).actions, move f);",
         "add(&mut pages[index()].tables[index()].actions, move f);",
+        "let page = &mut pages[index()]; let row = &mut (*page).tables[index()];
+         add(&mut (*row).actions, move f);",
     ] {
         let case = source.replace("EDIT", edit);
         program::run("nested_table.lang", &case.replace("USE", ""));

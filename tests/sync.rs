@@ -751,6 +751,29 @@ fn calling_a_closure_through_a_guard_preserves_mutable_state() {
 }
 
 #[test]
+fn a_worker_can_call_the_closure_in_a_cloned_mutex() {
+    returns(
+        r#"
+        import /fmt/raw as out;
+        import /sync;
+        fn main() -> void {
+            let counter = mutex(|| with (n = 0) { n += 1; n });
+            let child = spawn(|| with (c = counter.clone()) {
+                let @g = c.lock();
+                let p = g.value();
+                (*p)()
+            });
+            out::write_i64(join(move child));
+            let @g = counter.lock();
+            let p = g.value();
+            out::write_i64((*p)());
+        }
+        "#,
+        b"12",
+    );
+}
+
+#[test]
 fn an_update_through_another_handle_changes_the_possible_returned_borrow() {
     let source = r#"
         import /fmt/raw as out;

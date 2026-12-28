@@ -51,6 +51,35 @@ fn main() -> void {
 }
 
 #[test]
+fn recursive_sibling_slices_keep_the_callers_task_and_parent_grant() {
+    let source = r#"
+fn visit(xs: &mut [i64]) -> void {
+    let n = len(&*xs);
+    if (n < 2) { return; }
+    let (a, b) = split_at(&mut *xs, n / 2);
+    let child = spawn(|| with (left = move a) visit(move left));
+    visit(move b);
+    join(move child);
+    xs[0] += 1;
+}
+fn main() -> void {
+    let @data = [0, 0, 0, 0];
+    visit(&mut data[..]);
+    if (data[0] != 2 || data[2] != 1) { abort(); }
+}
+"#;
+    program::run("recursive_split.lang", source);
+    reject(
+        &source.replace("join(move child);", "return;"),
+        CapabilityCode::UnjoinedTask,
+    );
+    program::capability_rejection(
+        "before_join.lang",
+        &source.replace("visit(move b);", "visit(move b); xs[0] += 1;"),
+    );
+}
+
+#[test]
 fn separate_grants_at_one_factory_bind_to_each_join_destination() {
     let source = r#"
 fn make(x: &mut i64) -> fn() -> &mut i64 { || with (p = move x) move p }
@@ -158,6 +187,16 @@ fn main() -> void {
         source.replace("    wait(move t);", "    join(move t);"),
     ] {
         program::run("replace.lang", &code);
+        let last_read = code.replace("    drop r;\n", "");
+        program::run("last_read.lang", &last_read);
+        let kept = last_read
+            .replace("let t = spawn", "let saved = r; let t = spawn")
+            .replace("old = 3;", "old = 3; drop saved;");
+        reject(&kept, CapabilityCode::ConflictingBorrow);
+        reject(
+            &last_read.replace("old = 3;", "new = 3;"),
+            CapabilityCode::ConflictingBorrow,
+        );
         reject(
             &code.replace("old = 3;", "new = 3;"),
             CapabilityCode::ConflictingBorrow,
@@ -269,6 +308,68 @@ fn main() -> void {
         "fn main() -> void { let group = task_group(); }",
         CapabilityCode::UnjoinedTask,
     );
+}
+
+#[test]
+fn consuming_joined_array_grants_checks_each_possible_edit() {
+    let source = r#"
+import /task as task;
+fn main() -> void {
+    let @a = [1];
+    let @b = [2];
+    let jobs = [spawn(|| with (p = &mut a) move p),
+                spawn(|| with (p = &mut b) move p)];
+    let results = task::join_all(move jobs);
+    for (p in move results) { push(move p, 3); }
+    if (a[1] + b[1] != 6) { abort(); }
+}
+"#;
+    program::run("joined_arrays.lang", source);
+    for owner in ["a", "b"] {
+        program::capability_rejection(
+            "pending_grant.lang",
+            &source.replace("for (p", &format!("push(&mut {owner}, 4); for (p")),
+        );
+    }
+    program::capability_rejection(
+        "pinned_array.lang",
+        &source.replace(
+            "push(move p, 3);",
+            "let x = &(*p)[0]; push(move p, 3); drop x;",
+        ),
+    );
+}
+
+#[test]
+fn a_group_drains_both_definite_children_of_one_helper_site() {
+    let source = r#"
+struct Set { slot: &mut &i64; value: &i64; }
+drop(s: &mut Set) { *(*s).slot = (*s).value; }
+fn send(g: &mut TaskGroup, s: Set) -> void { spawn_in(g, || with (guard = move s) {}); }
+fn main() -> void {
+    let @x = 1;
+    let @y = 2;
+    let @new = 5;
+    let @a = &x;
+    let @b = &y;
+    let @g = task_group();
+    send(&mut g, Set { slot: &mut a, value: &new });
+    send(&mut g, Set { slot: &mut b, value: &new });
+    join_group(move g);
+    x = 0;
+    y = 0;
+    if (*a + *b != 10) { abort(); }
+}
+"#;
+    program::run("two_children.lang", source);
+    for bad in [
+        source.replace("join_group", "x = 0; join_group"),
+        source.replace("x = 0;", "new = 0;"),
+        source.replace("    send(&mut g, Set { slot: &mut b", "    let flag = atomic(true); if (atomic_load(&flag)) { send(&mut g, Set { slot: &mut b")
+            .replace("    join_group", "    } join_group"),
+    ] {
+        reject(&bad, CapabilityCode::ConflictingBorrow);
+    }
 }
 
 #[test]

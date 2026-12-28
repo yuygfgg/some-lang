@@ -140,6 +140,59 @@ fn expect_capability(source: &str, code: CapabilityCode) {
 }
 
 #[test]
+fn remove_can_use_an_erased_receivers_exclusive_array_grant() {
+    let source = r#"
+        import /fmt/raw as out;
+        interface<T> fn pop(s: &mut T) -> i64;
+        struct Queue { items: Array<i64>; }
+        impl pop(s: &mut Queue) { remove(&mut (*s).items, 0) }
+        impl pop(s: &mut i64) { *s }
+        fn drain(q: &mut [Box<dyn pop>]) -> void {
+            for (i in 0..len(&*q)) {
+                out::write_i64(pop(&mut *q[i]));
+                match (dyn_mut::<Queue>(&mut *q[i])) {
+                    Option::Some(p) => {
+                        while (len(&(*p).items[..]) > 0) {
+                            out::write_i64(remove(&mut (*p).items, 0));
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        fn main() -> void {
+            let @q: Array<Box<dyn pop>> = [boxed(Queue { items: [1, 2, 3] }), boxed(4)];
+            drain(&mut q[..]);
+        }
+    "#;
+    expect_output(source, b"1234");
+    expect_capability(
+        &source.replace(
+            "remove(&mut (*s).items, 0)",
+            "let r = &(*s).items[0]; let n = remove(&mut (*s).items, 0); n + *r",
+        ),
+        CapabilityCode::ConflictingBorrow,
+    );
+}
+
+#[test]
+fn a_dynamic_payload_read_releases_its_array_handle() {
+    expect_output(
+        r#"
+        interface<T> fn read(s: &T) -> i64;
+        impl read(s: &i64) { *s }
+        impl read(s: &bool) { if (*s) { 1 } else { 0 } }
+        fn main() -> void {
+            let @q: Array<Box<dyn read>> = [boxed(7), boxed(false)];
+            if (read(&*q[0]) != 7) { abort(); }
+            clear(&mut q);
+        }
+        "#,
+        b"",
+    );
+}
+
+#[test]
 fn writing_a_projected_field_updates_the_box_loans() {
     let source = r#"
         interface<T> fn touch(x: &T) -> void;

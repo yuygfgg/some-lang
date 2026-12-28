@@ -21,6 +21,40 @@ fn returns(source: &str, expected: &[u8]) {
 }
 
 #[test]
+fn writing_owned_bytes_does_not_retain_the_source_descriptor() {
+    let source = r#"
+struct Text { bytes: Array<u8>; }
+struct View { data: &[u8]; }
+fn bytes(t: &Text) -> &[u8] { &(*t).bytes[..] }
+fn append(out: &mut Text, part: &View) -> void {
+    push(&mut (*out).bytes, (*part).data[0]);
+}
+fn main() -> void {
+    let original = Text { bytes: [42] };
+    let @out = Text { bytes: array::<u8>() };
+    let part = View { data: bytes(&original) };
+    append(&mut out, &part);
+    let texts = [move original];
+    if (texts[0].bytes[0] != out.bytes[0]) { abort(); }
+}
+"#;
+    run("output_buffer.lang", source);
+    rejects(
+        "later_use.lang",
+        &source.replace("if (texts", "drop part; if (texts"),
+    );
+    let retained = source
+        .replace("out: &mut Text", "out: &mut Array<&View>")
+        .replace(
+            "push(&mut (*out).bytes, (*part).data[0]);",
+            "push(out, part);",
+        )
+        .replace("Text { bytes: array::<u8>() }", "array::<&View>()")
+        .replace("out.bytes[0]", "(*out[0]).data[0]");
+    rejects("retaining_output.lang", &retained);
+}
+
+#[test]
 fn last_read_write_and_unused_binding_release_their_loans() {
     returns(
         r#"

@@ -1,7 +1,6 @@
 //! Concrete runtime closure execution regression tests.
 //!
-//! These tests bypass the capability check (which remains unsupported for
-//! callable values) and execute finalized closure MIR directly with the
+//! These tests bypass the capability check and execute closure MIR with the
 //! concrete machine. They cover environment construction, capture persistence,
 //! capture consumption, nested dispatch, and structured failures.
 
@@ -150,6 +149,26 @@ fn capture_borrow_reads_through_the_environment() {
                     f()\n\
                 }\n";
     assert_eq!(returned_i64(text, "borrowed_capture"), 4);
+}
+
+#[test]
+fn a_capture_loan_suspends_only_overlapping_access_in_the_environment() {
+    let source = r#"
+fn update() -> i64 {
+    let @f = || with (x = 5, y = 0) {
+        let p = &x;
+        y = 7;
+        *p + y
+    };
+    f()
+}
+"#;
+    assert_eq!(returned_i64(source, "update"), 12);
+    let conflict = source.replace("y = 7", "x = 7");
+    assert_eq!(
+        resource_kind(execute(&conflict, "update").0),
+        some_lang::runtime::ResourceErrorKind::SuspendedAuthority
+    );
 }
 
 #[test]

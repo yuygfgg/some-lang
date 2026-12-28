@@ -43,10 +43,11 @@ fn run() -> Result<void, database::SqliteError> {
     match (row.empty) { Option::None => {}, _ => abort(), }
     match (move row.dynamic_value) { database::Value::Integer(21) => {}, _ => abort(), }
     let items = @(database::query) r#"
-        SELECT X'410042' AS "data: Array<u8>", ':ignored' AS "text: String";
+        SELECT X'410042' AS "data: Array<u8>", ':ignored' AS "text: String", 21 + 21 AS "total: i64";
     "#.fetch_all(&conn)?;
     if (len(&items[..]) != 1 || !str::equal(&items[0].data[..], "A\0B")) { abort(); }
     if (!str::equal(str::as_bytes(&items[0].text), ":ignored")) { abort(); }
+    for (item in move items) { @(fmt::println) { item.total }; }
     Result::Ok(())
 }
 

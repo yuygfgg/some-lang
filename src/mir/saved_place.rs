@@ -69,19 +69,72 @@ fn origins(aliases: &Aliases, local: LocalId) -> BTreeSet<Path> {
     })
 }
 
+fn read_origins(aliases: &Aliases, lenders: &BTreeSet<LocalId>, source: &Place) -> BTreeSet<Path> {
+    let mut result = field_origins(aliases, lenders, source);
+    // A reference read from a borrowed record can point outside it.
+    // Include the record's stored origins as well as the field address.
+    if source.projections.contains(&Projection::Dereference) {
+        for path in resolve(aliases, source) {
+            if !path.place.projections.contains(&Projection::Dereference) {
+                result.extend(aliases.get(&path.place.base).into_iter().flatten().cloned());
+            }
+        }
+    }
+    result
+}
+
+/// A field read through a reference selects the field in each possible
+/// target. Indexing or another dereference can select unrelated storage.
+fn field_origins(aliases: &Aliases, lenders: &BTreeSet<LocalId>, source: &Place) -> BTreeSet<Path> {
+    let paths = origins(aliases, source.base);
+    let [Projection::Dereference, fields @ ..] = source.projections.as_slice() else {
+        return paths;
+    };
+    if fields.is_empty()
+        || !fields.iter().all(|step| {
+            matches!(
+                step,
+                Projection::Field(_) | Projection::TupleField(_) | Projection::VariantPayload(..)
+            )
+        })
+    {
+        return paths;
+    }
+    paths
+        .into_iter()
+        .map(|path| {
+            // Only a root identifies the enclosing object. A nested
+            // descriptor can point elsewhere, including a sibling field
+            // that this object lent to a task.
+            let root = matches!(
+                path.place.projections.as_slice(),
+                [] | [Projection::Dereference]
+            );
+            if root && !lenders.contains(&path.place.base) {
+                path.extend(fields)
+            } else {
+                path
+            }
+        })
+        .collect()
+}
+
 fn resolve(aliases: &Aliases, place: &Place) -> BTreeSet<Path> {
     let mut paths = BTreeSet::from([Path::exact(place.clone())]);
-    if let Some(i) = place
-        .projections
-        .iter()
-        .position(|p| *p == Projection::Dereference)
-    {
-        if let Some(targets) = aliases.get(&place.base) {
-            paths.extend(
-                targets
-                    .iter()
-                    .map(|p| p.extend(&place.projections[i + 1..])),
-            );
+    let mut bases = BTreeSet::from([place.base]);
+    for (i, step) in place.projections.iter().enumerate() {
+        if *step != Projection::Dereference {
+            continue;
+        }
+        // In `*(*p).items`, the first dereference reaches the record.
+        // The second follows the reference stored in that record.
+        for base in std::mem::take(&mut bases) {
+            for target in aliases.get(&base).into_iter().flatten() {
+                paths.insert(target.extend(&place.projections[i + 1..]));
+                if !target.place.projections.contains(&Projection::Dereference) {
+                    bases.insert(target.place.base);
+                }
+            }
         }
     }
     paths
@@ -89,6 +142,7 @@ fn resolve(aliases: &Aliases, place: &Place) -> BTreeSet<Path> {
 
 fn aliases(body: &TypedBody, types: &TypeInterner) -> Aliases {
     let mut aliases = Aliases::new();
+    let mut lenders = BTreeSet::new();
     let can_hold_reference = |local| {
         !matches!(
             body.local_type(local).and_then(|ty| types.get(*ty)),
@@ -109,10 +163,17 @@ fn aliases(body: &TypedBody, types: &TypeInterner) -> Aliases {
                     OperationKind::Borrow {
                         source,
                         destination,
-                        ..
+                        mode,
                     } => {
+                        let src = &body.places[*source];
                         let dest = &body.places[*destination];
-                        (dest.base, resolve(&aliases, &body.places[*source]))
+                        let paths = resolve(&aliases, src);
+                        if *mode == RefMode::Exclusive && !src.is_direct() {
+                            for path in &paths {
+                                changed |= lenders.insert(path.place.base);
+                            }
+                        }
+                        (dest.base, paths)
                     }
                     OperationKind::Store {
                         destination,
@@ -137,7 +198,10 @@ fn aliases(body: &TypedBody, types: &TypeInterner) -> Aliases {
                         {
                             continue;
                         }
-                        (body.places[*destination].base, origins(&aliases, src.base))
+                        (
+                            body.places[*destination].base,
+                            read_origins(&aliases, &lenders, src),
+                        )
                     }
                     OperationKind::Construct {
                         fields,
@@ -218,6 +282,7 @@ pub(super) fn borrowed_locals(
 enum Effect {
     Write,
     Call(BodyId, usize),
+    OpaqueCall,
 }
 
 struct BodyEffects {
@@ -298,7 +363,7 @@ impl BodyEffects {
                         {
                             continue
                         }
-                        _ => Effect::Write,
+                        _ => Effect::OpaqueCall,
                     };
                     events.extend(
                         origins(&aliases, local)
@@ -372,7 +437,7 @@ pub(super) fn check(
             for target in &saved {
                 if let Some((steps, open)) = path.suffix(target) {
                     match *effect {
-                        Effect::Write => invalid = Some((*span, None)),
+                        Effect::Write | Effect::OpaqueCall => invalid = Some((*span, None)),
                         Effect::Call(id, index) => pending.push((id, index, steps, open, *span)),
                     }
                 }
@@ -385,31 +450,45 @@ pub(super) fn check(
             if !seen.insert((id, index, steps.clone(), open)) {
                 continue;
             }
-            let Some(callee) = bodies.get(&id) else {
+            let Some(body) = bodies.get(&id) else {
                 invalid = Some((span, None));
                 break;
             };
             let callee = summaries
                 .entry(id)
-                .or_insert_with(|| BodyEffects::new(callee, definitions, types));
+                .or_insert_with(|| BodyEffects::new(body, definitions, types));
             let Some(param) = callee.parameters.get(index) else {
                 invalid = Some((span, None));
                 break;
             };
-            let mut projections = vec![Projection::Dereference];
-            projections.extend(steps);
-            let target = Path {
-                place: Place::new(*param, projections),
-                open,
+            // A reference argument points directly at the caller's place.
+            // A by-value argument can carry the reference in any field.
+            // Its alias set does not identify which field holds it.
+            let target = if matches!(
+                types.get(body.locals[*param].ty),
+                Some(TypeKind::Reference { .. })
+            ) {
+                let mut path =
+                    Path::exact(Place::new(*param, vec![Projection::Dereference])).extend(&steps);
+                path.open |= open;
+                path
+            } else {
+                Path {
+                    place: Place::direct(*param),
+                    open: true,
+                }
             };
             for (_, operation, path, effect) in &callee.events {
-                // Rebinding the callee's local parameter leaves its referent in place.
-                if path.place.is_direct() {
+                // A local write changes only the parameter. A call can follow
+                // its references even if the caller passes the whole parameter.
+                if matches!(effect, Effect::Write)
+                    && !path.place.projections.contains(&Projection::Dereference)
+                {
                     continue;
                 }
                 if let Some((steps, open)) = path.suffix(&target) {
                     match *effect {
-                        Effect::Write => {
+                        Effect::Write | Effect::OpaqueCall => {
                             invalid = Some((span, Some(*operation)));
                             break;
                         }

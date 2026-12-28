@@ -376,6 +376,35 @@ fn disjoint_elements_can_cross_a_call_without_losing_vacancies() {
 }
 
 #[test]
+fn disjoint_boxed_elements_can_be_delegated_through_a_reborrowed_slice() {
+    let source = r#"
+        fn swap(a: &mut Box<i64>, b: &mut Box<i64>) -> void {
+            let x = move *a;
+            let y = move *b;
+            *a = move y;
+            *b = move x;
+        }
+        fn select(a: &mut [Box<i64>], i: usize, j: usize) -> void {
+            if (i != j) { swap(&mut a[i], &mut a[j]); }
+        }
+        fn forward(a: &mut [Box<i64>]) -> void {
+            select(&mut a[..], 0, 1);
+        }
+        fn main() -> void {
+            let @a = [boxed(1), boxed(2)];
+            forward(&mut a[..]);
+            if (*a[0] != 2 || *a[1] != 1) { abort(); }
+        }
+    "#;
+    run("delegated_swap.lang", source);
+    rejects("overlapping_swap.lang", &source.replace("i != j", "i <= j"));
+    rejects(
+        "vacant_swap.lang",
+        &source.replace("*a = move y;", "*b = move y;"),
+    );
+}
+
+#[test]
 fn writing_a_sibling_cannot_repair_a_vacant_member() {
     for operation in [
         "let x = &mut a[0]; let y = &mut a[1]; let old = move *x; *y = 8; out::write_i64(*x);",

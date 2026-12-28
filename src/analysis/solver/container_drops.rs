@@ -84,7 +84,11 @@ impl ProgramSolver<'_> {
 
     /// A function signature erases its environment. Only the implementation
     /// facts on this value can prove that its captures leave lenders alone.
-    fn callable_may_access_lender(&self, ids: impl Iterator<Item = ImplementationId>) -> bool {
+    fn callable_may_access_lender(
+        &self,
+        ids: impl Iterator<Item = ImplementationId>,
+        environment: Option<(&ContextShape, SlotId, &BTreeSet<MayFact>)>,
+    ) -> bool {
         let mut known = false;
         for id in ids {
             known = true;
@@ -102,7 +106,20 @@ impl ProgramSolver<'_> {
                 let concrete = capture.and_then(|ty| {
                     crate::analysis::prepare::concrete_capture_type(self.types, ty, bindings)
                 });
-                if concrete.is_none_or(|ty| self.may_access_lender_on_drop(vec![ty])) {
+                let Some(ty) = concrete else { return true };
+                if matches!(self.types.get(ty), Some(TypeKind::Function(_))) {
+                    // A wrapper owns the callback stored at this capture
+                    // position. Follow its implementations, not its signature.
+                    let Some((shape, owner, may)) = environment else {
+                        return true;
+                    };
+                    let Some(&field) = shape.env_field_slots(owner).get(index) else {
+                        return true;
+                    };
+                    if self.opaque_payload(shape, ty, field, may) {
+                        return true;
+                    }
+                } else if self.may_access_lender_on_drop(vec![ty]) {
                     return true;
                 }
             }
@@ -110,7 +127,13 @@ impl ProgramSolver<'_> {
         !known
     }
 
-    fn opaque_payload(&self, ty: TypeId, slot: SlotId, may: &BTreeSet<MayFact>) -> bool {
+    fn opaque_payload(
+        &self,
+        shape: &ContextShape,
+        ty: TypeId,
+        slot: SlotId,
+        may: &BTreeSet<MayFact>,
+    ) -> bool {
         match self.types.get(ty) {
             Some(TypeKind::Nominal {
                 definition,
@@ -129,12 +152,13 @@ impl ProgramSolver<'_> {
                     )
                 ) && self.may_access_lender_on_drop(arguments.clone())
             }
-            Some(TypeKind::Function(_)) => {
-                self.callable_may_access_lender(may.iter().filter_map(|&fact| match fact {
+            Some(TypeKind::Function(_)) => self.callable_may_access_lender(
+                may.iter().filter_map(|&fact| match fact {
                     MayFact::Implementation(holder, id) if holder == slot => Some(id),
                     _ => None,
-                }))
-            }
+                }),
+                Some((shape, slot, may)),
+            ),
             Some(TypeKind::GeneratorFrame { body, arguments }) => {
                 let Some(frame) = self.prepared.get(*body) else {
                     return true;
@@ -153,7 +177,7 @@ impl ProgramSolver<'_> {
                         }
                         _ => None,
                     });
-                    if self.callable_may_access_lender(ids) {
+                    if self.callable_may_access_lender(ids, None) {
                         return true;
                     }
                 }
@@ -175,7 +199,7 @@ impl ProgramSolver<'_> {
         must: &mut BTreeSet<MustFact>,
         (body, point): (BodyId, ProgramPoint),
     ) -> Result<(), AnalysisFailure> {
-        if !self.opaque_payload(ty, slot, may) {
+        if !self.opaque_payload(shape, ty, slot, may) {
             return Ok(());
         }
         let owned: BTreeSet<_> = super::super::transfer::subtree_slots(shape, slot)

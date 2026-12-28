@@ -138,6 +138,31 @@ pub(super) fn clear_restrictions(slot: SlotId, may: &mut BTreeSet<MayFact>) {
     }
 }
 
+/// A private field's restriction need not cross an erased value boundary
+/// when the complete enclosing value already guarantees that access.
+pub(super) fn covered_restriction(
+    shape: &ContextShape,
+    mut slot: SlotId,
+    root: SlotId,
+    restriction: DependencyTarget,
+) -> bool {
+    let access = match restriction {
+        DependencyTarget::CurrentThread => Marker::Send,
+        DependencyTarget::ThreadLocalSharing => Marker::Sync,
+        _ => return false,
+    };
+    while slot != root {
+        let Some(parent) = shape.member_parent(slot) else {
+            return false;
+        };
+        if shape.thread_contract(parent).get(access) == Some(true) {
+            return true;
+        }
+        slot = parent;
+    }
+    false
+}
+
 pub(super) fn prepare(
     shape: &mut ContextShape,
     locals: impl Iterator<Item = (SlotId, TypeId)>,

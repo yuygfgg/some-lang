@@ -97,6 +97,29 @@ fn adapters_release_a_borrowed_source_on_completion_and_early_drop() {
 }
 
 #[test]
+fn nested_adapters_distinguish_saved_borrows_from_live_items() {
+    use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
+
+    let source = r#"
+        import /iter;
+        gen values() -> &mut i64 { let @n = 3; yield &mut n; }
+        fn main() -> void {
+            let @it = values().filter(|n| **n > 2).skip(0).take(1).take(1);
+            let item = it.next();
+            drop item; drop it;
+        }
+    "#;
+    run(source);
+    let invalid = source.replace("drop item; drop it;", "drop it; drop item;");
+    let program = compile_source("nested_lender.lang", &invalid).unwrap();
+    let diagnostics = check_main(program, &Default::default())
+        .expect_err("a yielded item must keep the nested frame alive");
+    assert!(diagnostics
+        .iter()
+        .any(|d| d.code == DiagnosticCode::Capability(CapabilityCode::GeneratorBorrow)));
+}
+
+#[test]
 fn dropping_one_frame_releases_only_its_own_lender() {
     use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
 

@@ -8,6 +8,8 @@
 //! preserving every prepared role identity.
 
 mod captures;
+mod indexed_calls;
+pub(super) use indexed_calls::fresh_indexed_call;
 
 pub(crate) use captures::{reachable_closures, ClosureCandidates};
 use captures::{EnvironmentLayout, MemberLayout};
@@ -751,6 +753,13 @@ fn finish_shape(
         .copied()
         .map(|ty| (ty, classify(ty)))
         .collect();
+    builder.shape.row_view_types = builder
+        .shape
+        .member_kinds
+        .keys()
+        .copied()
+        .filter(|&ty| nominal_builtin(types, definitions, ty) == Some(BuiltinType::RowView))
+        .collect();
     let mut is_independent = |ty| classify(ty) == MemberKind::Independent;
     builder.shape.independent_result = slot_types
         .get(&return_slot)
@@ -1320,6 +1329,107 @@ fn analyze_local_constants(
             return values;
         }
     }
+}
+
+/// Recognize a fresh `len(&array[..]) == 0` or `!= 0`. The comparison
+/// must immediately follow the call, with no alternate entry or mutation.
+fn empty_array_edges(body: &TypedBody, shape: &ContextShape) -> BTreeMap<BlockId, (SlotId, bool)> {
+    use crate::mir::{BinaryOp, CleanupReason, Operand};
+    let mut edges = BTreeMap::new();
+    for (&point, &kind) in shape.intrinsic_kinds() {
+        if kind != IntrinsicKind::Len {
+            continue;
+        }
+        let block = &body.blocks[point.block];
+        let TerminatorKind::Call {
+            destination,
+            arguments,
+            continuation,
+            ..
+        } = &block.terminator.kind
+        else {
+            continue;
+        };
+        let Some(OperationKind::Borrow {
+            source,
+            mode: RefMode::Shared,
+            destination: view,
+        }) = block.operations.last().map(|op| &op.kind)
+        else {
+            continue;
+        };
+        let Some(view) = direct_local_of_place(body, *view) else {
+            continue;
+        };
+        let array = &body.places[*source];
+        let Some(root) = shape.direct_local_slot(array.base) else {
+            continue;
+        };
+        if !matches!(
+            array.projections.as_slice(),
+            [Projection::Subslice {
+                start: None,
+                end: None
+            }]
+        ) || !shape.is_owned_array_slot(root)
+            || arguments.first().and_then(|a| a.operand.as_local()) != Some(view)
+        {
+            continue;
+        }
+        let test = &body.blocks[*continuation];
+        let TerminatorKind::Branch {
+            condition: Operand::Local(condition),
+            ..
+        } = test.terminator.kind
+        else {
+            continue;
+        };
+        let [drop_zero, zero, drop_result, cmp] = test.operations.as_slice() else {
+            continue;
+        };
+        let OperationKind::Constant {
+            destination: literal,
+            ..
+        } = zero.kind
+        else {
+            continue;
+        };
+        let OperationKind::Binary {
+            op: op @ (BinaryOp::Eq | BinaryOp::Ne),
+            left: Operand::Local(lhs),
+            right: Operand::Local(rhs),
+            destination: result,
+        } = cmp.kind
+        else {
+            continue;
+        };
+        let overwrite = |target| OperationKind::Drop {
+            target,
+            reason: CleanupReason::AssignmentOverwrite,
+        };
+        if drop_zero.kind == overwrite(literal)
+            && drop_result.kind == overwrite(result)
+            && direct_local_of_place(body, *destination) == Some(lhs)
+            && direct_local_of_place(body, literal) == Some(rhs)
+            && direct_local_of_place(body, result) == Some(condition)
+            && lhs != rhs
+            && shape.constant_local(rhs) == Some(0)
+            && *continuation != body.entry
+        {
+            edges.insert(*continuation, (root, op == BinaryOp::Eq));
+        }
+    }
+    if !edges.is_empty() {
+        let mut seen = BTreeSet::new();
+        for (_, block) in body.iter_blocks() {
+            for target in crate::mir::successors(&block.terminator.kind) {
+                if !seen.insert(target) {
+                    edges.remove(&target);
+                }
+            }
+        }
+    }
+    edges
 }
 
 /// A write that may determine a statically known owned-array length.
@@ -3658,19 +3768,91 @@ fn view_start(
         Some((Projection::Subslice { start, .. }, prefix)) => (prefix, *start),
         _ => (path.projections.as_slice(), None),
     };
-    let Some(lower) = lower.map_or(Some(0), |local| indices.get(&local).copied()) else {
-        return ViewStart::Unknown;
-    };
+    let known = lower.map_or(Some(0), |local| indices.get(&local).copied());
+    let absolute = known.map_or(ViewStart::Unknown, ViewStart::Absolute);
     if !matches!(prefix.last(), Some(Projection::Dereference)) {
-        return ViewStart::Absolute(lower);
+        return absolute;
     }
     let sequence = Place::new(path.base, prefix.to_vec());
     match resolve_place_value_type(types, definitions, body, &sequence).and_then(|ty| types.get(ty))
     {
-        Some(TypeKind::Slice { .. }) => ViewStart::Relative(lower),
-        Some(_) => ViewStart::Absolute(lower),
+        Some(TypeKind::Slice { .. }) => match (known, lower) {
+            (Some(start), _) => ViewStart::Relative(start),
+            (_, Some(local)) => ViewStart::RelativeIndex(local),
+            _ => ViewStart::Unknown,
+        },
+        Some(_) => absolute,
         None => ViewStart::Unknown,
     }
+}
+
+/// Specialize reads through shared views and indices forwarded to helpers.
+/// Writes use the prepared member vocabulary on both sides of a call.
+fn index_parameters(body: &TypedBody, types: &TypeInterner) -> BTreeMap<LocalId, usize> {
+    let mut result = BTreeMap::new();
+    let mut uses = BTreeSet::new();
+    for (_, place) in body.iter_places() {
+        if !matches!(
+            types.get(body.locals[place.base].ty),
+            Some(TypeKind::Reference {
+                mode: RefMode::Shared,
+                ..
+            })
+        ) {
+            continue;
+        }
+        for step in &place.projections {
+            if let Projection::Index(i) | Projection::Subslice { start: Some(i), .. } = step {
+                uses.insert(*i);
+            }
+        }
+    }
+    if uses.is_empty() {
+        return result;
+    }
+    for (_, block) in body.iter_blocks() {
+        if let TerminatorKind::Call {
+            target: CallTarget::Direct(_),
+            arguments,
+            ..
+        } = &block.terminator.kind
+        {
+            uses.extend(arguments.iter().filter_map(|arg| arg.operand.as_local()));
+        }
+    }
+    // Reassignment and exclusive borrowing add possible writes. Only
+    // single-definition copies are equal to their incoming argument.
+    let writes = local_write_sources(body, None);
+    for (index, (id, decl)) in body
+        .iter_locals()
+        .filter(|(_, d)| d.role == LocalRole::Parameter)
+        .enumerate()
+    {
+        if matches!(
+            types.get(decl.ty),
+            Some(TypeKind::Integer(crate::types::IntType::Usize))
+        ) && writes[&id].len() == 1
+        {
+            result.insert(id, index);
+        }
+    }
+    while !result.is_empty() {
+        let before = result.len();
+        for (&local, sources) in &writes {
+            if let [LocalWriteSource::Local(from)] = sources.as_slice() {
+                if let Some(&index) = result.get(from) {
+                    result.insert(local, index);
+                }
+            }
+        }
+        if result.len() == before {
+            break;
+        }
+    }
+    result.retain(|local, _| {
+        uses.contains(local) && body.locals[*local].role == LocalRole::Temporary
+    });
+    result
 }
 
 /// Prepare one body shape using a globally shared role allocator.
@@ -3880,6 +4062,7 @@ pub(crate) fn prepare_body_layout(
             .collect();
     }
     let mut constant_indices = BTreeMap::new();
+    builder.shape.index_parameters = index_parameters(body, types);
     for (local, value) in analyze_local_constants(body, constants) {
         match value {
             Scalar::Int(bits) => {
@@ -4069,16 +4252,17 @@ pub(crate) fn prepare_body_layout(
         if let Some(value_type) = value_type {
             if matches!(
                 path.projections.as_slice(),
-                [Projection::Dereference, Projection::Index(_)]
-            ) && matches!(
-                types.get(value_type),
-                Some(TypeKind::Integer(_) | TypeKind::Float(_))
-            ) && body
-                .local_type(path.base)
-                .and_then(|ty| reference_mode(types, *ty))
-                == Some(RefMode::Shared)
+                [
+                    Projection::Dereference,
+                    Projection::Index(_) | Projection::IndexCursor(_) | Projection::Subslice { .. }
+                ]
+            ) && is_scalar(value_type)
+                && body
+                    .local_type(path.base)
+                    .and_then(|ty| reference_mode(types, *ty))
+                    == Some(RefMode::Shared)
             {
-                builder.shape.numeric_index_reads.insert(place);
+                builder.shape.shared_scalar_projections.insert(place);
             }
             let copyable =
                 crate::types::properties::is_copyable_shape(definitions, types, value_type);
@@ -4242,6 +4426,21 @@ pub(crate) fn prepare_body_layout(
                 );
             }
             let start = view_start(path, &constant_indices, body, types, definitions);
+            if let (
+                RefMode::Shared,
+                ViewStart::Absolute(lower),
+                [Projection::Subslice { end, .. }],
+            ) = (*mode, start, path.projections.as_slice())
+            {
+                // A dynamic upper bound can expose any remaining element.
+                let limit = end
+                    .and_then(|local| constant_indices.get(&local).copied())
+                    .unwrap_or(u64::MAX);
+                builder
+                    .shape
+                    .direct_slices
+                    .insert(loan, (target, lower, limit));
+            }
             builder.shape.view_starts.insert(loan, start);
             builder = builder.borrow(point, borrow_roles, *mode);
             borrow_origins.insert(point, origin);
@@ -4482,6 +4681,7 @@ pub(crate) fn prepare_body_layout(
         .parameter_clears_children(parameter_clears_children)
         .cleanup_sets(cleanups);
     let mut shape = finish_shape(builder, &local_types, return_slot, definitions, types);
+    shape.empty_edges = empty_array_edges(body, &shape);
     shape.selected_row_loans = selected_row_loans;
     shape.array_payload_borrows = shape
         .borrows()

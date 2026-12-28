@@ -14,6 +14,49 @@ fn accepts_and_runs(name: &str, source: &str) {
 const STRUCT_S: &str = "struct S { a: i64; b: i64; }\n";
 
 #[test]
+fn a_field_reborrow_follows_every_grant_of_a_joined_parent() {
+    let source = r#"
+        struct Queue { items: Array<i64>; }
+        fn count(q: &Queue) -> usize { len(&(*q).items[..]) }
+        fn read(q: &mut Queue) -> usize { count(&*q) }
+        fn visit(q: &mut Queue) -> usize { read(q) }
+        fn main() -> void {
+            let @q = Queue { items: [1, 2] };
+            let r = if (len(&q.items[..]) == 2) { &mut q } else { &mut q };
+            if (visit(move r) != 2) { abort(); }
+        }
+    "#;
+    accepts_and_runs("joined_parent.lang", source);
+    rejects(
+        "joined_parent_live_child.lang",
+        &source.replace(
+            "count(&*q)",
+            "let a = &mut (*q).items; let n = count(&*q); drop a; n",
+        ),
+    );
+}
+
+#[test]
+fn a_call_with_a_shared_input_preserves_the_other_holders_storage() {
+    let source = r#"
+        gen sizes(path: &[u8]) -> usize { yield len(path); yield len(path); }
+        fn size(path: &[u8]) -> usize { len(path) }
+        fn main() -> void {
+            let @path: Array<u8> = [97, 98];
+            let @cursor = sizes(&path[..]);
+            for (n in &mut cursor) {
+                if (size(&path[..]) != n) { abort(); }
+            }
+        }
+    "#;
+    accepts_and_runs("shared_cursor_input.lang", source);
+    rejects(
+        "cursor_still_borrows_input.lang",
+        &source.replace("if (size", "push(&mut path, 99); if (size"),
+    );
+}
+
+#[test]
 fn repeated_returns_keep_the_original_field_borrow_precise() {
     let helpers = r#"
         struct Word { text: Array<u8>; }

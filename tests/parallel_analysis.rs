@@ -210,6 +210,31 @@ fn unsafe_foreign_contract_applies_to_its_wrapper_and_preserves_other_loans() {
 }
 
 #[test]
+fn erasing_a_nested_callback_preserves_the_captures_public_contract() {
+    let source = r#"
+        extern "C" type Raw;
+        extern "C" fn acquire() -> Raw model { model_unknown() }
+        struct Pool { raw: Raw; }
+        unsafe impl Send for Pool;
+        struct Handle { pool: Pool; }
+        fn wrap(f: fn() -> bool) -> fn() -> bool {
+            || with (inner = move f) inner()
+        }
+        fn main() -> void {
+            let value = Handle { pool: Pool { raw: unsafe { acquire() } } };
+            let job = wrap(|| with (h = move value) ffi_is_null(h.pool.raw));
+            let t = spawn(|| with (f = move job) f());
+            let _ = join(move t);
+        }
+    "#;
+    accepts(source);
+    rejects(
+        &source.replace("unsafe impl Send for Pool;", ""),
+        "thread-bound",
+    );
+}
+
+#[test]
 fn a_foreign_owner_can_admit_shared_access_without_admitting_transfer() {
     let declarations = r#"
         extern "C" type Raw;

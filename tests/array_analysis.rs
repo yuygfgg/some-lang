@@ -411,6 +411,40 @@ fn an_appended_subslice_keeps_its_lender_alive_across_a_call() {
 }
 
 #[test]
+fn copying_a_plain_member_field_does_not_copy_its_siblings_loan() {
+    let source = r#"
+        struct Size { width: i64; }
+        struct Node { measure: Option<i64>; }
+        struct Row { source: &Node; size: Size; }
+        fn measure(rows: &[Row], i: usize) -> i64 {
+            let row = &rows[i];
+            let source = (*row).source;
+            match (&(*source).measure) {
+                Option::Some(n) => *n + (*row).size.width,
+                Option::None => 0,
+            }
+        }
+        fn main() -> void {
+            let first = Node { measure: Option::None };
+            let @second = Node { measure: Option::Some(40) };
+            let @rows = array::<Row>();
+            push(&mut rows, Row { source: &first, size: Size { width: 2 } });
+            let field = &rows[0].size;
+            let size = *field;
+            let @other = array::<Row>();
+            push(&mut other, Row { source: &second, size: size });
+            if (measure(&other[..], 0) != 42) { abort(); }
+        }
+    "#;
+    program::run("plain_member.lang", source);
+    let errors = check_capability_rejection(
+        "live_member.lang",
+        &source.replace("if (measure", "second.measure = Option::None; if (measure"),
+    );
+    assert_eq!(errors[0].code.code(), "C008", "{errors:?}");
+}
+
+#[test]
 fn recursive_array_members_retain_loans_when_indices_are_erased() {
     let source = r#"
         enum Tree { Leaf(&[u8]), Branch(Array<Tree>) }

@@ -49,6 +49,8 @@ structure Grant where
   parents : List Nat
   holders : List Nat
   sequence : Bool := false
+  /-- A closure environment grants each capture independently. -/
+  captures : Bool := false
   deriving Repr, BEq, Inhabited
 
 inductive Datum where

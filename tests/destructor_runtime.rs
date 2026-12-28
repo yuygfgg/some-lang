@@ -85,6 +85,21 @@ fn main() -> void {
 }
 
 #[test]
+fn a_worker_returning_a_value_drops_its_capture_once_before_join() {
+    returns(
+        r#"
+import /fmt/raw as out;
+struct Token { id: i64; }
+drop(t: &mut Token) { out::write_bytes("drop"); }
+fn main() -> void {
+    let worker = spawn(|| with (t = Token { id: 7 }) t.id);
+    out::write_i64(join(move worker));
+}"#,
+        b"drop7",
+    );
+}
+
+#[test]
 fn abort_from_outer_destructor_stops_nested_cleanup() {
     match execute(
         r#"

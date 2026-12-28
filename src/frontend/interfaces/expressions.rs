@@ -58,14 +58,21 @@ pub(super) fn element_type(value: &Type) -> Option<Type> {
     }
 }
 
-fn iteration_item(source: &Type) -> Option<Type> {
-    match &source.kind {
-        TypeKind::Reference { mutable, target } => match &target.kind {
-            TypeKind::GeneratorFrame { yielded, .. } if *mutable => Some((**yielded).clone()),
-            _ => element_type(target).map(|t| reference(*mutable, t)),
-        },
-        _ => element_type(source),
+fn iteration_item(source: &Type, span: Span) -> Outcome<Option<Type>> {
+    let (target, borrow) = match &source.kind {
+        TypeKind::Reference { mutable, target } => (&**target, Some(*mutable)),
+        _ => (source, None),
+    };
+    if let TypeKind::GeneratorFrame { yielded, .. } = &target.kind {
+        if borrow != Some(true) {
+            return Err(frames::invalid_loop_source(span));
+        }
+        return Ok(Some((**yielded).clone()));
     }
+    Ok(element_type(target).map(|item| match borrow {
+        Some(mutable) => reference(mutable, item),
+        None => item,
+    }))
 }
 
 fn merge_branch_types(first: Option<Type>, next: Option<Type>) -> Option<Type> {
@@ -92,6 +99,7 @@ pub(super) fn result_args(t: &Type) -> Option<&[Type; 2]> {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Expectation<'a> {
     pub value: Option<&'a Type>,
+    pub infer_return: bool,
     pub nominal: Option<receivers::NominalHint<'a>>,
     pub operation: Option<(&'a FnDef, &'a Bindings)>,
     pub inputs: Option<&'a receivers::ReceiverInputs>,
@@ -109,6 +117,14 @@ impl<'a> From<Option<&'a Type>> for Expectation<'a> {
 }
 
 impl<'a> Expectation<'a> {
+    fn returned(value: Option<&'a Type>) -> Self {
+        Self {
+            value,
+            infer_return: value.is_none(),
+            ..Self::default()
+        }
+    }
+
     // A diverging arm cannot constrain a sibling's result type.
     fn after(self, sibling: Option<&'a Type>) -> Self {
         Self {
@@ -477,7 +493,10 @@ impl Elaborator {
             StmtKind::Return(value) => {
                 if let Some(e) = value {
                     let hint = scope.result.clone();
-                    self.expr(e, scope, hint.as_ref())?;
+                    let actual = self.expr(e, scope, Expectation::returned(hint.as_ref()))?;
+                    if hint.is_none() && self.closure_returns.value.is_none() {
+                        self.closure_returns.value = actual.filter(|t| !is_never(t));
+                    }
                 }
                 Some(primitive(PrimitiveType::Never, stmt.span))
             }
@@ -845,7 +864,10 @@ impl Elaborator {
 
     fn for_expr(&mut self, f: &mut ForExpr, s: &mut Scope) -> Outcome<Option<Block>> {
         let source = self.expr(&mut f.iter, s, None)?;
-        let item = source.as_ref().and_then(iteration_item);
+        let item = match &source {
+            Some(t) => iteration_item(t, f.iter.span)?,
+            None => None,
+        };
         if let Some(cursor) = source.filter(|t| {
             item.is_none() && matches!(t.kind, TypeKind::Reference { mutable: true, .. })
         }) {
@@ -903,7 +925,10 @@ impl Elaborator {
             .filter(|(_, t)| !matches!(t.kind, TypeKind::Invalid))
             .map(|(_, t)| t.clone());
         let hint = sc.result.clone();
-        let ret = self.expr(&mut c.body, &mut sc, hint.as_ref())?;
+        let outer = std::mem::take(&mut self.closure_returns);
+        let body = self.expr(&mut c.body, &mut sc, Expectation::returned(hint.as_ref()));
+        let returns = std::mem::replace(&mut self.closure_returns, outer);
+        let ret = merge_branch_types(body?, returns.value);
         Ok(ret.filter(|_| params.len() == c.params.len()).map(|r| {
             ty(
                 TypeKind::Function {

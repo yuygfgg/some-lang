@@ -2,6 +2,11 @@ use super::*;
 
 pub(crate) const FRAME_NEXT: &str = "<generator:next>";
 
+pub(crate) fn invalid_loop_source(span: Span) -> Diagnostic {
+    error(span, "a generator loop requires a mutable frame reference")
+        .with_note("bind the frame with `let @g = ...;` and iterate with `for (item in &mut g)`")
+}
+
 impl Elaborator {
     pub(super) fn frame_next_function(
         &mut self,

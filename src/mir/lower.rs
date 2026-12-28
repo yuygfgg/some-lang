@@ -7630,6 +7630,25 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         }
     }
 
+    fn invalid_for_source(&mut self, ty: &TypeTerm, span: Span) -> Diagnostic {
+        // Programs without interface calls can skip interface elaboration.
+        let target = match self.structural_term(ty) {
+            TypeTerm::Reference { target, .. } => self.structural_term(&target),
+            source => source,
+        };
+        if matches!(target, TypeTerm::GeneratorFrame { .. }) {
+            return crate::frontend::interfaces::frames::invalid_loop_source(span);
+        }
+        Diagnostic::new(
+            DiagnosticCode::Type(TypeCode::Mismatch),
+            "for-loop source is not iterable",
+            span,
+        )
+        .with_note(
+            "expected a range, a slice or array reference, an owned array, or a mutable iterator reference (&mut it)",
+        )
+    }
+
     fn usize_constant(&mut self, bits: u128, span: Span) -> Value {
         match self.constants.int(self.types.usize(), bits) {
             Ok(value) => Value {
@@ -7738,16 +7757,8 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         let source_place = self.direct_place(source_local);
 
         let Some(info) = self.classify_for_sequence(&source_ty) else {
-            self.diagnostics.push(
-                Diagnostic::new(
-                    DiagnosticCode::Type(TypeCode::Mismatch),
-                    "for-loop source is not iterable",
-                    for_expr.iter.span,
-                )
-                .with_note(
-                    "expected a range, a slice or array reference, an owned array, or a mutable iterator reference (&mut it)",
-                ),
-            );
+            let error = self.invalid_for_source(&source_ty, span);
+            self.diagnostics.push(error);
             self.emit_cleanup_frame(loop_scope_index, CleanupReason::ScopeExit, span);
             self.pop_scope_metadata();
             return;
@@ -8346,6 +8357,35 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         }
     }
 
+    /// Delegate a compound update to the selected field. Use separate
+    /// reborrows so the right-hand side can still access the parent.
+    fn compound_field(&mut self, target: &PlaceRef, mode: RefMode, span: Span) -> Option<PlaceRef> {
+        let place = self.builder.place(target.place)?;
+        let [Projection::Dereference, fields @ ..] = place.projections.as_slice() else {
+            return None;
+        };
+        // A partially moved member must use its original descriptor and
+        // field path to prove that the update avoids the vacancy.
+        if self.partially_dropped.contains(&place.base) {
+            return None;
+        }
+        if (fields.is_empty() && !self.pending_field_projections.contains_key(&target.place))
+            || !fields
+                .iter()
+                .all(|p| matches!(p, Projection::Field(_) | Projection::TupleField(_)))
+            || !self.writes_through_reference(target.place)
+            || self.temporary_place_base(target).is_some()
+        {
+            return None;
+        }
+        let reference = self.borrow_place(target.clone(), mode, span);
+        let place = self.value_place(&reference, span);
+        Some(self.deref_reference_place(PlaceRef {
+            place,
+            ty: reference.ty,
+        }))
+    }
+
     fn lower_assign(&mut self, assign: &ast::AssignStmt) {
         let Some(target) = self.lower_place(&assign.target) else {
             if self.builder.terminated {
@@ -8380,7 +8420,15 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             return;
         }
         if let Some(compound) = assign.op {
-            let current = self.read_place(target.clone(), assign.span, ReadMode::Copy);
+            let read = self.compound_field(&target, RefMode::Shared, assign.span);
+            let current = self.read_place(
+                read.as_ref().unwrap_or(&target).clone(),
+                assign.span,
+                ReadMode::Copy,
+            );
+            if let Some(field) = read {
+                self.drop_temporary_place_base(&field, assign.span);
+            }
             let rhs_entry = self.builder.current_terminator_point().block;
             let rhs = self.lower_expr(&assign.value, target.ty.clone());
             if self.is_never_term(&rhs.ty) {
@@ -8417,7 +8465,12 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 operand: Operand::Local(local),
                 ty: target.ty.clone(),
             };
-            self.write_to_place(target.clone(), value, assign.span);
+            if let Some(field) = self.compound_field(&target, RefMode::Exclusive, assign.span) {
+                self.write_to_place(field.clone(), value, assign.span);
+                self.drop_temporary_place_base(&field, assign.span);
+            } else {
+                self.write_to_place(target.clone(), value, assign.span);
+            }
         } else {
             self.check_indexed_place(target.place, assign.target.span);
             let rhs_entry = self.builder.current_terminator_point().block;

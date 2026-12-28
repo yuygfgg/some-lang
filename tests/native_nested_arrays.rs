@@ -317,9 +317,21 @@ fn main() -> void {
                 .replace("INDEX", index)
                 .replace("[Entry; 2]", inner);
             program::run("dynamic_row.lang", &case);
-            for writer in ["a", "b"] {
+            // When `i` is passed as the constant 1, only row 1 can supply
+            // the returned lender, so writing `a` is unrelated to `saved`.
+            if start.is_empty() {
+                program::run(
+                    "dynamic_row_safe.lang",
+                    &case.replace("neighbor = 31;", "a = 31;"),
+                );
+            }
+            reject(
+                &case.replace("neighbor = 31;", "b = 31;"),
+                CapabilityCode::ConflictingBorrow,
+            );
+            if !start.is_empty() {
                 reject(
-                    &case.replace("neighbor = 31;", &format!("{writer} = 31;")),
+                    &case.replace("neighbor = 31;", "a = 31;"),
                     CapabilityCode::ConflictingBorrow,
                 );
             }

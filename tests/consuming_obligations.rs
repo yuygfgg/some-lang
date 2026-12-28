@@ -147,6 +147,38 @@ fn main() -> void {
 }
 
 #[test]
+fn only_the_empty_edge_discharges_the_remaining_array() {
+    let source = r#"
+struct Job { worker: Task<i64>; }
+fn drain(@jobs: Array<Job>) -> void {
+    if (len(&jobs[..]) == 0) { return; }
+    while (len(&jobs[..]) != 0) {
+        let last = len(&jobs[..]) - 1;
+        let job = remove(&mut jobs, last);
+        let _ = join(move job.worker);
+    }
+}
+fn main() -> void {
+    drain([Job { worker: spawn(|| 1) }, Job { worker: spawn(|| 2) }]);
+    drain([]);
+}
+"#;
+    program::run("drain.lang", source);
+    for invalid in [
+        source.replace("jobs[..]) == 0", "jobs[..0]) == 0"),
+        source.replace("== 0", "!= 0"),
+        source.replace("let _ = join(move job.worker);", ""),
+        source.replace("join(move job.worker);", "join(move job.worker); break;"),
+        source.replace(
+            "return;",
+            "push(&mut jobs, Job { worker: spawn(|| 3) }); return;",
+        ),
+    ] {
+        reject(&invalid, CapabilityCode::UnjoinedTask);
+    }
+}
+
+#[test]
 fn a_single_remove_does_not_consume_the_opaque_remainder() {
     let source = r#"
 fn take(@a: Array<Task<i64>>) -> i64 {

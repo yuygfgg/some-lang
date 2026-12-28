@@ -129,6 +129,26 @@ fn callback_cleanup_follows_the_specific_destructor_and_owned_fields() {
 }
 
 #[test]
+fn generic_callbacks_use_instantiated_local_types_for_cleanup() {
+    let source = r#"
+        extern "C" fn visit(f: fn(i64) -> i64) -> i64 no_park model { f(1) }
+        struct Guard {}
+        drop(g: &mut Guard) { let _ = join(spawn(|| 1)); }
+        fn apply<T>(x: T, f: fn(T) -> T) -> T { f(move x) }
+        fn fast(x: i64) -> i64 { x + 1 }
+        fn slow(x: i64) -> i64 { join(spawn(|| x + 1)) }
+        fn main() -> void {
+            let guard = Guard {};
+            let n = unsafe { visit(|x: i64| apply(x, fast)) };
+            let _ = apply(n, slow);
+        }
+    "#;
+    assert_eq!(callback_effects(source), BTreeSet::from([false]));
+    let parking = source.replace("apply(x, fast)", "apply(x, slow)");
+    assert_eq!(callback_effects(&parking), BTreeSet::from([true]));
+}
+
+#[test]
 fn a_destructor_can_park_after_c_returns_from_its_callback() {
     let source = r#"
         extern "C" fn visit(f: fn(i64) -> i64, n: i64) -> i64 no_park model { f(n) }

@@ -401,6 +401,7 @@ fn full_runtime_roots() {
         "programs/boundaries.lang",
         "programs/runtime_callables.lang",
         "programs/runtime_cells.lang",
+        "programs/capture_loans.lang",
         "programs/runtime_extensions.lang",
         "programs/runtime_layouts.lang",
     ] {

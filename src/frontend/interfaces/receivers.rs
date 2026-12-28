@@ -127,6 +127,18 @@ impl Elaborator {
             self.functions.values(),
             &self.registry,
         )?;
+        if actual.is_some() && selected.is_none() && member.is_none() {
+            if let FieldName::Named { name, span } = &field.field {
+                return Err(Diagnostic::new(
+                    DiagnosticCode::Type(TypeCode::UnknownName),
+                    format!("no field or visible selector named `{name}`"),
+                    *span,
+                )
+                .with_note(format!(
+                    "import the selector's module without an alias or qualify the call as `.alias::{name}(...)`"
+                )));
+            }
+        }
         Ok((selected, member))
     }
 

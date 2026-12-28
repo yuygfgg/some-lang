@@ -386,7 +386,9 @@ impl Machine<'_> {
                 }
                 TerminatorKind::Return | TerminatorKind::CompleteGenerator => {
                     let activation = &self.activations[index];
-                    let cells: Vec<_> = activation
+                    // The hidden parameter can still borrow the task's captures.
+                    // Order its release with the environment it borrows.
+                    let locals: Vec<_> = activation
                         .locals
                         .iter()
                         .copied()
@@ -394,13 +396,32 @@ impl Machine<'_> {
                         .filter(|(i, _)| *i != body.return_local.index())
                         .map(|(_, cell)| cell)
                         .collect();
-                    if cells.iter().any(|cell| self.contains_user_cleanup(*cell)) {
+                    let environment = self.tasks.returned_environment(activation.id);
+                    let cells: Vec<_> = if let Some(environment) = environment {
+                        let locals_have_cleanup =
+                            locals.iter().any(|&cell| self.contains_user_cleanup(cell));
+                        let mut cells = if locals_have_cleanup {
+                            let mut cells = Vec::with_capacity(locals.len() + 1);
+                            cells.push(environment);
+                            cells.extend(locals);
+                            cells
+                        } else {
+                            let mut cells = locals;
+                            cells.push(environment);
+                            cells
+                        };
+                        // Match the task return cleanup priority: the
+                        // environment precedes user-cleanup locals only when
+                        // no local destructor runs first.
+                        cells.reverse();
+                        cells
+                    } else {
+                        locals
+                    };
+                    if cells.iter().any(|&cell| self.contains_user_cleanup(cell)) {
                         for cell in self.ordered_children(&cells)? {
                             roots.push(Root::new(cell, CleanupReason::Return));
                         }
-                    }
-                    if let Some(environment) = self.tasks.returned_environment(activation.id) {
-                        roots.push(Root::new(environment, CleanupReason::Return));
                     }
                     if let Some(continuation) = activation.return_to {
                         let caller = &self.activations[index - 1];

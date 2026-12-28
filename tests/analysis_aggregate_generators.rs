@@ -25,6 +25,29 @@ fn rejects(name: &str, source: &str) {
 }
 
 #[test]
+fn a_second_constructor_does_not_import_the_first_frames_view_local() {
+    let source = r#"
+import /unwrap;
+gen boxes(data: &[i64]) -> Box<i64> {
+    for (x in data) { yield boxed(*x); }
+}
+fn main() -> void {
+    let @input = [4, 5, 6];
+    let @first = boxes(&input[..]);
+    if (unbox(first.next().unwrap()) != 4) { abort(); }
+    let @second = boxes(&input[1..]);
+    if (unbox(second.next().unwrap()) != 5) { abort(); }
+    if (unbox(first.next().unwrap()) != 5) { abort(); }
+}
+"#;
+    accepts_and_runs("sibling_views.lang", source);
+    rejects(
+        "live_frame.lang",
+        &source.replace("let @second", "push(&mut input, 7); let @second"),
+    );
+}
+
+#[test]
 fn field_and_aggregate_moves_respect_live_loans() {
     rejects(
         "audit2_move_borrowed_field.lang",
@@ -168,6 +191,128 @@ fn generator_frames_keep_loans_and_instance_identity() {
              drop b;\n\
              drop h;\n\
              drop g;\n\
+         }\n",
+    );
+}
+
+#[test]
+fn either_yielded_reborrow_keeps_the_resume_receiver_live() {
+    let source = r#"
+        import /unwrap;
+        gen pair(a: &mut i64, b: &mut i64) -> (&mut i64, &mut i64) {
+            yield (&mut *a, &mut *b);
+            *a += 1;
+            *b += 1;
+        }
+        fn main() -> void {
+            let @a = 1;
+            let @b = 2;
+            let @it = pair(&mut a, &mut b);
+            let (x, y) = it.next().unwrap();
+            drop x;
+            drop y;
+            let _ = it.next();
+        }
+    "#;
+    accepts_and_runs("yielded_pair_release.lang", source);
+    for item in ["x", "y"] {
+        for action in ["drop it;", "let _ = it.next();"] {
+            let early = source
+                .replace(&format!("drop {item};"), "")
+                .replace("let _ = it.next();", &format!("{action} drop {item};"));
+            let errors = program::capability_rejection("yielded_pair_live.lang", &early);
+            assert_eq!(errors[0].code.code(), "C012", "{errors:?}");
+        }
+    }
+    accepts_and_runs(
+        "yielded_pair_shared_sibling.lang",
+        r#"
+            import /unwrap;
+            gen pair(a: &i64) -> (&i64, &i64) { let b = 2; yield (a, &b); }
+            fn main() -> void {
+                let a = 1;
+                let @it = pair(&a);
+                let (x, y) = it.next().unwrap();
+                drop y;
+                drop it;
+                if (*x != 1) { abort(); }
+            }
+        "#,
+    );
+}
+
+#[test]
+fn shared_copies_and_reborrows_retain_an_exclusive_generator_input() {
+    for alias in ["p", "&*p", "again(p)"] {
+        let source = format!(
+            "import /unwrap;
+             fn again(p: &i64) -> &i64 {{ &*p }}
+             gen view(a: &mut i64) -> &i64 {{ yield &*a; *a += 1; }}
+             fn main() -> void {{
+                 let @a = 2;
+                 let @it = view(&mut a);
+                 let p = it.next().unwrap();
+                 let q = {alias};
+                 let _ = it.next();
+                 drop q;
+             }}"
+        );
+        let errors = program::capability_rejection("yielded_alias.lang", &source);
+        assert_eq!(errors[0].code.code(), "C012", "{errors:?}");
+        accepts_and_runs(
+            "released_alias.lang",
+            &source
+                .replace("drop q;", "")
+                .replace("let _ = it.next();", "drop q; let _ = it.next();"),
+        );
+    }
+}
+
+#[test]
+fn compound_generator_yields_keep_each_external_loan() {
+    rejects(
+        "audit2_yielded_tuple_drop_borrowed_array.lang",
+        "import /unwrap;\n\
+         gen pair(a: &[u8], b: &[u8]) -> (&[u8], &[u8]) { yield (b, a); }\n\
+         fn main() -> void {\n\
+             let @a: Array<u8> = [1, 2];\n\
+             let @b: Array<u8> = [3, 4];\n\
+             let @it = pair(&a[..], &b[..]);\n\
+             let (x, y) = it.next().unwrap();\n\
+             drop it;\n\
+             drop y;\n\
+             drop b;\n\
+             if (len(x) != 2) { abort(); }\n\
+         }\n",
+    );
+    rejects(
+        "audit2_yielded_record_drop_borrowed_array.lang",
+        "import /unwrap;\n\
+         struct Pair { x: &[u8]; y: &[u8]; }\n\
+         gen pair(a: &[u8], b: &[u8]) -> Pair { yield Pair { x: b, y: a }; }\n\
+         fn main() -> void {\n\
+             let @a: Array<u8> = [1, 2];\n\
+             let @b: Array<u8> = [3, 4];\n\
+             let @it = pair(&a[..], &b[..]);\n\
+             let p = it.next().unwrap();\n\
+             drop it;\n\
+             drop b;\n\
+             if (len(p.x) != 2) { abort(); }\n\
+         }\n",
+    );
+    accepts_and_runs(
+        "audit2_yielded_tuple_releases_dropped_reference.lang",
+        "import /unwrap;\n\
+         gen pair(a: &[u8], b: &[u8]) -> (&[u8], &[u8]) { yield (b, a); }\n\
+         fn main() -> void {\n\
+             let @a: Array<u8> = [1, 2];\n\
+             let @b: Array<u8> = [3, 4];\n\
+             let @it = pair(&a[..], &b[..]);\n\
+             let (x, y) = it.next().unwrap();\n\
+             drop it;\n\
+             drop y;\n\
+             drop a;\n\
+             if (len(x) != 2) { abort(); }\n\
          }\n",
     );
 }

@@ -16,6 +16,35 @@ pub(super) fn selected(
             if tail.iter().all(|s| structural_step(s).is_some()))
 }
 
+/// A move or explicit drop through a descriptor must leave a vacancy
+/// that only the same exclusive grant can repair.
+pub(super) fn vacancy_grant(
+    shape: &ContextShape,
+    body: &TypedBody,
+    may: &MaySet,
+    must: &MustSet,
+    source: PlaceId,
+    root: SlotId,
+    holder: SlotId,
+) -> Option<LoanRoleId> {
+    let mut grants = holder_loans(shape, may, holder);
+    if grants.len() != 1 {
+        return None;
+    }
+    let grant = *grants.first()?;
+    include_parent_loans(may, &mut grants);
+    if !loans_targeting(may, root).is_subset(&grants)
+        || !reference_target_full(shape, must, root)
+        || subtree_has_hole_except(shape, must, may, root, |key| {
+            sibling(body, grant, source, key)
+        })
+        || !can_take_member(shape, may, must, root, Some(holder))
+    {
+        return None;
+    }
+    Some(grant)
+}
+
 /// Only the move rule can split resource holders from the array or
 /// prove that another pending move selected a disjoint field.
 pub(super) fn source(
@@ -59,6 +88,21 @@ pub(super) fn take_resources(
     let Some(prefix) = members::selected_path(shape, body, may, must, source, array) else {
         return false;
     };
+    // A move through a member grant inherits exclusions proved for
+    // every row. Otherwise a take from an all-None family can invent Some.
+    if shape.element_summaries(array).is_some() {
+        for (field, summary) in shape.projected_summary_pairs(destination, shape, array, &prefix) {
+            if must.contains(&MustFact::InactivePayload(summary)) {
+                must.insert(MustFact::InactivePayload(field));
+            }
+        }
+    } else if let Some(fields) = prefix
+        .iter()
+        .map(|step| step.field())
+        .collect::<Option<Vec<_>>>()
+    {
+        members::copy_indexed_exclusions(shape, must, array, destination, &fields);
+    }
     let mut found = false;
     let references = leaves(shape.reference_paths(array)).map(|path| (path, false));
     let callbacks = leaves(shape.callback_paths(array)).map(|path| (path, true));

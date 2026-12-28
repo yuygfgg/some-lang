@@ -199,12 +199,13 @@ pub(super) fn siblings(
         if !slot_is_in_subtree(shape, other, root) && !slot_is_in_subtree(shape, root, other) {
             continue;
         }
-        // A record can grant access to a slice of one array field. The
-        // record loan then covers the slice as well as the element.
-        if delegate
-            && slot_is_in_subtree(shape, root, other)
+        // A slice can itself be a reborrow. Its exclusive ancestors grant
+        // access to this view; only competing loans need a separation proof.
+        if slot_is_in_subtree(shape, root, other)
             && shape.loan_mode(loan) == Some(RefMode::Exclusive)
-            && parent.is_some_and(|p| unique_grants(may, p).any(|id| id == loan))
+            && parent.is_some_and(|p| {
+                unique_grants(may, p).any(|id| id == loan) && !loan_descends_from(may, loan, p)
+            })
         {
             continue;
         }

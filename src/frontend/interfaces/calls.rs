@@ -271,8 +271,21 @@ impl Elaborator {
             for (i, a) in c.args.iter_mut().enumerate() {
                 constructor.field(self, &mut a.expr, ps.get(i), s)?;
             }
+            if context.infer_return {
+                self.closure_returns.observe(&constructor, c.span);
+            }
             let result = constructor.finish(self, s, &mut c.callee, c.span)?;
             return Ok(result.or_else(|| expected.cloned()));
+        }
+        // Module binding folds a qualified function into one segment. Only an
+        // enum constructor can still have a qualifier at this point.
+        if path.as_ref().is_some_and(|p| p.segments.len() > 1) && !self.enums.contains_key(name) {
+            return Err(Diagnostic::new(
+                DiagnosticCode::Type(TypeCode::UnknownName),
+                format!("unknown module alias or enum `{name}`"),
+                site,
+            )
+            .with_note("for a module call, import the module under that alias in this file"));
         }
         let fun = if s.locals.contains_key(name) {
             None

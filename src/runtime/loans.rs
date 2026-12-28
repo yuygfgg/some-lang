@@ -65,6 +65,16 @@ impl ConcreteFootprint {
 pub(crate) struct LoanTarget {
     pub access: ConcreteFootprint,
     pub address_requirements: BTreeSet<CellId>,
+    pub shape: LoanShape,
+}
+
+/// A closure body accesses its captures independently. An ordinary receiver
+/// stays suspended as a whole, even if a child borrows just one field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoanShape {
+    Whole,
+    Sequence,
+    Captures,
 }
 
 /// One restoration obligation retained by a loan.
@@ -95,8 +105,7 @@ pub struct LoanInstance {
     pub holders: BTreeSet<ValueOccurrenceId>,
     /// Cells whose addresses this loan requires.
     pub address_requirements: BTreeSet<CellId>,
-    /// Access to sequence members can be delegated by disjoint ranges.
-    sequence: bool,
+    shape: LoanShape,
     /// Allocation lifetimes this loan requires.
     pub lifetime_requirements: Arc<BTreeSet<AllocationId>>,
     /// Parent obligations restored when this loan ends.
@@ -171,6 +180,7 @@ impl LoanStore {
         let target = LoanTarget {
             address_requirements: target.cells().clone(),
             access: target,
+            shape: LoanShape::Whole,
         };
         self.create_for_target(origin, mode, target, parents, holder, restoration)
     }
@@ -197,7 +207,7 @@ impl LoanStore {
                 site: None,
                 mode,
                 address_requirements: target.address_requirements,
-                sequence: false,
+                shape: target.shape,
                 lifetime_requirements: Arc::default(),
                 target: target.access,
                 parents,
@@ -309,10 +319,6 @@ impl LoanStore {
         self.loans.values().any(|loan| loan.parents.contains(&id))
     }
 
-    pub(crate) fn mark_sequence(&mut self, id: LoanInstanceId) {
-        self.loans.get_mut(&id).expect("new sequence loan").sequence = true;
-    }
-
     /// Loans whose target footprint intersects the supplied cells.
     pub fn loans_intersecting<'a>(
         &'a self,
@@ -398,13 +404,13 @@ impl LoanStore {
             }
             if authority.contains(&loan.id) {
                 // A shared delegation suspends writes, but both the parent
-                // and child can still read. For a sequence, suspension covers
-                // the delegated members, including any vacant addresses.
+                // and child can still read. For sequences and captures, only
+                // the delegated members and their addresses are suspended.
                 if loan.mode == RefMode::Exclusive
                     && self.loans.values().any(|child| {
                         child.parents.contains(&loan.id)
                             && (write || child.mode == RefMode::Exclusive)
-                            && (!loan.sequence
+                            && (loan.shape == LoanShape::Whole
                                 || child.target.intersects(target)
                                 || !child.address_requirements.is_disjoint(target))
                     })
@@ -615,7 +621,7 @@ impl LoanStore {
             // one parent's delegation to include another parent's cells.
             // A sequence can delegate an empty range. Its surviving child
             // pins the source address directly and needs no element access.
-            if (loan.sequence || !delegated.is_empty())
+            if (loan.shape == LoanShape::Sequence || !delegated.is_empty())
                 && loan.target.cells().is_superset(&delegated)
             {
                 loan.address_requirements
@@ -638,7 +644,8 @@ impl LoanStore {
             // An empty sequence has only address obligations.
             // A consumed parent can pass all of these obligations to its children.
             if loan.target.is_empty()
-                && (!loan.sequence || (loan.is_live() && loan.address_requirements.is_empty()))
+                && (loan.shape != LoanShape::Sequence
+                    || (loan.is_live() && loan.address_requirements.is_empty()))
             {
                 return Err(ResourceError::new(
                     ResourceErrorKind::PermissionInvariant,

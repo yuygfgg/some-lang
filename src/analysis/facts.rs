@@ -731,6 +731,13 @@ pub enum MustFact {
     /// Every path enrolled a child at this site in the given task group.
     /// Different implementations of the same site remain alternatives.
     Enrolled(SlotId, crate::ids::BodyId, crate::ids::ProgramPoint),
+    /// This particular child summary is present on every path to the drain.
+    EnrolledChild(
+        SlotId,
+        crate::ids::BodyId,
+        crate::ids::ProgramPoint,
+        crate::ids::ContextId,
+    ),
     /// No possible member selects the variant that owns this payload.
     /// A selected value can retain this proof after it leaves its array.
     InactivePayload(SlotId),
@@ -868,6 +875,9 @@ impl fmt::Display for MustFact {
             MustFact::InactivePayload(slot) => write!(f, "InactivePayload({slot})"),
             MustFact::Enrolled(slot, body, point) => {
                 write!(f, "Enrolled({slot}, {body}, {point:?})")
+            }
+            MustFact::EnrolledChild(slot, body, point, child) => {
+                write!(f, "EnrolledChild({slot}, {body}, {point:?}, {child})")
             }
             MustFact::BoolValue(slot, value) => write!(f, "BoolValue({slot}, {value})"),
             MustFact::Vacant(slot) => write!(f, "Vacant({slot})"),

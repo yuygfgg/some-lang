@@ -38,7 +38,7 @@ use super::error::{
     ResourceErrorKind, RuntimeError, RuntimeErrorKind, UnsupportedFeature,
 };
 use super::loans::{
-    ConcreteFootprint, Controller, LoanOutput, LoanStore, LoanTarget, PermissionStore,
+    ConcreteFootprint, Controller, LoanOutput, LoanShape, LoanStore, LoanTarget, PermissionStore,
     RestorationObligation,
 };
 use super::matrix::{
@@ -2550,9 +2550,13 @@ impl<'a> Machine<'a> {
         if mode == RefMode::Exclusive {
             source.require_writable()?;
         }
-        let (region, address_requirements) = if let Some(sequence) = &source.sequence {
+        let (region, address_requirements, shape) = if let Some(sequence) = &source.sequence {
             let (target, addresses) = self.slice_footprints(&sequence.cells, sequence.handle_cell);
-            (self.storage.region_for_cells(target), addresses)
+            (
+                self.storage.region_for_cells(target),
+                addresses,
+                LoanShape::Sequence,
+            )
         } else {
             for cell in &source.footprint {
                 self.storage.value(*cell).map_err(|_| {
@@ -2562,9 +2566,19 @@ impl<'a> Machine<'a> {
                     ))
                 })?;
             }
+            let shape = match self.storage.value(source.cell)? {
+                RuntimeValue::Array(_)
+                | RuntimeValue::Aggregate(AggregateValue {
+                    shape: AggregateShape::InlineArray { .. },
+                    ..
+                }) => LoanShape::Sequence,
+                RuntimeValue::Closure { .. } => LoanShape::Captures,
+                _ => LoanShape::Whole,
+            };
             (
                 self.storage.borrow_region(source.cell),
                 source.footprint.clone(),
+                shape,
             )
         };
         let target_cells = region.cells;
@@ -2574,6 +2588,7 @@ impl<'a> Machine<'a> {
         let target = LoanTarget {
             access: ConcreteFootprint::shared(target_cells.clone()),
             address_requirements,
+            shape,
         };
         let origin = loan_origin(self.current_point());
         let restoration = source
@@ -2593,15 +2608,6 @@ impl<'a> Machine<'a> {
             restoration,
         )?;
         self.record_loan_site(loan, LoanOutput::Borrow);
-        if source.sequence.is_some()
-            || matches!(self.storage.value(source.cell), Ok(RuntimeValue::Array(_)))
-            || matches!(
-                self.types.get(source.ty),
-                Some(TypeKind::InlineArray { .. })
-            )
-        {
-            self.loans.mark_sequence(loan);
-        }
         let mut lifetimes = region.allocations;
         if !lifetimes.contains(&target_allocation) {
             Arc::make_mut(&mut lifetimes).insert(target_allocation);
@@ -5651,6 +5657,7 @@ impl<'a> Machine<'a> {
             let target = LoanTarget {
                 access: ConcreteFootprint::from_cells(target_cells.iter().copied()),
                 address_requirements,
+                shape: LoanShape::Sequence,
             };
             let loan = self.loans.create_for_target(
                 loan_origin(self.current_point()),
@@ -5660,7 +5667,6 @@ impl<'a> Machine<'a> {
                 holder,
                 Vec::new(),
             )?;
-            self.loans.mark_sequence(loan);
             let mut lifetimes = BTreeSet::new();
             for cell in &target_cells {
                 if let Some(entry) = self.storage.cell(*cell) {

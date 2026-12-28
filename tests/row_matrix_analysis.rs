@@ -9,6 +9,7 @@
 pub mod program;
 
 use program::{capability_rejection as check_rejected, checked as check_ok};
+use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
 
 const MATRIX_HEADER: &str = "fn main() -> void {\n";
 
@@ -42,6 +43,7 @@ fn split_take_append_and_recombine_are_accepted() {
                      Option::Some(row) => {{ append_rows(&mut left, move row); }},\n\
                      Option::None => {{}},\n\
                  }}\n\
+                 *element_mut(&mut rest, 0, 0) *= 2;\n\
                  let @whole = recombine_rows(move left, move rest);\n\
                  drop whole;\n\
                  drop m;\n\
@@ -89,6 +91,271 @@ fn two_same_group_exclusive_element_loans_are_rejected() {
                  drop m;\n\
              }}\n"
         ),
+    );
+}
+
+#[test]
+fn a_live_cell_suspends_the_borrowed_group() {
+    for (name, row, column) in [("same", 0, 0), ("column", 0, 1), ("row", 1, 0)] {
+        let source = format!(
+            "fn edit(v: &mut RowView<i64>) -> void {{
+                 let a = element_mut(&mut *v, 0, 0);
+                 let b = element_mut(&mut *v, {row}, {column});
+                 *a += *b;
+             }}
+             fn main() -> void {{
+                 let @m = matrix_from_values(2, 2, [1, 2, 3, 4]);
+                 let @rows = matrix_rows(&mut m);
+                 edit(&mut rows);
+             }}"
+        );
+        let diagnostics = check_rejected(&format!("row_matrix_{name}.lang"), &source);
+        assert!(diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::Capability(CapabilityCode::ConflictingBorrow)));
+    }
+}
+
+#[test]
+fn every_live_group_suspends_the_borrowed_matrix() {
+    for (name, make_view) in [
+        ("direct", "let v = matrix_rows(&mut *p);"),
+        (
+            "nested",
+            "let v = { let q = &mut *p; matrix_rows(&mut *q) };",
+        ),
+        (
+            "split",
+            "let (left, v) = split_rows(matrix_rows(&mut *p), 1); drop left;",
+        ),
+        (
+            "append",
+            "let (@v, right) = split_rows(matrix_rows(&mut *p), 1);
+                    append_rows(&mut v, move right);",
+        ),
+        (
+            "take",
+            "let @rows = matrix_rows(&mut *p);
+                  let v = match (take_row(&mut rows)) {
+                      Option::Some(row) => move row,
+                      Option::None => abort(),
+                  };
+                  drop rows;",
+        ),
+    ] {
+        let source = format!(
+            "fn main() -> void {{
+                 let @m = matrix_from_values(2, 1, [1, 2]);
+                 let p = &mut m;
+                 {make_view}
+                 let again = matrix_rows(&mut *p);
+                 let _ = row_count(&v) + row_count(&again);
+             }}"
+        );
+        let diagnostics = check_rejected(&format!("matrix_grant_{name}.lang"), &source);
+        assert!(diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::Capability(CapabilityCode::ConflictingBorrow)));
+    }
+}
+
+#[test]
+fn separate_groups_and_sequential_reborrows_run() {
+    program::run(
+        "matrix_grant_release.lang",
+        "fn main() -> void {
+             let @m = matrix_from_values(2, 1, [1, 2]);
+             let p = &mut m;
+             {
+                 let (@left, @right) = split_rows(matrix_rows(&mut *p), 1);
+                 let v = &mut left;
+                 let a = element_mut(&mut *v, 0, 0);
+                 let b = element_mut(&mut right, 0, 0);
+                 *a += *b;
+                 *element_mut(&mut *v, 0, 0) += 1;
+             }
+             let @whole = matrix_rows(&mut *p);
+             if (*element_mut(&mut whole, 0, 0) != 4) { abort(); }
+         }",
+    );
+}
+
+#[test]
+fn extracted_rows_keep_their_source_across_helpers_and_cell_updates() {
+    let source = "fn first(rest: &mut RowView<i64>) -> RowView<i64> {
+                      match (take_row(move rest)) {
+                          Option::Some(view) => move view,
+                          Option::None => abort(),
+                      }
+                  }
+                  fn compact(v: RowView<i64>) -> RowView<i64> {
+                      let layout = RowLayout { first: 0, count: 1, step: 1 };
+                      match (try_row_layout(move v, layout)) {
+                          Result::Ok(view) => move view,
+                          Result::Err(_) => abort(),
+                      }
+                  }
+                  fn main() -> void {
+                      let @m = matrix_from_values(2, 1, [2, 3]);
+                      let (@head, @rest) = split_rows(matrix_rows(&mut m), 0);
+                      let row = first(&mut rest);
+                      append_rows(&mut head, move row);
+                      *element_mut(&mut rest, 0, 0) *= 2;
+                      let @whole = recombine_rows(compact(move head), move rest);
+                      if (*element_mut(&mut whole, 1, 0) != 6) { abort(); }
+                  }";
+    program::run("matrix_transfer_row.lang", source);
+    let invalid = source.replace(
+        "let row = first(&mut rest);",
+        "let @other = matrix_from_values(2, 1, [4, 5]);
+         let @rows = matrix_rows(&mut other);
+         let row = first(&mut rows);",
+    );
+    check_rejected("matrix_transfer_other_source.lang", &invalid);
+}
+
+#[test]
+fn splitting_after_a_take_cannot_hide_a_discarded_group() {
+    for matrix in [
+        "matrix_from_values(3, 1, [1, 2, 3])",
+        "matrix_from_values(3, 0, [])",
+    ] {
+        for (kept, discarded) in [("row", "rest"), ("rest", "row")] {
+            let source = format!(
+                "import /unwrap;
+                 fn main() -> void {{
+                     let @m: Matrix<i64> = {matrix};
+                     let @rest = matrix_rows(&mut m);
+                     let row = take_row(&mut rest).unwrap();
+                     let (a, b) = split_rows(move {kept}, 0);
+                     drop {discarded};
+                     let all = recombine_rows(move a, move b);
+                     drop all;
+                 }}"
+            );
+            let discard = format!("drop {discarded};");
+            for code in [
+                source.replace(&discard, ""),
+                source.replace(&discard, &format!("let r = move {discarded}; drop r;")),
+                source,
+            ] {
+                let diagnostics = check_rejected("matrix_split_discard.lang", &code);
+                assert_eq!(diagnostics[0].code.code(), "C013", "{diagnostics:?}");
+            }
+        }
+    }
+    program::run(
+        "matrix_new_partition.lang",
+        "import /unwrap;
+         fn main() -> void {
+             let @m = matrix_from_values(3, 1, [1, 2, 3]);
+             {
+                 let @rest = matrix_rows(&mut m);
+                 let row = take_row(&mut rest).unwrap();
+                 drop row;
+                 drop rest;
+             }
+             let (a, b) = split_rows(matrix_rows(&mut m), 1);
+             let all = recombine_rows(move a, move b);
+             if (row_count(&all) != 3) { abort(); }
+         }",
+    );
+}
+
+#[test]
+fn matrix_reference_cells_retain_their_lenders_after_view_cleanup() {
+    let source = r#"
+        fn main() -> void {
+            let @a = 1;
+            let @b = 2;
+            let @m = matrix_from_values(1, 1, [&a]);
+            {
+                let @rows = matrix_rows(&mut m);
+                let cell = element_mut(&mut rows, 0, 0);
+                let old = move *cell;
+                *cell = &b;
+                if (*old != 1) { abort(); }
+            }
+            drop m;
+            b = 3;
+        }
+    "#;
+    program::run("reference_cell.lang", source);
+    let nested = source
+        .replace("[&a]", "[Option::Some(&a)]")
+        .replace("*cell = &b;", "*cell = Option::Some(&b);")
+        .replace("if (*old != 1) { abort(); }", "drop old;");
+    program::run("reference_payload.lang", &nested);
+    check_rejected(
+        "reference_payload_lender.lang",
+        &nested
+            .replace("drop m;", "")
+            .replace("b = 3;", "b = 3; drop m;"),
+    );
+    for write in ["let old = move *cell;", "drop *cell;", ""] {
+        let case = source
+            .replace("let old = move *cell;", write)
+            .replace("if (*old != 1) { abort(); }", "");
+        check_rejected(
+            "reference_cell_lender.lang",
+            &case
+                .replace("drop m;", "")
+                .replace("b = 3;", "b = 3; drop m;"),
+        );
+        if !write.is_empty() {
+            check_rejected(
+                "vacant_reference_cell.lang",
+                &case.replace("*cell = &b;", ""),
+            );
+        }
+    }
+}
+
+#[test]
+fn replacing_a_cell_keeps_the_view_loan_with_the_group() {
+    let source = "import /mem as mem;
+                  fn main() -> void {
+                      let @m = matrix_from_values(1, 1, [Option::Some(boxed(3))]);
+                      let old = {
+                          let @rows = matrix_rows(&mut m);
+                          let slot = element_mut(&mut rows, 0, 0);
+                          match (&*slot) {
+                              Option::Some(p) => { if (**p != 3) { abort(); } },
+                              Option::None => abort(),
+                          }
+                          mem::take(move slot)
+                      };
+                      let @all = matrix_rows(&mut m);
+                      match (&*element_mut(&mut all, 0, 0)) {
+                          Option::Some(_) => abort(),
+                          Option::None => {},
+                      }
+                      drop old;
+                  }";
+    program::run("matrix_replace_cell.lang", source);
+    // Only the shared payload survives the last use of the cell reference.
+    let invalid = source
+        .replace("mem::take(move slot)", "Option::Some(boxed(0))")
+        .replace(
+            "if (**p != 3)",
+            "let again = element_mut(&mut rows, 0, 0); drop again; if (**p != 3)",
+        );
+    let diagnostics = check_rejected("matrix_live_payload.lang", &invalid);
+    assert!(diagnostics
+        .iter()
+        .any(|d| d.code == DiagnosticCode::Capability(CapabilityCode::ConflictingBorrow)));
+    check_rejected(
+        "matrix_vacant_cell.lang",
+        &source.replace("mem::take(move slot)", "move *slot"),
+    );
+    let explicit = source.replace(
+        "mem::take(move slot)",
+        "drop *slot; *slot = Option::None; Option::Some(boxed(3))",
+    );
+    program::run("matrix_restore_drop.lang", &explicit);
+    check_rejected(
+        "matrix_unrestored_drop.lang",
+        &explicit.replace("*slot = Option::None;", ""),
     );
 }
 

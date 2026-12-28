@@ -138,6 +138,24 @@ fn assert_checked_schedules(source: &str) {
 }
 
 #[test]
+fn a_worker_can_borrow_one_capture_and_move_another_in_the_same_call() {
+    assert_checked_schedules(
+        r#"
+        fn add(x: &mut i64, value: Box<i64>) -> i64 {
+            *x += unbox(move value);
+            *x
+        }
+        fn main() -> void {
+            let task = spawn(|| with (x = 5, value = boxed(7)) {
+                add(&mut x, move value)
+            });
+            if (join(move task) != 12) { abort(); }
+        }
+    "#,
+    );
+}
+
+#[test]
 fn each_worker_keeps_its_slice_and_join_preserves_independent_writes() {
     let source = r#"
         fn main() -> void {

@@ -149,21 +149,22 @@ impl ProgramSolver<'_> {
         owns_environment: bool,
     ) -> Option<BTreeSet<BodyId>> {
         let candidates = std::cell::OnceCell::new();
-        let mut pending: Vec<_> = shape
-            .place_value_types()
-            .iter()
-            .map(|(&place, &ty)| {
-                (
-                    ty,
-                    body.place(place)
-                        .and_then(|p| shape.slot_for_place(place, p)),
-                )
-            })
-            .collect();
-        pending.extend(
-            body.iter_locals()
-                .map(|(id, local)| (local.ty, shape.direct_local_slot(id))),
-        );
+        // Direct places carry the instantiated type. Check the declaration
+        // only for locals without a direct place, where it can still be generic.
+        let mut direct = BTreeMap::new();
+        let mut pending = Vec::new();
+        for (&id, &ty) in shape.place_value_types() {
+            let place = body.place(id)?;
+            if place.is_direct() {
+                direct.insert(place.base, ty);
+            } else {
+                pending.push((ty, shape.slot_for_place(id, place)));
+            }
+        }
+        for (id, local) in body.iter_locals() {
+            let ty = direct.get(&id).copied().unwrap_or(local.ty);
+            pending.push((ty, shape.direct_local_slot(id)));
+        }
         // A child destroys the captures that its body never accessed. A
         // borrowed call leaves the same environment with its caller.
         if owns_environment && self.definitions.closure_capture_count(body.id).is_some() {

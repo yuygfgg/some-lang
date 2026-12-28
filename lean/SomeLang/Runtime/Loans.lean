@@ -84,7 +84,8 @@ def checkAccess (id : Nat) (write : Bool) (auth : List Nat := []) : Eval Unit :=
     if auth.contains g.id then
       if g.mode == .exclusive && loans.any (fun c =>
           c.parents.contains g.id && (write || c.mode == .exclusive) &&
-          (!g.sequence || intersects cells c.target || intersects cells c.addresses)) then
+          (!(g.sequence || g.captures) ||
+            intersects cells c.target || intersects cells c.addresses)) then
         throw .suspendedAuthority
       if write && g.mode == .shared then throw .sharedConflict
     else if !allowed.contains g.id then
@@ -172,8 +173,12 @@ def borrow (src : Location) (mode : RefMode) : Eval Reference := do
     | .array _ | .buffer _ => true
     | .aggregate layout => layouts[layout]?.any (fun t => t matches .inlineArray ..)
     | _ => false
+  let captures := src.sequence.isNone && match c.ty with
+    | .aggregate layout => layouts[layout]?.any (fun l => l matches .callable ..)
+    | _ => false
   let grant : Grant := {
-    id, mode, target, addresses := pins, parents := src.authority, holders := [holder], sequence }
+    id, mode, target, addresses := pins, parents := src.authority, holders := [holder],
+    sequence, captures }
   modify fun s => { s with loans := grant :: s.loans, nextLoan := id + 1 }
   return {
     cell := src.cell

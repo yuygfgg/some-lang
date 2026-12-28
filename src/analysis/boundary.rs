@@ -13,8 +13,8 @@ use std::fmt;
 
 use crate::analysis::context::ExitLabel;
 use crate::analysis::facts::{
-    CapturedResource, DependencyTarget, FamilyMemberKey, GroupMask, GroupRoleId, InitAlternative,
-    MayFact, MustFact,
+    CapturedResource, CompletionObligation, DependencyTarget, FamilyMemberKey, GroupMask,
+    GroupRoleId, InitAlternative, MayFact, MustFact,
 };
 use crate::analysis::prepare::PreparedBodyShape;
 use crate::analysis::query::{
@@ -563,6 +563,7 @@ fn must_roles(fact: &MustFact) -> impl Iterator<Item = Role> {
         | MustFact::EmptyArraysAt(slot, _)
         | MustFact::InactivePayload(slot)
         | MustFact::Enrolled(slot, _, _)
+        | MustFact::EnrolledChild(slot, ..)
         | MustFact::BoolValue(slot, _)
         | MustFact::Vacant(slot)
         | MustFact::VacantPayload(slot, _)
@@ -931,6 +932,13 @@ impl ValueMap {
     ) -> Component {
         let mut may = BTreeSet::new();
         for fact in component.may {
+            if let MayFact::Depends(slot, restriction) = fact {
+                if self.erased_member(shape, slot).is_some_and(|(root, _)| {
+                    super::thread::covered_restriction(shape, slot, root, restriction)
+                }) {
+                    continue;
+                }
+            }
             // summarize_unmapped_fields attaches the complete member's
             // public thread restrictions to the receiving array. Its
             // private representation can have stricter requirements.
@@ -1141,6 +1149,9 @@ impl ValueMap {
             MustFact::Enrolled(slot, body, site) => {
                 MustFact::Enrolled(rename_slot(slot), body, site)
             }
+            MustFact::EnrolledChild(slot, body, site, child) => {
+                MustFact::EnrolledChild(rename_slot(slot), body, site, child)
+            }
             MustFact::BoolValue(slot, value) => MustFact::BoolValue(rename_slot(slot), value),
             MustFact::Vacant(slot) => MustFact::vacant(rename_slot(slot)),
             MustFact::VacantPayload(slot, ty) => MustFact::VacantPayload(rename_slot(slot), ty),
@@ -1175,25 +1186,26 @@ fn remove_roles(state: &mut AbstractState, remove: impl Fn(Role) -> bool) {
     }
 }
 
-/// Follow an ended loan up to the nearest surviving ancestor loan.
-///
-/// A reborrow argument forms a child loan of the caller's reference loan. The
-/// callee can return a fresh descendant of that argument loan; when the
-/// argument loan ends with the call, the returned descendant must remain a
-/// child of the caller's surviving parent so parent access stays suspended.
-fn surviving_loan_ancestor(
+/// A returned child must suspend every possible surviving lender, even
+/// when the argument came from different reborrows on incoming paths.
+fn surviving_loan_ancestors(
     loan: LoanRoleId,
-    ended_parent: &BTreeMap<LoanRoleId, LoanRoleId>,
-) -> LoanRoleId {
-    let mut current = loan;
+    ended_parents: &BTreeMap<LoanRoleId, BTreeSet<LoanRoleId>>,
+) -> BTreeSet<LoanRoleId> {
+    let mut pending = vec![loan];
     let mut seen = BTreeSet::new();
-    while let Some(parent) = ended_parent.get(&current).copied() {
+    let mut surviving = BTreeSet::new();
+    while let Some(current) = pending.pop() {
         if !seen.insert(current) {
-            break;
+            continue;
         }
-        current = parent;
+        if let Some(parents) = ended_parents.get(&current) {
+            pending.extend(parents);
+        } else {
+            surviving.insert(current);
+        }
     }
-    current
+    surviving
 }
 
 /// Remove local facts from a returned value. Retain the parent of a
@@ -1202,7 +1214,7 @@ fn filter_component(
     component: Component,
     mapping: &CallMapping,
     return_loans: &BTreeSet<LoanRoleId>,
-    ended_parent: &BTreeMap<LoanRoleId, LoanRoleId>,
+    ended_parents: &BTreeMap<LoanRoleId, BTreeSet<LoanRoleId>>,
     preserve: &Roles,
 ) -> Component {
     let removed = |role| {
@@ -1221,17 +1233,23 @@ fn filter_component(
         .difference(return_loans)
         .copied()
         .collect();
-    let may = component
-        .may
-        .into_iter()
-        .map(|fact| match fact {
-            MayFact::Parent(child, parent) => {
-                MayFact::Parent(child, surviving_loan_ancestor(parent, ended_parent))
+    let mut may = BTreeSet::new();
+    for fact in component.may {
+        if let MayFact::Parent(child, parent) = fact {
+            if ended_parents.contains_key(&parent) {
+                for ancestor in surviving_loan_ancestors(parent, ended_parents) {
+                    let link = MayFact::parent(child, ancestor);
+                    if child != ancestor && !fact_mentions_loans(&link, &local_loans) {
+                        may.insert(link);
+                    }
+                }
+                continue;
             }
-            other => other,
-        })
-        .filter(|fact| !may_roles(fact).any(removed) && !fact_mentions_loans(fact, &local_loans))
-        .collect();
+        }
+        if !may_roles(&fact).any(removed) && !fact_mentions_loans(&fact, &local_loans) {
+            may.insert(fact);
+        }
+    }
     let mut must = component.must;
     must.retain(|fact| !must_roles(fact).any(removed));
     Component { may, must }
@@ -1574,8 +1592,28 @@ fn suspend_shared_holders(
 ) -> bool {
     // A frame can also hold unrelated exclusive grants and its internal loan.
     let mut hidden = BTreeSet::new();
+    let tasks: BTreeSet<_> = component
+        .may
+        .iter()
+        .filter_map(|fact| match *fact {
+            MayFact::Outstanding(slot, super::facts::CompletionObligation::Join(owner, _))
+                if owner == callee.body =>
+            {
+                Some(slot)
+            }
+            _ => None,
+        })
+        .collect();
     for fact in &component.may {
         if let MayFact::HeldBy(loan, holder, _) = fact {
+            // The other half of a split can lead back to the caller's task
+            // through their common lender. Only the caller owns that handle.
+            if tasks.contains(holder)
+                && !argument.slots.contains_key(holder)
+                && super::transfer::is_split_at_output_loan(shape, *loan)
+            {
+                hidden.insert((*holder, *loan));
+            }
             if !argument.slots.contains_key(holder)
                 && shape.loan_mode(*loan) == Some(RefMode::Shared)
                 && (shape.slot_convention(*holder)
@@ -2020,13 +2058,7 @@ pub fn enter_call_with_suspended(
                 if !target_definitely_full(caller_shape, caller_state, *target) {
                     let ranges = (mode == RefMode::Shared)
                         .then(|| {
-                            shared_slice_ranges(
-                                caller_shape,
-                                body,
-                                caller_state,
-                                argument_slot,
-                                *target,
-                            )
+                            shared_slice_ranges(caller_shape, caller_state, argument_slot, *target)
                         })
                         .flatten();
                     if let Some(ranges) = ranges {
@@ -2199,6 +2231,30 @@ pub fn enter_call_with_suspended(
                     },
                 ));
             }
+            // Joining a task passed by value can replace a captured
+            // reference. Only follow grants on the transferred handles,
+            // not those of other tasks connected by a shared lender.
+            if reference_mode.is_none() {
+                for fact in &component.may {
+                    let MayFact::Outstanding(holder, CompletionObligation::Child(..)) = *fact
+                    else {
+                        continue;
+                    };
+                    if !values.slots.contains_key(&holder) {
+                        continue;
+                    }
+                    let grants = super::transfer::loans_held_by(&component.may, holder);
+                    let writes =
+                        super::transfer::exclusive_access(caller_shape, &component.may, &grants);
+                    for (target, loan) in writes.targets {
+                        if caller_shape.loan_mode(loan) == Some(RefMode::Exclusive) {
+                            shared_targets.insert(target);
+                            ordinary_targets.insert(target);
+                            shared_loan_modes.insert(loan, RefMode::Exclusive);
+                        }
+                    }
+                }
+            }
             let mut entry_rename = BTreeMap::new();
             if reference_mode == Some(RefMode::Exclusive) {
                 let incoming: Vec<_> = component
@@ -2283,18 +2339,28 @@ pub fn enter_call_with_suspended(
                     }
                 }
             }
-            // An exclusive argument can name a field or array element
-            // without importing the enclosing owner or its siblings. Retain
-            // the caller's package authority on just that borrowed field.
+            // A moved callable can carry the same exclusive field grant
+            // through a helper before the environment is opened.
             if reference_mode == Some(RefMode::Exclusive) {
                 for &target in &targets {
-                    if component.must.contains(&MustFact::field_full(target))
-                        && base.must().is_some_and(|must| {
-                            super::transfer::slot_owns(caller_shape, must, target)
-                        })
-                    {
-                        component.must.insert(MustFact::controls_package(target));
-                    }
+                    retain_field_control(&mut component, base, caller_shape, target);
+                }
+            } else if reference_mode.is_none() {
+                let grants = component
+                    .may
+                    .iter()
+                    .filter_map(|fact| match *fact {
+                        MayFact::HeldBy(loan, holder, _)
+                            if values.slots.contains_key(&holder)
+                                && caller_shape.loan_mode(loan) == Some(RefMode::Exclusive) =>
+                        {
+                            Some(loan)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                for target in super::transfer::loan_targets(&component.may, &grants) {
+                    retain_field_control(&mut component, base, caller_shape, target);
                 }
             }
             // A caller binding can hold either a local or the incoming
@@ -2447,8 +2513,15 @@ pub fn enter_call_with_suspended(
         .iter()
         .flat_map(|slot| caller_shape.footprint(*slot).iter().copied())
         .collect();
-    for key in callee_entry.entries().keys().cloned().collect::<Vec<_>>() {
-        if let Some(BaseState::Reachable { must, .. }) = callee_entry.get_mut(&key) {
+    // Components are renamed one argument at a time. Connected arguments
+    // can reintroduce each other's old holders. A generator saves the entry
+    // directly into its frame, so discard those holders before suspension.
+    for base in callee_entry.values_mut() {
+        if let BaseState::Reachable { may, must } = base {
+            may.retain(|fact| {
+                !matches!(fact, MayFact::HeldBy(_, holder, _) | MayFact::ViewOffset(_, holder, ..)
+                    if consumed_argument_slots.contains(holder) && !callee_slots.contains(holder))
+            });
             for storage in &argument_storage {
                 must.remove(&MustFact::valid_storage(*storage));
             }
@@ -2693,6 +2766,22 @@ pub(super) fn enter_selected_callable(
     )
 }
 
+/// An exclusive grant can name a field without importing its enclosing owner.
+fn retain_field_control(
+    component: &mut Component,
+    base: &BaseState,
+    shape: &ContextShape,
+    target: SlotId,
+) {
+    if component.must.contains(&MustFact::field_full(target))
+        && base
+            .must()
+            .is_some_and(|must| super::transfer::slot_owns(shape, must, target))
+    {
+        component.must.insert(MustFact::controls_package(target));
+    }
+}
+
 /// A spawned worker owns its callable. An ordinary indirect call borrows it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn enter_environment_call(
@@ -2836,6 +2925,7 @@ pub(super) fn enter_environment_call(
                 .collect();
             let writes = super::transfer::exclusive_access(caller_shape, &component.may, &captures);
             for (target, loan) in writes.targets {
+                retain_field_control(&mut component, base, caller_shape, target);
                 mapping.shared_targets.insert(target);
                 mapping.shared_loans.insert(loan);
                 mapping.shared_loan_modes.insert(loan, RefMode::Exclusive);
@@ -3446,16 +3536,19 @@ pub(super) fn forward_shared_returns(
             continue;
         };
         // Only local shared reborrows can reuse an incoming grant.
-        // A shifted slice must keep its own origin after the call.
+        // A shifted slice must keep its origin for later index checks.
+        // Literal bytes cannot have vacancies. Reuse their permanent
+        // grant so another call at this site cannot pin an unrelated array.
         if shape.loan_origin(child).is_none()
             || shape.loan_origin(parent).is_some()
             || shape.loan_mode(child) != Some(RefMode::Shared)
             || shape.loan_mode(parent) != Some(RefMode::Shared)
             || shape.array_borrow(child).and_then(|b| b.index).is_some()
-            || !matches!(
-                shape.view_starts.get(&child),
-                None | Some(ViewStart::Absolute(0) | ViewStart::Relative(0))
-            )
+            || (!shape.is_literal_loan(parent)
+                && !matches!(
+                    shape.view_starts.get(&child),
+                    None | Some(ViewStart::Absolute(0) | ViewStart::Relative(0))
+                ))
             || may.contains(&MayFact::SuspendsExclusive(child))
             || may.contains(&MayFact::SuspendsExclusive(parent))
             || may
@@ -3642,21 +3735,6 @@ pub fn apply_exit_labeled(
         .collect();
     let retained_loans: BTreeSet<LoanRoleId> =
         mapping.shared_loans.difference(&ended).copied().collect();
-    let mut ended_parent: BTreeMap<LoanRoleId, LoanRoleId> = BTreeMap::new();
-    for loan in &ended {
-        for (_, base) in caller_suspended.iter() {
-            let BaseState::Reachable { may, .. } = base else {
-                continue;
-            };
-            for fact in may {
-                if let MayFact::Parent(child, parent) = fact {
-                    if child == loan {
-                        ended_parent.insert(*loan, *parent);
-                    }
-                }
-            }
-        }
-    }
     let mut returned_targets: BTreeSet<SlotId> = BTreeSet::new();
     for (_, base) in result.iter().chain(callee_exit.iter()) {
         let BaseState::Reachable { may, must } = base else {
@@ -3693,15 +3771,25 @@ pub fn apply_exit_labeled(
     };
     returned_targets.extend(&vacancy_targets);
 
+    let mut ended_parents: BTreeMap<LoanRoleId, BTreeSet<LoanRoleId>> = BTreeMap::new();
     let mut ended_targets: BTreeMap<LoanRoleId, BTreeSet<SlotId>> = BTreeMap::new();
+    let mut released = BTreeSet::new();
     for (_, base) in result.iter() {
         let BaseState::Reachable { may, .. } = base else {
             continue;
         };
         for fact in may {
             match *fact {
+                MayFact::Parent(child, parent) if ended.contains(&child) => {
+                    ended_parents.entry(child).or_default().insert(parent);
+                }
                 MayFact::Targets(loan, target) if ended.contains(&loan) => {
                     ended_targets.entry(loan).or_default().insert(target);
+                }
+                // A returned field loan can also suspend its enclosing
+                // owner. Release that access without replacing its fields.
+                MayFact::Suspends(loan, owner) if ended.contains(&loan) => {
+                    released.insert(owner);
                 }
                 // Moving a resource out can leave an empty variant. Import
                 // its former holder to remove the stale obligation or loan.
@@ -3793,7 +3881,7 @@ pub fn apply_exit_labeled(
             }
         }
         let mut filtered =
-            filter_component(renamed, mapping, &return_loans, &ended_parent, &preserve);
+            filter_component(renamed, mapping, &return_loans, &ended_parents, &preserve);
         translate_view_coordinates(&mut filtered, mapping, callee.body, caller_shape);
         boundary_slots.extend(
             roles
@@ -3836,13 +3924,18 @@ pub fn apply_exit_labeled(
         boundary_storage.remove(&storage);
         boundary_allocations.remove(&allocation);
     }
+    // A shared input can connect unrelated holders to the returned value.
+    // Their storage and address requirements still belong to the caller.
+    let replaced = Roles::for_slots(caller_shape, remove_slots);
     // Retained incoming loans keep the caller's surviving holder facts. Only
     // ended loans are removed below; replacing them wholesale here would drop
     // a caller binding that was passed by shared-reference copy.
     remove_roles(&mut result, |role| match role {
-        Role::Slot(id) => remove_slots.contains(&id),
-        Role::Storage(id) => boundary_storage.contains(&id),
-        Role::Allocation(id) => boundary_allocations.contains(&id),
+        Role::Slot(id) => replaced.slots.contains(&id),
+        Role::Storage(id) => replaced.storage.contains(&id) && boundary_storage.contains(&id),
+        Role::Allocation(id) => {
+            replaced.allocations.contains(&id) && boundary_allocations.contains(&id)
+        }
         Role::Loan(id) => ended.contains(&id),
     });
 
@@ -3863,10 +3956,10 @@ pub fn apply_exit_labeled(
             caller_suspended.get(&key).and_then(BaseState::may),
             result.get_mut(&key),
         ) {
-            // A retained Shared handle continues to own its payload loans
-            // when a child releases a clone. A replaced reference or a
-            // completed task does not retain the previous lender.
-            let retained_handles: BTreeSet<_> = after
+            // A surviving holder keeps its original loan even if the
+            // callee reused that borrow site or released another handle.
+            // Exclude holders whose value the call replaced.
+            let retained_grants: BTreeSet<_> = after
                 .may()
                 .into_iter()
                 .flatten()
@@ -3874,15 +3967,19 @@ pub fn apply_exit_labeled(
                     let MayFact::HeldBy(loan, holder, _) = *fact else {
                         return None;
                     };
-                    (retained_loans.contains(&loan)
-                        && !remove_slots.contains(&holder)
-                        && caller_shape.thread_contract(holder).is_shared_handle()
+                    // A sibling split loan can share the replaced lender
+                    // without having entered the child at all.
+                    ((retained_loans.contains(&loan)
+                        && (mapping.callee_local_loans.contains(&loan)
+                            || caller_shape.thread_contract(holder).is_shared_handle())
+                        || super::transfer::is_split_at_output_loan(caller_shape, loan))
+                        && !replaced.slots.contains(&holder)
                         && original.contains(fact))
                     .then_some(loan)
                 })
                 .collect();
             for fact in original {
-                if loan_extent(fact).is_some_and(|loan| retained_handles.contains(&loan)) {
+                if loan_extent(fact).is_some_and(|loan| retained_grants.contains(&loan)) {
                     after.insert_may(*fact);
                 }
                 if fact_mentions_loans(fact, &mapping.suspended_ancestors)
@@ -3894,7 +3991,6 @@ pub fn apply_exit_labeled(
         }
     }
 
-    let mut released = BTreeSet::new();
     for (loan, targets) in ended_targets {
         let mode = caller_shape
             .loan_mode(loan)
@@ -4108,7 +4204,6 @@ pub fn apply_exit_labeled(
                     for allocation in allocations {
                         may.insert(MayFact::needs_lifetime(*child, *allocation));
                     }
-                    let parent = surviving_loan_ancestor(*lender, &ended_parent);
                     if ended.contains(lender) {
                         may.remove(&MayFact::parent(*child, *lender));
                     }
@@ -4116,10 +4211,12 @@ pub fn apply_exit_labeled(
                     // slice. An existing chain already suspends that slice.
                     // Adding it as a second parent would hide which grant
                     // can delegate disjoint fields of the selected element.
-                    if !ended.contains(&parent)
-                        && !super::transfer::unique_grants(may, *child).any(|id| id == parent)
-                    {
-                        may.insert(MayFact::parent(*child, parent));
+                    for parent in surviving_loan_ancestors(*lender, &ended_parents) {
+                        if !ended.contains(&parent)
+                            && !super::transfer::unique_grants(may, *child).any(|id| id == parent)
+                        {
+                            may.insert(MayFact::parent(*child, parent));
+                        }
                     }
                 }
             }
@@ -4255,7 +4352,6 @@ fn translate_view_coordinates(
 /// Known shared subslices that exclude every hole in the target.
 fn shared_slice_ranges(
     shape: &ContextShape,
-    body: &TypedBody,
     state: &AbstractState,
     holder: SlotId,
     target: SlotId,
@@ -4273,38 +4369,7 @@ fn shared_slice_ranges(
             if *slot != holder || !may.contains(&MayFact::targets(*loan, target)) {
                 continue;
             }
-            let range = if let Some(range) = shape.shared_slices.get(loan) {
-                *range
-            } else {
-                let origin = shape.loan_origin(*loan)?;
-                let super::shape::LoanOriginSite::Borrow(point) = shape.loan_origin_site(origin)?
-                else {
-                    return None;
-                };
-                let crate::mir::OperationKind::Borrow { source, .. } =
-                    body.operation_at(*point)?.kind
-                else {
-                    return None;
-                };
-                let place = body.place(source)?;
-                let [crate::mir::Projection::Subslice { start, end }] =
-                    place.projections.as_slice()
-                else {
-                    return None;
-                };
-                if shape.direct_local_slot(place.base) != Some(target) {
-                    return None;
-                }
-                let start = match start {
-                    Some(local) => shape.constant_local(*local)?,
-                    None => 0,
-                };
-                let end = match end {
-                    Some(local) => shape.constant_local(*local)?,
-                    None => shape.fixed_array_length(target)?,
-                };
-                (start, end)
-            };
+            let range = shape.shared_slice_range(*loan, target)?;
             if !super::transfer::range_excludes_holes(shape, must, may, target, range.0, range.1) {
                 return None;
             }

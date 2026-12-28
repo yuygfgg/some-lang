@@ -16,6 +16,70 @@ fn reject(source: &str, expected: CapabilityCode) {
 }
 
 #[test]
+fn a_range_loop_calls_a_distinct_one_shot_field_in_each_row() {
+    let source = r#"
+struct Commands { next: fn() -> i64; finish: fn() -> i64; }
+struct Row { commands: Commands; }
+fn row(n: i64) -> Row {
+    Row { commands: Commands {
+        next: || with (x = 0) { x += 1; x },
+        finish: || with (v = boxed(n)) unbox(move v),
+    } }
+}
+fn run(@rows: Array<Row>) -> i64 {
+    let @total = 0;
+    for (i in 0..len(&rows[..])) {
+        total += rows[i].commands.next();
+        total += rows[i].commands.next();
+        total += rows[i].commands.finish();
+    }
+    total
+}
+fn main() -> void { if (run([row(1), row(2)]) != 9) { abort(); } }
+"#;
+    program::run("fresh_row.lang", source);
+    for bad in [
+        source.replace("rows[i].commands.finish()", "rows[0].commands.finish()"),
+        source.replace("finish();", "finish(); total += rows[i].commands.finish();"),
+        source
+            .replace("for (i", "for (j in 0..2) { for (i")
+            .replace("    total\n", "    } total\n"),
+        source.replace(
+            "if (run([row(1)",
+            "let @r = row(1); let _ = r.commands.finish(); if (run([move r",
+        ),
+    ] {
+        program::capability_rejection("reused_row.lang", &bad);
+    }
+}
+
+#[test]
+fn a_terminal_array_member_shares_a_position_with_direct_wrappers() {
+    let source = r#"
+struct Row { call: fn() -> i64; }
+fn wrap(r: Row) -> Row { Row { call: || with (rows = [move r]) rows[0].call() } }
+fn wide(a: fn() -> i64, b: fn() -> i64, c: fn() -> i64, d: fn() -> i64) -> fn() -> i64 {
+    || with (w = move a, x = move b, y = move c, z = move d) w() + x() + y() + z()
+}
+fn main() -> void {
+    let unused = wide(|| 1, || 2, || 3, || 4);
+    let job = spawn(|| 7);
+    let @r = wrap(wrap(Row { call: || with (h = move job) join(move h) }));
+    if (r.call() != 7) { abort(); }
+}
+"#;
+    program::run("terminal_handler.lang", source);
+    program::capability_rejection(
+        "repeated_handler.lang",
+        &source.replace("if (r.call()", "let _ = r.call(); if (r.call()"),
+    );
+    program::capability_rejection(
+        "unjoined_handler.lang",
+        &source.replace("if (r.call() != 7) { abort(); }", "drop r;"),
+    );
+}
+
+#[test]
 fn captured_scalars_check_every_lender_before_reading_or_writing() {
     let readers = r#"
 struct Row { emit: fn() -> i64; }

@@ -166,6 +166,7 @@ struct Elaborator {
     enums: BTreeMap<String, EnumDef>,
     instances: BTreeMap<(String, Vec<String>), String>,
     pending: VecDeque<(String, FnDef, Bindings)>,
+    closure_returns: constructors::ClosureReturns,
     views: dynamic::DynamicViews,
     witnesses: BTreeSet<String>,
     /// Free type parameters of an isolated proof instantiation.
@@ -211,6 +212,7 @@ pub(crate) fn elaborate(
         enums: BTreeMap::new(),
         instances: BTreeMap::new(),
         pending: VecDeque::new(),
+        closure_returns: Default::default(),
         views: Default::default(),
         witnesses: Default::default(),
         proof_parameters: vec![],

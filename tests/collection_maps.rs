@@ -98,6 +98,28 @@ fn editing_an_array_value_preserves_the_enclosing_map_fields() {
 }
 
 #[test]
+fn a_nested_map_keeps_the_path_selected_by_get_mut() {
+    program::run(
+        "nested_map.lang",
+        r#"
+        import /collections;
+        import /unwrap;
+        fn store(m: &mut Map<i64, Map<i64, i64>>, key: i64, value: i64) -> void {
+            let inner = (*m).get_mut(key).unwrap();
+            let _ = (*inner).insert(2, value);
+        }
+        fn main() -> void {
+            let @m = map::<i64, Map<i64, i64>>();
+            let _ = m.insert(1, map());
+            store(&mut m, 1, 7);
+            store(&mut m, 1, 9);
+            if (*(*m.get(1).unwrap()).get(2).unwrap() != 9) { abort(); }
+        }
+        "#,
+    );
+}
+
+#[test]
 fn a_live_borrow_prevents_relocation_or_destruction() {
     for body in [
         "let p = m.get(1).unwrap(); let _ = m.insert(2, 9); out::write_i64(*p);",

@@ -20,9 +20,9 @@ use crate::analysis::partitions::{ObservationLabel, PartitionKey};
 use crate::analysis::query::ExitObligation;
 use crate::analysis::state::{AbstractState, BaseState};
 use crate::ids::{
-    AllocationRoleId, BodyId, DomainPortId, FieldId, FrameStateId, LoanOriginId, LoanRoleId,
-    LocalId, PlaceId, ProgramPoint, SelectionId, SlotId, StorageOriginId, StorageRoleId, TypeId,
-    VariantId,
+    AllocationRoleId, BlockId, BodyId, DomainPortId, FieldId, FrameStateId, LoanOriginId,
+    LoanRoleId, LocalId, PlaceId, ProgramPoint, SelectionId, SlotId, StorageOriginId,
+    StorageRoleId, TypeId, VariantId,
 };
 use crate::mir::{CleanupSet, CleanupSetTable, Place, Projection, TypedBody};
 use crate::types::prelude::IntrinsicKind;
@@ -908,6 +908,7 @@ struct ArraySlot {
 pub(super) enum ViewStart {
     Absolute(u64),
     Relative(u64),
+    RelativeIndex(LocalId),
     Unknown,
 }
 
@@ -939,6 +940,9 @@ pub struct ContextShape {
     /// Direct call parameters whose bodies only access a member through its fields.
     pub(super) member_parameters: BTreeSet<(BodyId, usize)>,
     pub(super) independent_result: bool,
+    /// A row view can cross a call without its matrix or creation site.
+    matrix_domain_loans: BTreeSet<LoanRoleId>,
+    pub(super) row_view_types: BTreeSet<TypeId>,
     pub(super) selected_row_loans: BTreeSet<LoanRoleId>,
     /// Each body shares scalar proofs across all type instantiations. The
     /// layout needs index values early. Other proofs wait for the first call.
@@ -949,7 +953,7 @@ pub struct ContextShape {
     /// Place prefixes whose next dereference opens an owned box. The box
     /// and its payload share a slot, even when the payload is a reference.
     pub(super) box_dereferences: BTreeMap<LocalId, BTreeMap<Vec<Projection>, TypeId>>,
-    pub(super) numeric_index_reads: BTreeSet<PlaceId>,
+    pub(super) shared_scalar_projections: BTreeSet<PlaceId>,
     place_slots: BTreeMap<PlaceId, SlotId>,
     place_value_types: BTreeMap<PlaceId, TypeId>,
     place_copyable: BTreeMap<PlaceId, bool>,
@@ -974,6 +978,8 @@ pub struct ContextShape {
     borrows: BTreeMap<ProgramPoint, BorrowRoles>,
     borrow_modes: BTreeMap<ProgramPoint, RefMode>,
     loan_modes: BTreeMap<LoanRoleId, RefMode>,
+    /// Direct slices of an owned sequence keep their bounds across captures.
+    pub(super) direct_slices: BTreeMap<LoanRoleId, (SlotId, u64, u64)>,
     pub(crate) shared_slices: BTreeMap<LoanRoleId, (u64, u64)>,
     /// A single incoming grant establishes a default relative origin.
     parameter_origins: BTreeSet<LoanRoleId>,
@@ -1025,7 +1031,11 @@ pub struct ContextShape {
     pub(super) boolean_slots: BTreeSet<SlotId>,
     pub(super) boolean_literals: BTreeMap<crate::ids::ConstantId, bool>,
     branch_constants: BTreeMap<LocalId, bool>,
-    constant_locals: BTreeMap<LocalId, u64>,
+    /// A direct length comparison proves this owned array empty on one edge.
+    pub(super) empty_edges: BTreeMap<BlockId, (SlotId, bool)>,
+    pub(super) constant_locals: BTreeMap<LocalId, u64>,
+    /// Index values copied directly from a parameter in this body.
+    pub(super) index_parameters: BTreeMap<LocalId, usize>,
     entry_state: AbstractState,
     exit_obligations: Vec<ExitObligation>,
     /// A root has no suspended caller to check restoration after a parameter moves.
@@ -1647,6 +1657,8 @@ impl ContextShape {
 
     pub(crate) fn merge_foreign_field_schema(&mut self, other: &ContextShape) {
         self.merge_borrowed_layout(other);
+        self.row_view_slots.extend(&other.row_view_slots);
+        self.direct_slices.extend(&other.direct_slices);
         // A returned borrow of an owned sequence keeps its absolute
         // start. Relative starts need the descriptor's translated snapshot.
         self.view_starts.extend(
@@ -1665,6 +1677,7 @@ impl ContextShape {
         self.fixed_array_lengths.extend(&other.fixed_array_lengths);
         self.sequence_elements.extend(&other.sequence_elements);
         self.boolean_slots.extend(&other.boolean_slots);
+        self.matrix_domain_loans.extend(&other.matrix_domain_loans);
         self.selected_row_loans.extend(&other.selected_row_loans);
         self.array_payload_borrows.extend(
             other
@@ -1910,10 +1923,18 @@ impl ContextShape {
         parent: Option<SlotId>,
         may: &mut BTreeSet<MayFact>,
     ) {
-        let (Some(scope), Some(ViewStart::Relative(lower))) =
-            (self.view_scope, self.view_starts.get(&loan))
-        else {
+        let (Some(scope), Some(start)) = (self.view_scope, self.view_starts.get(&loan)) else {
             return;
+        };
+        let lower = match *start {
+            ViewStart::Relative(lower) => lower,
+            ViewStart::RelativeIndex(local) => {
+                let Some(lower) = self.constant_local(local) else {
+                    return;
+                };
+                lower
+            }
+            _ => return,
         };
         let Some(offsets) = parent.and_then(|holder| self.view_offsets(holder, may)) else {
             may.insert(MayFact::ViewOffset(loan, holder, scope, None));
@@ -1924,9 +1945,26 @@ impl ContextShape {
                 loan,
                 holder,
                 scope,
-                start.checked_add(*lower),
+                start.checked_add(lower),
             ));
         }
+    }
+
+    /// A captured slice can originate in a different body. Its local
+    /// indices are meaningful only at the original borrow site.
+    pub(super) fn shared_slice_range(
+        &self,
+        loan: LoanRoleId,
+        target: SlotId,
+    ) -> Option<(u64, u64)> {
+        if let Some(&range) = self.shared_slices.get(&loan) {
+            return Some(range);
+        }
+        let &(owner, start, end) = self
+            .direct_slices
+            .get(&loan)
+            .or_else(|| self.foreign_schema.as_ref()?.direct_slices.get(&loan))?;
+        (owner == target).then_some((start, end))
     }
 
     /// Restoring a member needs one definite index on every path.
@@ -2298,9 +2336,11 @@ impl ContextShape {
 
     /// Whether a loan role was reserved as a source-domain loan.
     pub fn is_matrix_domain_loan(&self, loan: LoanRoleId) -> bool {
-        self.matrix_roles
-            .values()
-            .any(|roles| roles.domain_loans.contains(&loan))
+        self.matrix_domain_loans.contains(&loan)
+            || self
+                .foreign_schema
+                .as_ref()
+                .is_some_and(|schema| schema.matrix_domain_loans.contains(&loan))
     }
 
     /// Whether a loan role was reserved as an element-child loan.
@@ -2318,6 +2358,19 @@ impl ContextShape {
     /// Whether a prepared slot has a row-view value type.
     pub fn is_row_view_slot(&self, slot: SlotId) -> bool {
         self.row_view_slots.contains(&slot)
+            || self
+                .foreign_schema
+                .as_ref()
+                .is_some_and(|schema| schema.row_view_slots.contains(&slot))
+    }
+
+    /// A cell and its group share a slot, but only the group owns the
+    /// domain loan. A move of the whole view can transfer that loan.
+    pub(super) fn is_row_member(&self, slot: SlotId, place: PlaceId) -> bool {
+        self.is_row_view_slot(slot)
+            && !self
+                .place_value_type(place)
+                .is_some_and(|ty| self.row_view_types.contains(&ty))
     }
 
     /// All matrix slots in canonical order.
@@ -2369,6 +2422,11 @@ impl ContextShape {
             .chain(self.callback_paths(slot))
             .chain(self.reference_paths(slot))
             .map(Vec::as_slice)
+            .chain(
+                self.array_paths(slot)
+                    .iter()
+                    .flat_map(|path| (0..path.len()).map(move |len| &path[..len])),
+            )
     }
 
     pub(super) fn array_path_count(&self, slot: SlotId) -> u32 {
@@ -3154,6 +3212,7 @@ impl ContextShapeBuilder {
 
     /// Record the reserved roles at one matrix intrinsic call site.
     pub fn matrix_roles(mut self, point: ProgramPoint, roles: MatrixRoles) -> Self {
+        self.shape.matrix_domain_loans.extend(&roles.domain_loans);
         // A yielded element can cross into a body without this matrix call
         // site. Preserve its exclusive grant in the shared loan schema, just
         // like an ordinary `&mut` borrow, independently of holder mutability.

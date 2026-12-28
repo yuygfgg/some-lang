@@ -59,6 +59,7 @@ pub struct ContextKey {
     /// Callable implementations bound by the entry. Empty for direct calls.
     pub implementations: Vec<ImplementationId>,
     pub(crate) shared_slices: BTreeMap<crate::ids::LoanRoleId, (u64, u64)>,
+    pub(crate) index_arguments: BTreeMap<crate::ids::LocalId, u64>,
     /// The imported grant controls writes and which loans a child hands back.
     pub(crate) shared_modes: BTreeMap<crate::ids::LoanRoleId, crate::types::RefMode>,
     /// Spawn transfers the closure to the child. An ordinary call borrows it.
@@ -74,6 +75,7 @@ impl ContextKey {
             entry: entry.normalized(),
             implementations: Vec::new(),
             shared_slices: BTreeMap::new(),
+            index_arguments: BTreeMap::new(),
             shared_modes: BTreeMap::new(),
             owns_environment: false,
         }

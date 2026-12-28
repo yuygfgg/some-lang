@@ -209,6 +209,31 @@ impl Published {
 }
 
 impl ProgramSolver<'_> {
+    // A cloned handle can cross a closure boundary with the payload
+    // erased to its function signature. Both views share publications.
+    fn protocol_type(&mut self, ty: TypeId) -> TypeId {
+        let Some(TypeKind::Closure {
+            body, arguments, ..
+        }) = self.types.get(ty)
+        else {
+            return ty;
+        };
+        let Some(signature) = self.definitions.closure_signature(*body) else {
+            return ty;
+        };
+        let bindings = crate::types::TypeSubstitution::from_pairs(
+            signature
+                .generics
+                .iter()
+                .copied()
+                .zip(arguments.iter().copied()),
+        );
+        let function = self
+            .types
+            .intern_function_shape(signature.parameters.clone(), signature.result);
+        self.types.substitute(function, &bindings)
+    }
+
     /// A constructor can know the indices of an array that has no fixed
     /// length at a later claim. Use the same paths as array member transfers.
     fn member_path(shape: &ContextShape, root: SlotId, slot: SlotId) -> Option<Vec<MemberStep>> {
@@ -359,6 +384,13 @@ impl ProgramSolver<'_> {
         destination: PlaceId,
         edges: &mut CheckedEdges,
     ) -> Result<(), AnalysisFailure> {
+        if !matches!(
+            call,
+            IntrinsicCall::SharedNew | IntrinsicCall::SharedTryClaim | IntrinsicCall::SharedPublish
+        ) {
+            return Ok(());
+        }
+        let ty = self.protocol_type(ty);
         let shape = &self.context_shapes[&context];
         let argument = || {
             arguments

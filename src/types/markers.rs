@@ -64,14 +64,16 @@ enum Property {
     PlainData,
     /// A loan carrier can also contain shared or exclusive references.
     LoanCarrier,
-    /// An argument with no path to writable storage or opaque state.
-    ReadOnlyInput,
+    /// Owned data with no reference fields or opaque state.
+    ReferenceFree,
+    /// An argument with no path to storage that can retain a loan.
+    NonRetainingInput,
 }
 
 const COPY: Property = Property::Marker(Marker::Copy);
 const SEND: Property = Property::Marker(Marker::Send);
 const SYNC: Property = Property::Marker(Marker::Sync);
-const PROPERTIES: [Property; 8] = [
+const PROPERTIES: [Property; 9] = [
     COPY,
     SEND,
     SYNC,
@@ -79,7 +81,8 @@ const PROPERTIES: [Property; 8] = [
     Property::TrivialCleanup,
     Property::PlainData,
     Property::LoanCarrier,
-    Property::ReadOnlyInput,
+    Property::ReferenceFree,
+    Property::NonRetainingInput,
 ];
 
 impl Property {
@@ -87,9 +90,11 @@ impl Property {
         match self {
             Self::Marker(m) => Some(m),
             Self::ReadCopy => Some(Marker::Copy),
-            Self::TrivialCleanup | Self::PlainData | Self::LoanCarrier | Self::ReadOnlyInput => {
-                None
-            }
+            Self::TrivialCleanup
+            | Self::PlainData
+            | Self::LoanCarrier
+            | Self::ReferenceFree
+            | Self::NonRetainingInput => None,
         }
     }
 
@@ -237,13 +242,17 @@ impl ShapeRules {
             return Rule::constant(Some(false));
         }
         match def.kind {
-            TypeDefKind::ForeignHandle => {
-                Rule::constant(Some(!matches!(prop, SEND | SYNC | Property::ReadOnlyInput)))
-            }
+            TypeDefKind::ForeignHandle => Rule::constant(Some(!matches!(
+                prop,
+                SEND | SYNC | Property::ReferenceFree | Property::NonRetainingInput
+            ))),
             TypeDefKind::Builtin(builtin) => {
                 use BuiltinType::*;
                 match (builtin, prop) {
                     (Range, _) | (Box | Array | Matrix | RowView, SEND | SYNC) => {
+                        Rule::parameter(def.generics[0].id, prop)
+                    }
+                    (Box | Array | Matrix, Property::ReferenceFree) => {
                         Rule::parameter(def.generics[0].id, prop)
                     }
                     (Shared, SEND | SYNC) => Rule::parameter(def.generics[0].id, SEND),
@@ -308,7 +317,7 @@ impl ShapeRules {
             Some(TypeKind::Parameter(p)) => Rule::parameter(*p, prop),
             Some(TypeKind::InlineArray { element, .. }) => self.rule(defs, types, *element, prop),
             Some(TypeKind::Slice { element })
-                if prop.is_transfer() || prop == Property::ReadOnlyInput =>
+                if prop.is_transfer() || prop == Property::NonRetainingInput =>
             {
                 self.rule(defs, types, *element, prop)
             }
@@ -321,9 +330,14 @@ impl ShapeRules {
                     Property::Marker(marker.through_reference(*mode)),
                 ),
                 Property::LoanCarrier => Rule::constant(Some(true)),
-                Property::PlainData => Rule::constant(Some(false)),
-                Property::ReadOnlyInput if *mode == RefMode::Shared => {
-                    self.rule(defs, types, *target, prop)
+                Property::PlainData | Property::ReferenceFree => Rule::constant(Some(false)),
+                Property::NonRetainingInput => {
+                    let required = if *mode == RefMode::Shared {
+                        prop
+                    } else {
+                        Property::ReferenceFree
+                    };
+                    self.rule(defs, types, *target, required)
                 }
                 _ => Rule::constant(Some(*mode == RefMode::Shared)),
             },
@@ -339,7 +353,12 @@ impl ShapeRules {
                 if prop == Property::ReadCopy {
                     return Rule::constant(defs.closure_copyable(*body));
                 }
-                if matches!(prop, Property::TrivialCleanup | Property::ReadOnlyInput) {
+                if matches!(
+                    prop,
+                    Property::TrivialCleanup
+                        | Property::NonRetainingInput
+                        | Property::ReferenceFree
+                ) {
                     return Rule::constant(Some(false));
                 }
                 let Some(n) = defs.closure_capture_count(*body) else {
@@ -427,10 +446,14 @@ pub(crate) fn plain_data(defs: &Definitions, types: &TypeInterner, ty: TypeId) -
     declared_property(defs, types, ty, Property::PlainData) == Some(true)
 }
 
+pub(crate) fn reference_free(defs: &Definitions, types: &TypeInterner, ty: TypeId) -> bool {
+    declared_property(defs, types, ty, Property::ReferenceFree) == Some(true)
+}
+
 /// A call with only these inputs cannot store a borrowed address through an
 /// argument. A reference can still escape in the result.
-pub(crate) fn read_only_input(defs: &Definitions, types: &TypeInterner, ty: TypeId) -> bool {
-    declared_property(defs, types, ty, Property::ReadOnlyInput) == Some(true)
+pub(crate) fn non_retaining_input(defs: &Definitions, types: &TypeInterner, ty: TypeId) -> bool {
+    declared_property(defs, types, ty, Property::NonRetainingInput) == Some(true)
 }
 
 /// The interface solver runs before body elaboration. Resolve the source headers

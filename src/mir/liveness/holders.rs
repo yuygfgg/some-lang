@@ -10,8 +10,8 @@ use crate::mir::{
     BodyKind, CallTarget, LocalRole, OperationKind, Place, Projection, TerminatorKind, TypedBody,
 };
 use crate::support::Arena;
-use crate::types::markers::{only_holds_loans, plain_data, read_only_input};
-use crate::types::{Definitions, InternalType, TypeInterner, TypeKind};
+use crate::types::markers::{non_retaining_input, only_holds_loans, plain_data};
+use crate::types::{BuiltinType, Definitions, InternalType, TypeInterner, TypeKind};
 
 type Locals = BTreeSet<LocalId>;
 
@@ -167,6 +167,10 @@ impl Holders {
         exposed: Locals,
     ) {
         let aliases = borrowed_locals(body, types, &exposed);
+        let task = |id: LocalId| {
+            matches!(types.get(body.locals[id].ty), Some(TypeKind::Nominal { definition, .. })
+                if defs.type_def(*definition).and_then(|d| d.builtin()) == Some(BuiltinType::Task))
+        };
         let mut escaping = Locals::new();
         for (_, block) in body.iter_blocks() {
             for op in &block.operations {
@@ -198,16 +202,36 @@ impl Holders {
             }
             match &block.terminator.kind {
                 TerminatorKind::Call {
-                    target, arguments, ..
+                    target,
+                    arguments,
+                    destination,
+                    ..
                 } => {
+                    // A spawn transfers the closure's addresses to the handle.
+                    // A join (including a single-argument helper) with a plain
+                    // result consumes the handle without forwarding an address.
+                    // Keep the slot live through both calls via `lenders`.
+                    if let [arg] = arguments.as_slice() {
+                        if let Some(id) = arg.operand.as_local() {
+                            let result = &body.places[*destination];
+                            if result.is_direct()
+                                && (matches!(target, CallTarget::Spawn)
+                                    || (matches!(target, CallTarget::Join | CallTarget::Direct(_))
+                                        && task(id)
+                                        && plain_data(defs, types, body.locals[result.base].ty)))
+                            {
+                                continue;
+                            }
+                        }
+                    }
                     // An opaque or writable argument can retain an address
                     // outside the result computed by the alias analysis.
                     let inputs = arguments.iter().filter_map(|arg| arg.operand.as_local());
-                    let read_only = inputs.clone().all(|id| {
+                    let non_retaining = inputs.clone().all(|id| {
                         self.environments.contains_key(&id)
-                            || read_only_input(defs, types, body.locals[id].ty)
+                            || non_retaining_input(defs, types, body.locals[id].ty)
                     });
-                    if !read_only
+                    if !non_retaining
                         || !matches!(target, CallTarget::Direct(_) | CallTarget::Callable(_))
                     {
                         escaping.extend(inputs);
@@ -243,7 +267,9 @@ impl Holders {
             }
             if escaping.contains(&holder)
                 || lenders.contains(&holder)
-                || (!self.roots.contains_key(&holder) && !self.environments.contains_key(&holder))
+                || (!self.roots.contains_key(&holder)
+                    && !self.environments.contains_key(&holder)
+                    && !task(holder))
             {
                 pinned.extend(lenders);
             } else {

@@ -8,6 +8,29 @@ pub(super) struct Constructor<'a> {
     bindings: Bindings,
 }
 
+/// Different variants returned by one closure can determine different
+/// arguments of its result. Keep incomplete types out of interface selection.
+#[derive(Default)]
+pub(super) struct ClosureReturns {
+    variants: Option<(String, Bindings)>,
+    pub(super) value: Option<Type>,
+}
+
+impl ClosureReturns {
+    pub(super) fn observe(&mut self, variant: &Constructor<'_>, span: Span) {
+        if self.value.is_some() || variant.bindings.is_empty() || variant.arguments_known() {
+            return;
+        }
+        let (name, args) = self
+            .variants
+            .get_or_insert_with(|| (variant.name.to_owned(), Bindings::new()));
+        if name == variant.name {
+            args.extend(variant.bindings.clone());
+            self.value = variant.result(args, span);
+        }
+    }
+}
+
 impl<'a> Constructor<'a> {
     pub(super) fn new(
         name: &'a str,
@@ -50,6 +73,15 @@ impl<'a> Constructor<'a> {
         self.params
             .iter()
             .all(|p| self.bindings.contains_key(&p.name))
+    }
+
+    fn result(&self, bindings: &Bindings, span: Span) -> Option<Type> {
+        let args = self
+            .params
+            .iter()
+            .map(|p| bindings.get(&p.name).cloned())
+            .collect::<Option<Vec<_>>>()?;
+        Some(named(self.name, args, span))
     }
 
     pub(super) fn field(
@@ -99,15 +131,9 @@ impl<'a> Constructor<'a> {
                 ));
             }
         }
-        let Some(args) = self
-            .params
-            .iter()
-            .map(|p| self.bindings.get(&p.name).cloned())
-            .collect::<Option<Vec<_>>>()
-        else {
+        let Some(result) = self.result(&self.bindings, span) else {
             return Ok(None);
         };
-        let result = named(self.name, args, span);
         let TypeKind::Path(layout) = elab.lower_ty(&result, scope)?.kind else {
             unreachable!("a nominal constructor must have a nominal layout")
         };

@@ -23,6 +23,34 @@ fn destructor_instantiation_must_be_finite() {
 }
 
 #[test]
+fn cleanup_follows_erased_callbacks_inside_wrappers() {
+    let source = r#"
+        struct Guard { slot: &mut Array<i64>; }
+        drop(g: &mut Guard) { push(&mut *(*g).slot, 1); }
+        fn wrap(f: fn() -> void) -> fn() -> void { || with (inner = move f) inner() }
+        fn main() -> void {
+            let @xs = array::<i64>();
+            let callback = wrap(|| with (p = &mut xs) push(&mut *p, 2));
+            drop callback;
+        }
+    "#;
+    let program = compile_source("wrapper.lang", source).unwrap();
+    check_main(program, &AnalysisLimits::default()).expect("no capture has a drop hook");
+    let effect = source.replace(
+        "p = &mut xs) push(&mut *p, 2)",
+        "g = Guard { slot: &mut xs }) {}",
+    );
+    let program = compile_source("wrapper.lang", &effect).unwrap();
+    let errors = check_main(program, &AnalysisLimits::default()).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("destructor effects")),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn a_destructor_write_can_enable_a_branch_with_a_loan_conflict() {
     let source = "
         import /fmt/raw as out;

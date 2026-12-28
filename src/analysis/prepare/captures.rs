@@ -407,15 +407,24 @@ impl EnvironmentLayout {
             }
             // Selecting a member uses the depth already charged for its array.
             // A position that can open another array must still consume depth.
-            let member_callback = nested.is_empty()
-                && members.get(index).is_some_and(|alternatives| {
-                    alternatives.iter().any(|&ty| {
-                        matches!(
-                            types.get(ty),
-                            Some(TypeKind::Function(_) | TypeKind::Closure { .. })
-                        )
-                    })
-                });
+            let member_callback = members.get(index).is_some_and(|alternatives| {
+                alternatives.iter().any(|&ty| {
+                    matches!(
+                        types.get(ty),
+                        Some(TypeKind::Function(_) | TypeKind::Closure { .. })
+                    )
+                })
+            });
+            // A direct wrapper and an array wrapper can share this position.
+            // At the depth limit only the already charged member can open.
+            if member_callback && !nested.is_empty() && depth == 1 {
+                nested.clear();
+                children = members[index]
+                    .iter()
+                    .flat_map(|&ty| Self::candidates(types, defs, all, ty))
+                    .collect();
+            }
+            let member_callback = member_callback && nested.is_empty();
             let mut child = Self::for_bodies(
                 types,
                 defs,

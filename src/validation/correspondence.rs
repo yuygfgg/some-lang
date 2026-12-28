@@ -13,6 +13,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::analysis::facts::MustFact;
 use crate::analysis::partitions::{ObservationLabel, PartitionKey};
 use crate::analysis::state::{AbstractState, BaseState};
 
@@ -166,7 +167,14 @@ fn select_partition(
             }
         }
         for fact in must {
-            if !observation.must.contains(fact) {
+            // The concrete group records spawn sites, not solver contexts.
+            let observed = match *fact {
+                MustFact::EnrolledChild(slot, body, site, _) => {
+                    MustFact::Enrolled(slot, body, site)
+                }
+                other => other,
+            };
+            if !observation.must.contains(&observed) {
                 mismatches.push(Mismatch {
                     partition: key.clone(),
                     kind: MismatchKind::MustNotSupported { fact: *fact },

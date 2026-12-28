@@ -374,6 +374,20 @@ pub(super) fn member_grant(shape: &ContextShape, holder: SlotId, array: SlotId) 
             .is_some_and(|referent| Some(referent.ty) != shape.array_type(array))
 }
 
+/// A missing structural selector need not mean an ambiguous loan.
+pub(super) fn independent_array_grant(
+    shape: &ContextShape,
+    may: &MaySet,
+    holder: SlotId,
+    array: SlotId,
+) -> bool {
+    member_grant(shape, holder, array)
+        && shape.array_referents[&holder].independent
+        && unique_grant(may, holder).is_some_and(|loan| {
+            shape.loan_mode(loan) == Some(RefMode::Exclusive) && loan_paths(may, loan).eq([None])
+        })
+}
+
 enum RecordedPath<'a> {
     Unrecorded,
     Ambiguous,
@@ -398,6 +412,7 @@ fn recorded_path<'a>(
 ) -> RecordedPath<'a> {
     let inner_array = member_grant(shape, holder, array);
     if !inner_array
+        && shape.array_paths(array).is_empty()
         && shape.callback_paths(array).is_empty()
         && shape.reference_paths(array).is_empty()
     {
@@ -569,9 +584,19 @@ pub(super) fn selected_path(
         if root != array {
             continue;
         }
-        if let Some(h) = holder.filter(|&h| member_grant(shape, h, array)) {
-            let prefix = granted_path(shape, may, h, array)?;
-            return append(prefix, position);
+        if let Some(h) = holder {
+            if let RecordedPath::Known(prefix) = recorded_path(shape, may, h, array) {
+                if let Some(ReferenceOrigin::Holder { slot, suffix }) =
+                    reference_origin(shape, body, may, must, id)
+                {
+                    if slot == h && suffix <= position {
+                        return append(prefix.to_vec(), suffix);
+                    }
+                }
+            }
+            if member_grant(shape, h, array) {
+                return append(granted_path(shape, may, h, array)?, position);
+            }
         }
         return append(Vec::new(), position + 1);
     }
@@ -600,11 +625,18 @@ pub(super) fn resource_path(
     id: PlaceId,
     array: SlotId,
 ) -> Option<Vec<MemberStep>> {
-    if shape.callback_paths(array).is_empty() && shape.reference_paths(array).is_empty() {
+    if shape.callback_paths(array).is_empty()
+        && shape.reference_paths(array).is_empty()
+        && shape.array_paths(array).is_empty()
+    {
         return None;
     }
     let path = selected_path(shape, body, may, must, id, array)?;
-    (is_callback_path(shape, array, &path)
+    (shape
+        .array_paths(array)
+        .iter()
+        .any(|candidate| candidate.starts_with(&path))
+        || is_callback_path(shape, array, &path)
         || shape.reference_paths(array).binary_search(&path).is_ok())
     .then_some(path)
 }
@@ -1095,8 +1127,20 @@ pub(super) fn copy_selected_member(
         &[],
         destination,
     );
-    // Only a complete index layout describes every selectable element.
-    // A prepared prefix alone cannot exclude a variant in the remaining tail.
+    copy_indexed_exclusions(shape, must, array, destination, &[]);
+    copy_projected_member(shape, may, must, array, destination, &[]);
+    copy_family_env_fields(shape, may, must, array, destination);
+}
+
+/// Only a complete index layout describes every selectable element.
+/// A prepared prefix alone cannot exclude a variant in the remaining tail.
+pub(super) fn copy_indexed_exclusions(
+    shape: &ContextShape,
+    must: &mut MustSet,
+    array: SlotId,
+    destination: SlotId,
+    prefix: &[FieldStep],
+) {
     let candidates = shape.field_children(array);
     if !candidates.is_empty() && shape.fixed_array_length(array) == Some(candidates.len() as u64) {
         for field in shape.field_descendants(destination) {
@@ -1108,15 +1152,14 @@ pub(super) fn copy_selected_member(
             };
             if candidates.iter().all(|&item| {
                 shape
-                    .field_slot_relative(item, &path)
+                    .field_slot_relative(item, prefix)
+                    .and_then(|root| shape.field_slot_relative(root, &path))
                     .is_some_and(|slot| inactive_payload(shape, must, slot))
             }) {
                 must.insert(MustFact::InactivePayload(field));
             }
         }
     }
-    copy_projected_member(shape, may, must, array, destination, &[]);
-    copy_family_env_fields(shape, may, must, array, destination);
 }
 
 /// A borrowed member can pin the whole family. A nested slice may hide
@@ -1156,7 +1199,9 @@ pub(super) fn copy_borrowed_member(
     };
     if let Some(path) = path {
         project(&path, true);
-    } else {
+    } else if !shape.independent_place(source) {
+        // A plain value cannot hold a loan. For `*field` the empty
+        // suffix would otherwise match every reference in the member.
         let suffix = member_projection(shape, body, source).unwrap_or_default();
         for candidate in shape.reference_paths(array) {
             if candidate.ends_with(&suffix) {

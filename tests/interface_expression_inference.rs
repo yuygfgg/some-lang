@@ -214,6 +214,102 @@ fn loop_items_preserve_sequence_borrows_and_owned_values() {
 }
 
 #[test]
+fn generator_loops_report_the_source_before_dispatching_on_an_item() {
+    let source = r#"
+        import /fmt/raw as out;
+        interface<T> fn width(x: &T) -> i64;
+        impl width(x: &i64) { 64 }
+        impl width(x: &u8) { 8 }
+        gen pair() -> (i64, u8) { yield (1, 2); }
+        fn main() -> void {
+            let @g = pair();
+            for ((a, b) in &mut g) {
+                out::write_i64(width(&a));
+                out::write_i64(width(&b));
+            }
+        }
+    "#;
+    run(source, b"648");
+    let plain = r#"
+        gen pair() -> (i64, u8) { yield (1, 2); }
+        fn main() -> void {
+            let @g = pair();
+            for (_ in &mut g) {}
+        }
+    "#;
+    for program in [source, plain] {
+        for iter in ["move g", "pair()", "&g"] {
+            let invalid = program.replace("&mut g", iter);
+            let errors = compile_source("frame.lang", &invalid).unwrap_err();
+            let error = &errors[0];
+            assert_eq!(error.code.code(), "T001", "{errors:?}");
+            assert!(
+                error.message.contains("mutable frame reference"),
+                "{errors:?}"
+            );
+            let span = error.primary;
+            assert_eq!(span.start as usize, program.find("&mut g").unwrap());
+            assert_eq!(&invalid[span.start as usize..span.end as usize], iter);
+        }
+    }
+}
+
+#[test]
+fn unknown_call_targets_are_reported_before_dispatch_on_their_results() {
+    for (call, missing) in [
+        ("typo::make()", "unknown module alias or enum `typo`"),
+        ("record.read()", "no field or visible selector named `read`"),
+    ] {
+        let source = format!(
+            r#"
+            struct Record {{}}
+            interface<T> fn width(x: &T) -> i64;
+            impl width(x: &i64) {{ 64 }}
+            impl width(x: &u8) {{ 8 }}
+            fn main() -> void {{
+                let record = Record {{}};
+                let value = {call};
+                let _ = width(&value);
+            }}
+            "#
+        );
+        let errors = compile_source("missing.lang", &source).unwrap_err();
+        assert!(errors[0].message.contains(missing), "{errors:?}");
+    }
+}
+
+#[test]
+fn closure_returns_combine_variant_arguments_before_interface_selection() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        interface<T> fn width(x: &T) -> i64;
+        impl width(x: &i64) { 64 }
+        impl width(x: &u8) { 8 }
+        fn invoke<T, E>(@f: fn(u8) -> Result<T, E>, mode: u8) -> Result<T, E> {
+            f(mode)
+        }
+        fn show(mode: u8) -> void {
+            let result = invoke(|code| {
+                if (code > 1) { return abort(); }
+                if (code != 0) { return Result::Err(code); }
+                let nested = || { if (code != 0) { return Result::Err(false); } Result::Ok(true) };
+                drop nested;
+                let data: Array<i64> = [3];
+                Result::Ok(move data)
+            }, mode);
+            match (move result) {
+                Result::Ok(ns) => out::write_i64(width(&ns[0])),
+                Result::Err(e) => out::write_i64(width(&e)),
+            }
+        }
+        fn main() -> void { show(0); show(1); }
+        "#,
+        b"648",
+    );
+}
+
+#[test]
 fn diverging_branches_do_not_determine_interface_receivers() {
     run(
         r#"

@@ -362,6 +362,43 @@ fn imports_are_visible_only_next_round_and_generated_generators_are_ordinary_mod
 }
 
 #[test]
+fn transformation_calls_resolve_imports_in_the_defining_module() {
+    let p = Project::new(
+        r#"
+        import /num as num;
+        import /unwrap;
+        import ./genlib as g;
+        fn main() -> void { if (@(g::size){abc} != 3) { abort(); } }
+        "#,
+    );
+    let rule = r#"
+        import /meta as m;
+        export fn size(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
+            let digits = num::format_radix(len(m::bytes(f)), 10).unwrap();
+            let @out = m::text("");
+            m::emit(&mut out, &digits[..]);
+            m::replace(move out)
+        }
+    "#;
+    p.write("genlib", rule);
+    let error = p.reject("unknown module alias or enum `num`");
+    assert!(
+        error.contains("genlib.lang")
+            && error.contains("while expanding")
+            && error.contains("import the module under that alias"),
+        "{error}"
+    );
+    p.write("genlib", &format!("import /num as num;{rule}"));
+    let error = p.reject("no field or visible selector named `unwrap`");
+    assert!(error.contains(".alias::unwrap("), "{error}");
+    p.write(
+        "genlib",
+        &format!("import /num as num; import /unwrap;{rule}"),
+    );
+    p.run();
+}
+
+#[test]
 fn inline_closures_and_nested_header_sites_use_synthetic_scope() {
     let p = Project::new(
         r#"

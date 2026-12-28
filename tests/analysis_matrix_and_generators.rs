@@ -123,8 +123,131 @@ fn saved_assignment_destination_is_invalidated_by_rhs() {
 }
 
 #[test]
+fn a_consumed_field_does_not_invalidate_its_slot_or_another_capture() {
+    program::run(
+        "replace_box.lang",
+        r#"
+struct Pair { data: Box<i64>; tag: i64; }
+fn replace(vacant p: &mut Pair) -> Result<void, i64> {
+    let old = move (*p).data;
+    (*p).data = boxed(unbox(move old) + (*p).tag);
+    Result::Ok(())
+}
+fn main() -> void {
+    let @pair = Pair { data: boxed(5), tag: 7 };
+    match (replace(vacant &mut pair)) {
+        Result::Ok(()) => { if (*pair.data != 12) { abort(); } },
+        Result::Err(_) => abort(),
+    }
+}
+"#,
+    );
+    program::run(
+        "join_capture.lang",
+        r#"
+fn main() -> void {
+    let @fee = 2;
+    let done = spawn(|| 6);
+    let @add = || with (task = move done, p = &mut fee) {
+        *p += join(move task);
+        *p
+    };
+    if (add() != 8) { abort(); }
+}
+"#,
+    );
+}
+
+#[test]
+fn a_saved_assignment_tracks_mutation_through_a_task_or_an_aggregate_argument() {
+    for argument in ["move (*p).items", "&mut *(*p).items"] {
+        let source = format!(
+            r#"
+            struct Input {{ items: &mut Array<i64>; }}
+            fn shift(xs: &mut Array<i64>) -> i64 {{ remove(move xs, 0) }}
+            fn main() -> void {{
+                let @values = [1, 2];
+                let @input = Input {{ items: &mut values }};
+                let p = &mut input;
+                values[1] = shift({argument});
+            }}"#
+        );
+        let nested = source
+            .replace(
+                "let p = &mut input;",
+                "let @r = &mut input; let p = &mut r;",
+            )
+            .replace("(*p).items", "(**p).items");
+        for invalid in [&source, &nested] {
+            let errors = compile_source("borrowed_record.lang", invalid).unwrap_err();
+            assert_eq!(errors[0].code.code(), "C009", "{errors:?}");
+        }
+        program::run(
+            "borrowed_reader.lang",
+            &source.replace("remove(move xs, 0)", "xs[0]"),
+        );
+    }
+    for source in [
+        r#"
+fn main() -> void {
+    let @seed = [0];
+    let @f = || with (values = [1, 2], other = &mut seed) {
+        other = &mut values;
+        values[1] = remove(move other, 0);
+    };
+    f();
+}
+"#,
+        r#"
+fn main() -> void {
+    let @values = [1, 2];
+    let task = spawn(|| with (p = &mut values) remove(move p, 0));
+    values[1] = join(move task);
+}
+"#,
+        r#"
+struct Input { items: &mut Array<i64>; }
+fn shift(d: Box<Input>) -> i64 { remove(move (*d).items, 0) }
+fn main() -> void {
+    let @values = [1, 2];
+    values[1] = shift(boxed(Input { items: &mut values }));
+}
+"#,
+        r#"
+struct Input { items: &mut Array<i64>; }
+fn shift(d: Input) -> i64 { remove(&mut *d.items, 0) }
+fn main() -> void {
+    let @values = [1, 2];
+    values[1] = shift(Input { items: &mut values });
+}
+"#,
+        r#"
+struct Input { items: &mut Array<i64>; }
+fn shift(d: &mut Input) -> i64 { remove(&mut *(*d).items, 0) }
+fn forward(@d: Input) -> i64 { shift(&mut d) }
+fn main() -> void {
+    let @values = [1, 2];
+    values[1] = forward(Input { items: &mut values });
+}
+"#,
+    ] {
+        let errors = compile_source("invalidated_slot.lang", source).unwrap_err();
+        assert_eq!(errors[0].code.code(), "C009", "{errors:?}");
+    }
+}
+
+#[test]
 fn valid_saved_assignment_destinations_remain_accepted() {
     for (name, source) in [
+        (
+            "saved_aggregate_reader.lang",
+            "struct Input { items: &mut Array<i64>; }
+             fn read(d: Input) -> i64 { (*d.items)[0] }
+             fn main() -> void {
+                 let @values = [1, 2];
+                 values[1] = read(Input { items: &mut values });
+             }",
+        ),
         (
             "saved_helper_writes_sibling.lang",
             "struct Pair { a: Array<i64>; b: Array<i64>; }

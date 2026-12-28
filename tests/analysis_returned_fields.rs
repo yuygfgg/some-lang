@@ -5,6 +5,47 @@ pub mod program;
 
 use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
 
+#[test]
+fn a_forwarded_column_and_slice_origin_select_the_stored_reference() {
+    let source = r#"
+struct Cell { n: &i64; other: &i64; }
+struct Row { cells: [Cell; 2]; }
+fn get(rows: &[Row], j: usize) -> &i64 { rows[0].cells[j].n }
+fn at(rows: &[Row], i: usize, j: usize) -> &i64 { get(&rows[i..], j) }
+fn main() -> void {
+    let @x = 1;
+    let @y = 2;
+    let @z = 3;
+    let rows = [
+        Row { cells: [Cell { n: &x, other: &z }, Cell { n: &x, other: &z }] },
+        Row { cells: [Cell { n: &x, other: &z }, Cell { n: &y, other: &z }] }
+    ];
+    let a = at(&rows[..], 0, 0);
+    let b = at(&rows[..], 1, 1);
+    drop rows;
+    z = 4;
+    if (*a != 1) { abort(); }
+    drop a;
+    x = 5;
+    if (*b != 2) { abort(); }
+    drop b;
+    y = 6;
+}
+"#;
+    program::run("external_field.lang", source);
+    for bad in [
+        source.replace("x = 5;", "y = 5;"),
+        source.replace("1, 1);", "0, 1);"),
+        source.replace("1, 1);", "1, 0);"),
+        source.replace(
+            "j: usize) -> &i64 { rows",
+            "@j: usize) -> &i64 { j = 0; rows",
+        ),
+    ] {
+        program::capability_rejection("live_external_field.lang", &bad);
+    }
+}
+
 const ACCESSORS: &str = r#"
 struct Settings { values: Array<i64>; }
 struct Panel { settings: Settings; title: Array<u8>; }
@@ -17,6 +58,31 @@ fn main() -> void {
     EDIT
 }
 "#;
+
+#[test]
+fn consuming_a_returned_field_restores_the_enclosing_owners_access() {
+    let source = r#"
+        import /collections;
+        struct Counter { n: i64; }
+        fn add(c: &mut Counter) -> void { (*c).n = (*c).n + 1; }
+        fn main() -> void {
+            let @rows = map::<i64, Counter>();
+            for (key in [1, 1, 1]) {
+                match (rows.get_mut(key)) {
+                    Option::Some(c) => add(move c),
+                    Option::None => { let _ = rows.insert(key, Counter { n: 0 }); },
+                }
+            }
+            match (rows.get(1)) {
+                Option::Some(c) => { if ((*c).n != 2) { abort(); } },
+                _ => abort(),
+            }
+        }
+    "#;
+    program::run("release_owner.lang", source);
+    let invalid = source.replace("add(move c)", "{ drop rows; add(move c); }");
+    program::capability_rejection("keep_owner.lang", &invalid);
+}
 
 #[test]
 fn a_returned_record_is_the_base_for_the_next_field_access() {

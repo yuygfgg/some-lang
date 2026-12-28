@@ -204,6 +204,34 @@ fn returned_reborrow_suspends_the_surviving_parent() {
 }
 
 #[test]
+fn a_compound_update_can_delegate_a_disjoint_field() {
+    let source = r#"
+        struct Pair { left: i64; right: i64; }
+        fn update(p: &mut Pair) -> void {
+            let left = &mut (*p).left;
+            (*p).right += *left;
+            *left += 1;
+            drop left;
+            (*p).right += (*p).left;
+        }
+        fn main() -> void {
+            let @pair = Pair { left: 1, right: 2 };
+            update(&mut pair);
+            if (pair.right != 5) { abort(); }
+        }
+    "#;
+    accepts_and_runs("compound_sibling.lang", source);
+    rejects(
+        "compound_overlap.lang",
+        &source.replace("right += *left", "left += *left"),
+    );
+    rejects(
+        "compound_vacancy.lang",
+        &source.replace("let left =", "let old = move (*p).right; let left ="),
+    );
+}
+
+#[test]
 fn a_field_child_suspends_all_access_through_the_parent_reference() {
     let source = "import /fmt/raw as out;\n\
          struct S { a: i64; b: i64; }\n\

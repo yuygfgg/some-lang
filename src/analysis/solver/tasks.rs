@@ -50,15 +50,31 @@ fn pending_children(
     if !owned || (!group && sites.is_empty()) {
         return None;
     }
-    Some(
-        sites
-            .into_iter()
-            .map(|((body, point), children)| Enrollment {
-                required: group && must.contains(&MustFact::Enrolled(holder, body, point)),
-                children,
-            })
-            .collect(),
-    )
+    let mut enrollments = Vec::new();
+    for ((body, point), children) in sites {
+        // Two calls of a spawn helper can both be required. Only a
+        // definite child may replace the pre-drain value unconditionally.
+        let mut required = group && must.contains(&MustFact::Enrolled(holder, body, point));
+        let mut choices = Vec::new();
+        for child in children {
+            if group && must.contains(&MustFact::EnrolledChild(holder, body, point, child)) {
+                enrollments.push(Enrollment {
+                    required: true,
+                    children: vec![child],
+                });
+                required = false;
+            } else {
+                choices.push(child);
+            }
+        }
+        if !choices.is_empty() {
+            enrollments.push(Enrollment {
+                required,
+                children: choices,
+            });
+        }
+    }
+    Some(enrollments)
 }
 
 impl ProgramSolver<'_> {

@@ -56,6 +56,27 @@ fn main() -> void {
 }
 
 #[test]
+fn a_compound_update_keeps_the_original_grant_during_a_partial_move() {
+    let source = r#"
+        struct Entry { item: Box<i64>; hits: i64; name: &i64; }
+        fn update(row: &mut Entry) -> void {
+            let item = move (*row).item;
+            (*row).hits += 1;
+            (*row).item = move item;
+        }
+        fn index() -> usize { 0 }
+        fn main() -> void {
+            let name = 1;
+            let @rows = array::<Entry>();
+            push(&mut rows, Entry { item: boxed(2), hits: 0, name: &name });
+            update(&mut rows[index()]);
+            if (rows[0].hits != 1 || *rows[0].item != 2) { abort(); }
+        }
+    "#;
+    program::run("update_sibling.lang", source);
+}
+
+#[test]
 fn disjoint_moves_through_one_grant_leave_separate_vacancies() {
     let source = r#"
 struct Row { a: Box<i64>; b: Box<i64>; name: &i64; }
