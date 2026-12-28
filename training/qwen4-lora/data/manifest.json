@@ -1,0 +1,226 @@
+{
+  "format": 1,
+  "stages": [
+    {
+      "name": "foundation",
+      "model": "Qwen/Qwen4-35B-A3B:peft:262144",
+      "seed": 42,
+      "rank": 32,
+      "steps": 70,
+      "lr_peak": 0.0001,
+      "schedule_steps": 70,
+      "shares": {
+        "sft": 0.4,
+        "trace": 0.25,
+        "some_agent": 0.08,
+        "some_direct": 0.02,
+        "code_py": 0.04,
+        "code_cpp": 0.05,
+        "code_rs": 0.06,
+        "general_swe": 0.03,
+        "general_tools": 0.02,
+        "general_chat": 0.05
+      },
+      "totals": {
+        "rows": 3478,
+        "inputs": 20763022,
+        "targets": 7065289
+      },
+      "sha256": "bda165ed89b007fb8f0f42c804513fc0c8b1f573db52d71c1789cbc90a004322"
+    },
+    {
+      "name": "practice",
+      "model": "Qwen/Qwen4-35B-A3B",
+      "seed": 123,
+      "rank": 32,
+      "steps": 78,
+      "lr_peak": 0.00024,
+      "schedule_steps": 156,
+      "shares": {
+        "sft": 0.47,
+        "trace": 0.1,
+        "some_agent": 0.08,
+        "some_direct": 0.02,
+        "code_py": 0.04,
+        "code_cpp": 0.05,
+        "code_rs": 0.06,
+        "general_swe": 0.03,
+        "general_tools": 0.02,
+        "general_chat": 0.05,
+        "some_note": 0.08
+      },
+      "totals": {
+        "rows": 4096,
+        "inputs": 11160947,
+        "targets": 3650828
+      },
+      "sha256": "3855b66f3ba303a4af87c4531e8008c049a43cf86bb30b38dac30cbc7db2d1c8"
+    },
+    {
+      "name": "language",
+      "model": "Qwen/Qwen4-35B-A3B",
+      "seed": 124,
+      "rank": 32,
+      "steps": 24,
+      "lr_peak": 9e-05,
+      "schedule_steps": 24,
+      "shares": {
+        "sft": 0.235,
+        "trace": 0.1,
+        "some_agent": 0.1,
+        "some_direct": 0.02,
+        "code_py": 0.04,
+        "code_cpp": 0.05,
+        "code_rs": 0.06,
+        "general_swe": 0.03,
+        "general_tools": 0.02,
+        "general_chat": 0.05,
+        "some_note": 0.045,
+        "language": 0.06,
+        "understanding": 0.19
+      },
+      "totals": {
+        "rows": 2001,
+        "inputs": 3803033,
+        "targets": 1249640
+      },
+      "sha256": "3b990eb7a74a151d04334a660ff37d6bd334d20aa08ce3c7199896c24ac9ce5d"
+    },
+    {
+      "name": "concepts",
+      "model": "Qwen/Qwen4-35B-A3B",
+      "seed": 125,
+      "rank": 32,
+      "steps": 12,
+      "lr_peak": 8e-05,
+      "schedule_steps": 12,
+      "shares": {
+        "sft": 0.235,
+        "trace": 0.1,
+        "some_agent": 0.1,
+        "some_direct": 0.02,
+        "code_py": 0.04,
+        "code_cpp": 0.05,
+        "code_rs": 0.06,
+        "general_swe": 0.03,
+        "general_tools": 0.02,
+        "general_chat": 0.05,
+        "some_note": 0.045,
+        "language": 0.06,
+        "understanding": 0.19
+      },
+      "totals": {
+        "rows": 931,
+        "inputs": 1755198,
+        "targets": 623332
+      },
+      "sha256": "4b39ed01b34bd5dbc52d465a3693b772a9f46180503507fa057e533189d698fc"
+    },
+    {
+      "name": "completion",
+      "model": "Qwen/Qwen4-35B-A3B",
+      "seed": 126,
+      "rank": 32,
+      "steps": 78,
+      "lr_peak": 8e-05,
+      "schedule_steps": 78,
+      "shares": {
+        "continuation": 0.2,
+        "infill": 0.15,
+        "implementation": 0.1,
+        "distill": 0.05,
+        "sft": 0.1,
+        "trace": 0.1,
+        "some_agent": 0.1,
+        "some_note": 0.03,
+        "some_direct": 0.02,
+        "code_py": 0.04,
+        "code_cpp": 0.05,
+        "code_rs": 0.06
+      },
+      "totals": {
+        "rows": 11293,
+        "inputs": 11886419,
+        "targets": 3710021
+      },
+      "sha256": "5a2c7743bc89cfd4cef5443e7aa6a9ef4dae8fc2f8eacdf94f7d7f67aad57660"
+    },
+    {
+      "name": "review",
+      "model": "Qwen/Qwen4-35B-A3B",
+      "seed": 127,
+      "rank": 32,
+      "steps": 16,
+      "lr_peak": 5e-05,
+      "schedule_steps": 16,
+      "shares": {
+        "sft": 0.24,
+        "some_note": 0.04,
+        "continuation": 0.05,
+        "infill": 0.04,
+        "implementation": 0.03,
+        "some_agent": 0.08,
+        "some_direct": 0.02,
+        "trace": 0.04,
+        "understanding": 0.18,
+        "code_py": 0.04,
+        "code_cpp": 0.05,
+        "code_rs": 0.09,
+        "nv_python": 0.06,
+        "nv_cpp": 0.04
+      },
+      "totals": {
+        "rows": 2223,
+        "inputs": 2161428,
+        "targets": 870323
+      },
+      "sha256": "436ded649b4f2b625358b2f038a3dafd0464f4743fc7c7f892fc0bea973fafc5"
+    }
+  ],
+  "files": {
+    "candidate.jsonl.gz": "8b98c802430eb0ec330d68ff919c452121287202fcd7931dc2bd12f7eeb925ef",
+    "code_cpp.jsonl.gz": "0957b54b707e56ee598a4d02e05f71dd1b68624ec05e4356f5a5756eb7c91083",
+    "code_py.jsonl.gz": "3d65b4808c491d0729a111a91d41a41b3dd199ba67d2014f7283db26dc656f80",
+    "code_rs.jsonl.gz": "2274905bae75558ff77f0694fb4c973ca0fcb4143157ffa698253800ef5719c2",
+    "continuation.jsonl.gz": "b27ab174a633ee11499b06a7c054d39658d2742abc2df41340d4c2ef2169d530",
+    "distill.jsonl.gz": "52ea7c2100d6580ef5b35663fe294897550c74f0a9dbe6eb72034700cb96955e",
+    "implementation.jsonl.gz": "6c5fdf58b74681dccf5d04aa8cfeb6131879789c3e3a82a622e0bdd40bff0864",
+    "infill.jsonl.gz": "9b26f2511bcb0aff4cc328447942d578d9e17ad75ff60e8291baa55f7c87fb9c",
+    "language.jsonl.gz": "978b68bd9d7eec82b8e59aaaf06abe8650d080df4a8a61ec76f08dfaa6e51fd5",
+    "partial.jsonl.gz": "533dfc2c4ae511fd011db6327afe86b04384acb4249535654a222ea910ccba54",
+    "sft.jsonl.gz": "3d5c011b058020d62d5dfc31c89effe01a1c1a8dec87c6bab82dc7ad2a7726e5",
+    "some_agent.jsonl.gz": "49520c2a1015ef66279f2d621b85824aebce3d142b771108b6af0604f74734c6",
+    "some_direct.jsonl.gz": "23c557cb2a3e9bf97508a4a910f3a546ed4f6461cff9771b68d867916a2d1e4e",
+    "some_note.jsonl.gz": "a60d56cd7803a03b548eb59934c05e3dc7b1a27600032cd4a012d63c6878fd0b",
+    "understanding.jsonl.gz": "88c6653c830a467873e9d047c0269191e156e3596380a3cf5196989cca39d989",
+    "foundation.json": "91d7ea2f9de4209acc4dd239325c77abdcde94dcd8d96cfa1dddb9e710203dd3",
+    "practice.json": "421a6d288524994a9949a28c38a7652351d28c984bf400e19c807c1c1e4fcfa7",
+    "language.json": "9abc85bddb4edb52a85fb3a71de1f1a626a2f5494b831ab24b2b6caf9199d900",
+    "concepts.json": "22c3163a717798c6f52cbb055271e4e67d5a2a78718c2c04f6e41edfd3687fed",
+    "completion.json": "63a02fac09cb997bc108a269a2c786278a220c43ca0c108404a5f6356859ac2f",
+    "review.json": "81d7f2025ab2f023dbaa61a8dce86d1cd4cf29de3da006121081e2a216036f79",
+    "external.json": "019f0490ff8f6d6b693e029567c717cdf2dbd68d7233967b2cf7333c2bf96ee7"
+  },
+  "rows": {
+    "candidate": 118,
+    "code_cpp": 201,
+    "code_py": 199,
+    "code_rs": 202,
+    "continuation": 2143,
+    "distill": 116,
+    "general_chat": 131,
+    "general_swe": 23,
+    "general_tools": 43,
+    "implementation": 1715,
+    "infill": 3536,
+    "language": 211,
+    "nv_cpp": 33,
+    "nv_python": 80,
+    "partial": 27,
+    "sft": 2260,
+    "some_agent": 354,
+    "some_direct": 130,
+    "some_note": 478,
+    "understanding": 716
+  }
+}
