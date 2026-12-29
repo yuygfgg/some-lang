@@ -70,7 +70,7 @@ fn append_positions(slot: SlotId) -> std::ops::RangeInclusive<MustFact> {
 /// several caller slots must also agree on one position.
 pub(in crate::analysis) fn append_position(must: &MustSet, slot: SlotId) -> Option<u64> {
     let mut position = must.contains(&MustFact::EmptyArray(slot)).then_some(0);
-    for &fact in must.range(append_positions(slot)) {
+    for &fact in must.details().range(append_positions(slot)) {
         let MustFact::AppendPosition(_, index) = fact else {
             continue;
         };
@@ -82,7 +82,7 @@ pub(in crate::analysis) fn append_position(must: &MustSet, slot: SlotId) -> Opti
 }
 
 pub(in crate::analysis) fn forget_append_position(must: &mut MustSet, slot: SlotId) {
-    while let Some(&fact) = must.range(append_positions(slot)).next() {
+    while let Some(&fact) = must.details().range(append_positions(slot)).next() {
         must.remove(&fact);
     }
 }

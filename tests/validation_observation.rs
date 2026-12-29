@@ -6,9 +6,7 @@ pub mod program;
 use std::collections::BTreeSet;
 
 use program::checked;
-use some_lang::analysis::{
-    AbstractState, BaseState, CardinalityClass, InitAlternative, MayFact, MustFact,
-};
+use some_lang::analysis::{AbstractState, CardinalityClass, InitAlternative, MayFact, MustFact};
 use some_lang::driver::build_runtime_program;
 use some_lang::ids::{CellId, LocalId, ProgramPoint};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine, RuntimeValue};
@@ -304,11 +302,9 @@ fn exclusive_loan_suspends_observed_capabilities() {
                 };
                 let mut wrong = AbstractState::new();
                 for (key, base) in state.iter() {
-                    if let BaseState::Reachable { may, must } = base {
-                        let mut must = must.clone();
-                        must.insert(MustFact::can_read(*slot));
-                        wrong.insert(key.clone(), BaseState::reachable(may.clone(), must));
-                    }
+                    let mut altered = base.clone();
+                    altered.insert_must(MustFact::can_read(*slot));
+                    wrong.insert(key.clone(), altered);
                 }
                 let report = check_observation(&observation, &wrong);
                 if !report.mismatches.iter().any(|mismatch| {

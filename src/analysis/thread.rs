@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::facts::{DependencyTarget, MayFact, MustFact, SharedLoanSummary};
 use super::shape::ContextShape;
-use super::state::AbstractState;
+use super::state::{AbstractState, MaySet, MustSet};
 use crate::ids::{SlotId, TypeId};
 use crate::types::definitions::{BuiltinType, Definitions};
 use crate::types::markers::{marker_property, nominal_contract, Marker};
@@ -114,7 +114,7 @@ impl Contract {
         }
     }
 
-    pub(super) fn replace_restrictions(self, slot: SlotId, may: &mut BTreeSet<MayFact>) {
+    pub(super) fn replace_restrictions(self, slot: SlotId, may: &mut MaySet) {
         clear_restrictions(slot, may);
         self.introduce(slot, may);
     }
@@ -123,7 +123,7 @@ impl Contract {
         self.send == Some(false) || self.sync == Some(false)
     }
 
-    pub(super) fn introduce(self, slot: SlotId, may: &mut BTreeSet<MayFact>) {
+    pub(super) fn introduce(self, slot: SlotId, may: &mut MaySet) {
         for access in [Marker::Send, Marker::Sync] {
             if self.get(access) == Some(false) {
                 may.insert(dependency(slot, access));
@@ -132,7 +132,7 @@ impl Contract {
     }
 }
 
-pub(super) fn clear_restrictions(slot: SlotId, may: &mut BTreeSet<MayFact>) {
+pub(super) fn clear_restrictions(slot: SlotId, may: &mut MaySet) {
     for marker in [Marker::Send, Marker::Sync] {
         may.remove(&dependency(slot, marker));
     }
@@ -240,8 +240,8 @@ fn children(shape: &ContextShape, slot: SlotId) -> impl Iterator<Item = SlotId> 
 
 fn referents<'a>(
     shape: &'a ContextShape,
-    may: &'a BTreeSet<MayFact>,
-    must: &'a BTreeSet<MustFact>,
+    may: &'a MaySet,
+    must: &'a MustSet,
     slot: SlotId,
 ) -> impl Iterator<Item = (RefMode, SlotId, Option<SharedLoanSummary>)> + 'a {
     may.iter()
@@ -251,9 +251,7 @@ fn referents<'a>(
         })
         .flat_map(move |(loan, covered)| {
             let mode = super::transfer::loan_access_mode(shape, may, must, slot, loan);
-            super::transfer::loan_targets(may, &[loan])
-                .into_iter()
-                .map(move |target| (mode, target, covered))
+            may.targets(loan).map(move |target| (mode, target, covered))
         })
 }
 
@@ -262,8 +260,8 @@ fn referents<'a>(
 /// this worker additional access to the lender or its other clients.
 fn blocked(
     shape: &ContextShape,
-    may: &BTreeSet<MayFact>,
-    must: &BTreeSet<MustFact>,
+    may: &MaySet,
+    must: &MustSet,
     root: SlotId,
     access: Marker,
 ) -> bool {
@@ -303,8 +301,8 @@ fn blocked(
 /// erases the field types. Borrow and lifetime facts stay on the carrier.
 pub(super) fn summary(
     shape: &ContextShape,
-    may: &BTreeSet<MayFact>,
-    must: &BTreeSet<MustFact>,
+    may: &MaySet,
+    must: &MustSet,
     slot: SlotId,
 ) -> Contract {
     Contract {
@@ -314,12 +312,7 @@ pub(super) fn summary(
     }
 }
 
-pub(super) fn can_send(
-    shape: &ContextShape,
-    may: &BTreeSet<MayFact>,
-    must: &BTreeSet<MustFact>,
-    slot: SlotId,
-) -> bool {
+pub(super) fn can_send(shape: &ContextShape, may: &MaySet, must: &MustSet, slot: SlotId) -> bool {
     !blocked(shape, may, must, slot, Marker::Send)
 }
 

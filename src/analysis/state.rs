@@ -24,10 +24,22 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::ids::{SlotId, TypeId};
+use crate::ids::SlotId;
 
 use super::facts::{InitAlternative, MayFact, MustFact};
 use super::partitions::PartitionKey;
+
+mod may;
+mod must;
+mod roles;
+mod set;
+pub use must::MustSet;
+pub(super) use must::Projection as FactProjection;
+pub(super) use roles::RoleMask;
+pub use set::FactSet;
+
+/// The possible facts in one reachable partition.
+pub type MaySet = FactSet<MayFact>;
 
 /// A structural contradiction in a raw may/must fact pair.
 ///
@@ -91,9 +103,9 @@ pub enum BaseState {
     /// A reachable state with possible and guaranteed facts.
     Reachable {
         /// Possible facts.
-        may: BTreeSet<MayFact>,
+        may: MaySet,
         /// Guaranteed facts.
-        must: BTreeSet<MustFact>,
+        must: MustSet,
     },
 }
 
@@ -104,7 +116,12 @@ impl BaseState {
     }
 
     /// Build a canonical reachable state, then normalize it.
-    pub fn reachable(mut may: BTreeSet<MayFact>, mut must: BTreeSet<MustFact>) -> Self {
+    pub fn reachable(may: BTreeSet<MayFact>, must: BTreeSet<MustFact>) -> Self {
+        Self::from_sets(may.into_iter().collect(), must.into_iter().collect())
+    }
+
+    /// Normalize the two fact sets and take ownership of their storage.
+    pub fn from_sets(mut may: MaySet, mut must: MustSet) -> Self {
         normalize_sets(&mut may, &mut must);
         Self::Reachable { may, must }
     }
@@ -115,7 +132,7 @@ impl BaseState {
     }
 
     /// Borrow the may set, or `None` when unreachable.
-    pub fn may(&self) -> Option<&BTreeSet<MayFact>> {
+    pub fn may(&self) -> Option<&MaySet> {
         match self {
             Self::Unreachable => None,
             Self::Reachable { may, .. } => Some(may),
@@ -123,7 +140,7 @@ impl BaseState {
     }
 
     /// Borrow the must set, or `None` when unreachable.
-    pub fn must(&self) -> Option<&BTreeSet<MustFact>> {
+    pub fn must(&self) -> Option<&MustSet> {
         match self {
             Self::Unreachable => None,
             Self::Reachable { must, .. } => Some(must),
@@ -135,6 +152,14 @@ impl BaseState {
         match self {
             Self::Unreachable => 0,
             Self::Reachable { may, must } => may.len() + must.len(),
+        }
+    }
+
+    /// Store consecutive guarantees as one run in a history or suspended caller.
+    pub(super) fn stored_facts(&self) -> usize {
+        match self {
+            Self::Unreachable => 0,
+            Self::Reachable { may, must } => may.len() + must.runs(),
         }
     }
 
@@ -171,8 +196,8 @@ impl BaseState {
                 },
             ) => {
                 let may = left_may.union(right_may).copied().collect();
-                let must = left_must.intersection(right_must).copied().collect();
-                Self::reachable(may, must)
+                let must = left_must.intersection(right_must);
+                Self::from_sets(may, must)
             }
         }
     }
@@ -194,7 +219,7 @@ impl BaseState {
     pub fn check_consistency(&self) -> Result<(), ConsistencyError> {
         match self {
             Self::Unreachable => Ok(()),
-            Self::Reachable { may, must } => Self::validate_sets(may, must),
+            Self::Reachable { may, must } => Self::validate(may, must),
         }
     }
 
@@ -206,6 +231,13 @@ impl BaseState {
         may: &BTreeSet<MayFact>,
         must: &BTreeSet<MustFact>,
     ) -> Result<(), ConsistencyError> {
+        Self::validate(
+            &may.iter().copied().collect(),
+            &must.iter().copied().collect(),
+        )
+    }
+
+    fn validate(may: &MaySet, must: &MustSet) -> Result<(), ConsistencyError> {
         let full_slots = slots_with_must(must, |fact| match fact {
             MustFact::Full(slot) => Some(*slot),
             _ => None,
@@ -395,7 +427,7 @@ impl AbstractState {
 
     /// A state with one empty reachable entry.
     pub fn reachable(key: PartitionKey) -> Self {
-        Self::single(key, BaseState::reachable(BTreeSet::new(), BTreeSet::new()))
+        Self::single(key, BaseState::from_sets(MaySet::new(), MustSet::new()))
     }
 
     /// Insert or replace a partition entry. Unreachable entries are absorbed.
@@ -419,8 +451,7 @@ impl AbstractState {
         }
         match self.entries.get_mut(&key) {
             Some(existing) => {
-                let joined = existing.join(&base);
-                *existing = joined.normalized();
+                *existing = existing.join(&base).normalized();
             }
             None => self.insert(key, base),
         }
@@ -451,14 +482,14 @@ impl AbstractState {
     pub fn insert_reachable(&mut self, key: PartitionKey) {
         self.entries
             .entry(key)
-            .or_insert_with(|| BaseState::reachable(BTreeSet::new(), BTreeSet::new()));
+            .or_insert_with(|| BaseState::from_sets(MaySet::new(), MustSet::new()));
     }
 
     /// Get or create a reachable entry for `key`.
     pub fn entry_or_insert_reachable(&mut self, key: &PartitionKey) -> &mut BaseState {
         self.entries
             .entry(key.clone())
-            .or_insert_with(|| BaseState::reachable(BTreeSet::new(), BTreeSet::new()))
+            .or_insert_with(|| BaseState::from_sets(MaySet::new(), MustSet::new()))
     }
 
     /// Borrow the entry for `key`.
@@ -561,19 +592,10 @@ impl AbstractState {
 
     /// Normalize every entry and drop unreachable ones.
     pub fn normalize(&mut self) {
-        let keys: Vec<PartitionKey> = self.entries.keys().cloned().collect();
-        for key in keys {
-            let remove = match self.entries.get_mut(&key) {
-                Some(base) => {
-                    base.normalize();
-                    base.is_unreachable()
-                }
-                None => false,
-            };
-            if remove {
-                self.entries.remove(&key);
-            }
-        }
+        self.entries.retain(|_, base| {
+            base.normalize();
+            !base.is_unreachable()
+        });
     }
 
     /// Return a normalized copy.
@@ -605,47 +627,25 @@ impl fmt::Display for AbstractState {
     }
 }
 
-// Most transfers already use canonical facts. Keep the tree intact until a
+// Most transfers already use canonical facts. Keep the set intact until a
 // symmetric pair actually needs reordering.
-fn canonicalize<T: Copy + Ord>(facts: &mut BTreeSet<T>, canonical: impl Fn(T) -> T) {
+fn canonicalize<T: Copy + Ord>(facts: &mut FactSet<T>, canonical: impl Fn(T) -> T) {
     if facts.iter().any(|&fact| fact != canonical(fact)) {
         *facts = std::mem::take(facts).into_iter().map(canonical).collect();
     }
 }
 
-fn normalize_sets(may: &mut BTreeSet<MayFact>, must: &mut BTreeSet<MustFact>) {
+fn normalize_sets(may: &mut MaySet, must: &mut MustSet) {
     canonicalize(may, MayFact::canonicalize);
-    canonicalize(must, MustFact::canonicalize);
-
-    // Most fields are initialized. Probe their counterparts only for
-    // vacancies. The ordered ranges also skip unrelated storage facts.
-    let first = SlotId::from_u32(0);
-    let last = SlotId::from_u32(u32::MAX);
-    let mut payloads = Vec::new();
-    let conflicts: Vec<_> = must
-        .range(MustFact::Vacant(first)..=MustFact::Vacant(last))
-        .chain(must.range(MustFact::FieldVacant(first)..=MustFact::FieldVacant(last)))
-        .chain(must.range(
-            MustFact::VacantPayload(first, TypeId::from_u32(0))
-                ..=MustFact::VacantPayload(last, TypeId::from_u32(u32::MAX)),
-        ))
-        .filter_map(|&vacant| {
-            let full = match vacant {
-                MustFact::Vacant(slot) => MustFact::Full(slot),
-                MustFact::FieldVacant(slot) => MustFact::FieldFull(slot),
-                MustFact::VacantPayload(slot, _) => {
-                    payloads.push((slot, vacant));
-                    return None;
-                }
-                _ => return None,
-            };
-            must.contains(&full).then_some((full, vacant))
+    must.normalize();
+    let payloads: Vec<_> = must
+        .details()
+        .iter()
+        .filter_map(|&fact| match fact {
+            MustFact::VacantPayload(slot, _) => Some((slot, fact)),
+            _ => None,
         })
         .collect();
-    for (full, vacant) in conflicts {
-        must.remove(&full);
-        must.remove(&vacant);
-    }
     // Filling the payload or consuming its owner ends this vacancy.
     for (slot, fact) in payloads {
         if !must.contains(&MustFact::owns(slot))
@@ -672,14 +672,14 @@ fn normalize_sets(may: &mut BTreeSet<MayFact>, must: &mut BTreeSet<MustFact>) {
     });
 }
 
-fn slots_with_must<F>(must: &BTreeSet<MustFact>, extract: F) -> BTreeSet<SlotId>
+fn slots_with_must<F>(must: &MustSet, extract: F) -> BTreeSet<SlotId>
 where
     F: Fn(&MustFact) -> Option<SlotId>,
 {
-    must.iter().filter_map(extract).collect()
+    must.iter().filter_map(|fact| extract(&fact)).collect()
 }
 
-fn slots_with_may<F>(may: &BTreeSet<MayFact>, extract: F) -> BTreeSet<SlotId>
+fn slots_with_may<F>(may: &MaySet, extract: F) -> BTreeSet<SlotId>
 where
     F: Fn(&MayFact) -> Option<SlotId>,
 {
@@ -690,13 +690,14 @@ where
 mod tests {
     use super::*;
     use crate::analysis::facts::CardinalityClass;
+    use crate::ids::TypeId;
 
     fn slot(raw: u32) -> SlotId {
         SlotId::from_u32(raw)
     }
 
     fn empty_reachable() -> BaseState {
-        BaseState::reachable(BTreeSet::new(), BTreeSet::new())
+        BaseState::from_sets(MaySet::new(), MustSet::new())
     }
 
     #[test]
@@ -716,16 +717,16 @@ mod tests {
         for id in [0, u32::MAX] {
             let s = slot(id);
             let payload = MustFact::VacantPayload(s, TypeId::from_u32(id));
-            let mut facts = BTreeSet::from([MustFact::Owns(s), MustFact::Vacant(s), payload]);
-            normalize_sets(&mut BTreeSet::new(), &mut facts);
+            let mut facts = MustSet::from([MustFact::Owns(s), MustFact::Vacant(s), payload]);
+            normalize_sets(&mut MaySet::new(), &mut facts);
             assert!(facts.contains(&payload));
             facts.extend([
                 MustFact::Full(s),
                 MustFact::FieldFull(s),
                 MustFact::FieldVacant(s),
             ]);
-            normalize_sets(&mut BTreeSet::new(), &mut facts);
-            assert_eq!(facts, BTreeSet::from([MustFact::Owns(s)]));
+            normalize_sets(&mut MaySet::new(), &mut facts);
+            assert_eq!(facts, MustSet::from([MustFact::Owns(s)]));
         }
     }
 
@@ -762,8 +763,8 @@ mod tests {
             [field, MayFact::initialization(s, InitAlternative::Vacant)].into(),
             [full, MustFact::field_full(s), MustFact::field_vacant(s)].into(),
         );
-        assert_eq!(state.may().unwrap(), &BTreeSet::from([field]));
-        assert_eq!(state.must().unwrap(), &BTreeSet::from([full]));
+        assert_eq!(state.may().unwrap(), &MaySet::from([field]));
+        assert_eq!(state.must().unwrap(), &MustSet::from([full]));
         assert_eq!(state.clone().normalized(), state);
     }
 
@@ -772,12 +773,12 @@ mod tests {
         let pair = MustFact::SameSource(slot(0), slot(1));
         let reversed = MustFact::SameSource(slot(1), slot(0));
         let state = BaseState::reachable(BTreeSet::new(), [pair, reversed].into());
-        assert_eq!(state.must().unwrap(), &BTreeSet::from([pair]));
+        assert_eq!(state.must().unwrap(), &MustSet::from([pair]));
     }
 
     #[test]
     fn missing_full_is_not_vacancy() {
-        let state = BaseState::reachable(BTreeSet::new(), BTreeSet::new());
+        let state = BaseState::from_sets(MaySet::new(), MustSet::new());
         let must = state.must().unwrap();
         assert!(!must.contains(&MustFact::Full(slot(0))));
         assert!(!must.contains(&MustFact::Vacant(slot(0))));

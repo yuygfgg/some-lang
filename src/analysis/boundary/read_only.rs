@@ -179,7 +179,7 @@ impl Renaming {
                         rename_loan(fact, &loan)
                     })
                     .collect();
-                *must = must.iter().map(|&f| self.names.rename_must(f)).collect();
+                *must = must.iter().map(|f| self.names.rename_must(f)).collect();
             }
         }
     }

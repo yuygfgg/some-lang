@@ -307,3 +307,26 @@ fn equivalent_literal_calls_reuse_the_same_context() {
         .count();
     assert_eq!(calls, 1);
 }
+
+/// Run with `cargo test --release --test analysis_measurements gui_player -- --ignored --nocapture`.
+/// Read the counts without expanding every stored point or invoking the native backend.
+#[test]
+#[ignore = "large ownership analysis benchmark"]
+fn gui_player() {
+    use some_lang::driver::{check_main, compile_project};
+    use some_lang::source::SourceMap;
+    use std::path::Path;
+    use std::time::Instant;
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/gui_player/some.toml");
+    let program = compile_project(&mut SourceMap::new(), &manifest, None, None).unwrap();
+    let start = Instant::now();
+    let checked = check_main(program, &AnalysisLimits::default()).unwrap();
+    let elapsed = start.elapsed();
+    let analysis = &checked.report.analysis;
+    let counts = table_counts(&analysis.contexts, &analysis.waiters);
+    println!(
+        "measure gui_player: check-main={elapsed:?} contexts={} waiters={} stored-facts={} work-items={}",
+        counts.contexts, counts.waiters, counts.facts, analysis.processed_items
+    );
+}

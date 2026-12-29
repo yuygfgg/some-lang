@@ -242,6 +242,7 @@ pub(super) fn record(
 ) {
     if let Some(parent) = parent {
         let inherited: Vec<_> = must
+            .details()
             .iter()
             .filter_map(|&fact| match fact {
                 MustFact::Separate(left, right) if left == parent => Some(right),

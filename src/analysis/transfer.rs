@@ -36,7 +36,7 @@ use crate::analysis::shape::{
     view_snapshots, BorrowRoles, ContextShape, FieldStep, MemberKind, MemberStep,
     OwnershipConvention,
 };
-use crate::analysis::state::{AbstractState, BaseState};
+use crate::analysis::state::{AbstractState, BaseState, MaySet, MustSet, RoleMask};
 use crate::diagnostic::CapabilityCode as Code;
 use crate::ids::{
     BlockId, BodyId, DomainPortId, FrameStateId, GroupOriginId, ImplementationId, LoanRoleId,
@@ -69,9 +69,6 @@ use members::{
     transfer_erased_holder_facts, transfer_erased_holders, write_projection,
 };
 pub(super) use regions::separate_from;
-
-type MaySet = BTreeSet<MayFact>;
-type MustSet = BTreeSet<MustFact>;
 
 /// The kind of operation for which the analysis lacks a transfer rule.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -705,7 +702,7 @@ pub fn transfer_intrinsic_call(
             };
             for &label in shape.variant_labels(pos) {
                 if let ObservationLabel::Tag(variant) = label {
-                    let mut facts = BaseState::reachable(may.clone(), must.clone());
+                    let mut facts = BaseState::from_sets(may.clone(), must.clone());
                     if variant != tag {
                         if let BaseState::Reachable { may, must } = &mut facts {
                             for slot in subtree_slots(shape, *payload) {
@@ -730,7 +727,7 @@ pub fn transfer_intrinsic_call(
                     shape.variant_position_for_slot(slot),
                     shape.take_none_variant(slot),
                 ) {
-                    let present = BaseState::reachable(may, must);
+                    let present = BaseState::from_sets(may, must);
                     for &label in shape.variant_labels(position) {
                         if let ObservationLabel::Tag(variant) = label {
                             let state = if variant == none {
@@ -760,7 +757,7 @@ pub fn transfer_intrinsic_call(
                 }
             }
         }
-        let mut result = BaseState::reachable(may, must);
+        let mut result = BaseState::from_sets(may, must);
         result.normalize();
         output.insert_join(key, result);
     }
@@ -867,7 +864,7 @@ pub(super) fn spawn_child(
             may.insert(MayFact::Outstanding(slot, Join(body.id, point)));
         }
         may.insert(MayFact::Outstanding(owner, Child(child, body.id, point)));
-        next.insert_join(key.clone(), BaseState::reachable(may, must));
+        next.insert_join(key.clone(), BaseState::from_sets(may, must));
     }
     Ok(next)
 }
@@ -931,7 +928,7 @@ pub(super) fn consume_completion(
         ) {
             return None;
         }
-        output.insert_join(key, BaseState::reachable(may, must));
+        output.insert_join(key, BaseState::from_sets(may, must));
     }
     Some(output)
 }
@@ -1180,7 +1177,7 @@ fn apply_intrinsic(
                     }
                     let (mut possible, mut definite) = (may.clone(), must.clone());
                     push(array, &mut possible, &mut definite)?;
-                    joined = joined.join(&BaseState::reachable(possible, definite));
+                    joined = joined.join(&BaseState::from_sets(possible, definite));
                 }
                 let BaseState::Reachable {
                     may: possible,
@@ -1582,7 +1579,6 @@ fn check_unbox_payload(
         )
         .with_loan(shape, body, loan));
     }
-    let live = live_loans(may);
     let resume_loans: BTreeSet<LoanRoleId> = shape
         .resume_loans()
         .values()
@@ -1594,23 +1590,14 @@ fn check_unbox_payload(
         .chain(shape.field_descendants(source))
         .filter_map(|slot| shape.frame_value(slot).map(|schema| schema.internal))
         .collect();
-    for loan in &live {
-        let holders: BTreeSet<SlotId> = may
-            .iter()
-            .filter_map(|fact| match fact {
-                MayFact::HeldBy(candidate, holder, _) if candidate == loan => Some(*holder),
-                _ => None,
-            })
-            .collect();
-        let has_parent = may
-            .iter()
-            .any(|fact| matches!(fact, MayFact::Parent(child, _) if child == loan));
-        if shape.loan_mode(*loan).is_none()
-            && !has_parent
-            && holders.len() == 1
-            && holders.contains(&source)
+    for loan in may.live_loans() {
+        let mut holders = may.holders(loan);
+        if shape.loan_mode(loan).is_none()
+            && may.parents(loan).next().is_none()
+            && holders.next() == Some(source)
+            && holders.all(|holder| holder == source)
         {
-            roots.insert(*loan);
+            roots.insert(loan);
         }
     }
     let mut frame_owned = roots.clone();
@@ -1639,13 +1626,13 @@ fn check_unbox_payload(
         .any(|slot| {
             shape.is_generator_frame_slot(slot) && must.contains(&MustFact::frame_completed(slot))
         });
-    for loan in &live {
-        if shape.is_generator_internal_loan(*loan) || !loan_has_holder(may, *loan) {
+    for loan in may.live_loans() {
+        if shape.is_generator_internal_loan(loan) || !loan_has_holder(may, loan) {
             continue;
         }
-        let targets_payload = may.iter().any(|fact| {
-            matches!(fact, MayFact::Targets(candidate, target) if *candidate == *loan && slot_is_in_subtree(shape, *target, source))
-        });
+        let targets_payload = may
+            .targets(loan)
+            .any(|slot| slot_is_in_subtree(shape, slot, source));
         // A call summary may retain only the address/lifetime requirement and
         // drop the concrete target. A live loan with an address or lifetime
         // requirement and no surviving target evidence still pins the
@@ -1654,21 +1641,19 @@ fn check_unbox_payload(
         // reference cell, not that target, so it does not block the unbox.
         let has_payload_requirement = may.iter().any(|fact| match fact {
             MayFact::NeedsAddress(candidate, _) | MayFact::NeedsLifetime(candidate, _) => {
-                *candidate == *loan
+                *candidate == loan
             }
             _ => false,
         });
-        let has_any_target = may
-            .iter()
-            .any(|fact| matches!(fact, MayFact::Targets(candidate, _) if *candidate == *loan));
+        let has_any_target = may.targets(loan).next().is_some();
         if (targets_payload || (has_payload_requirement && !has_any_target))
-            && !frame_owned.contains(loan)
+            && !frame_owned.contains(&loan)
         {
             return Err(FailureReason::new(
                 Code::SurvivingDependency,
                 "cannot unbox this value while its contents may still be borrowed",
             )
-            .with_loan(shape, body, *loan)
+            .with_loan(shape, body, loan)
             .with_note("end the borrow before moving the contents out of the box"));
         }
     }
@@ -1728,7 +1713,7 @@ pub(crate) fn transfer_deferred_intrinsic_call(
         }
         install_reserved_slot(&mut must, destination_slot, false);
         let key = clear_carrier_label(shape, body, destination, shape.canonical_partition_key(key));
-        output.insert_join(key, BaseState::reachable(may, must));
+        output.insert_join(key, BaseState::from_sets(may, must));
     }
     CheckedEdges::success(vec![(continuation, output)])
 }
@@ -2081,7 +2066,7 @@ pub(super) fn exclusive_access(
         if !access.grants.insert(loan) || shape.loan_mode(loan) == Some(RefMode::Shared) {
             continue;
         }
-        for target in loan_targets(may, &[loan]) {
+        for target in may.targets(loan) {
             access.targets.insert(target, loan);
             // Only visible fields can lend another reference. A generator
             // releases its private frame locals as it advances.
@@ -2263,8 +2248,8 @@ fn shared_operation(
                 // A suspended frame can own a partially consumed iterator.
                 // Its saved locals are checked in the generator body. Only
                 // holes in the claim's value itself prevent publication.
-                let visible: BTreeSet<_> = shape.value_slots(slot).collect();
-                if has_hole(must, may, slot, |s| visible.contains(&s), |_| false) {
+                let visible = shape.value_slots(slot).collect();
+                if has_hole(must, may, slot, &visible, |_| false) {
                     return Err(FailureReason::new(
                         Code::PartialInitialization,
                         "restore all moved or missing fields before publishing this claim",
@@ -2357,7 +2342,8 @@ fn intrinsic_result(
 }
 
 fn shared_origins(must: &MustSet, slot: SlotId) -> impl Iterator<Item = GroupOriginId> + '_ {
-    must.range(MustFact::SharedOrigin(slot, GroupOriginId::from_u32(0))..)
+    must.details()
+        .range(MustFact::SharedOrigin(slot, GroupOriginId::from_u32(0))..)
         .map_while(move |fact| match *fact {
             MustFact::SharedOrigin(s, origin) if s == slot => Some(origin),
             _ => None,
@@ -2425,7 +2411,7 @@ fn install_group_slot(must: &mut MustSet, slot: SlotId, port: DomainPortId, writ
 }
 
 fn port_of(must: &MustSet, slot: SlotId) -> Option<DomainPortId> {
-    must.iter().find_map(|fact| match fact {
+    must.details().iter().find_map(|fact| match fact {
         MustFact::BelongsTo(candidate, port) if *candidate == slot => Some(*port),
         _ => None,
     })
@@ -2433,7 +2419,7 @@ fn port_of(must: &MustSet, slot: SlotId) -> Option<DomainPortId> {
 
 /// The current coverage mask for one source-domain port.
 fn cover_mask(must: &MustSet, port: DomainPortId) -> Option<GroupMask> {
-    must.iter().find_map(|fact| match fact {
+    must.details().iter().find_map(|fact| match fact {
         MustFact::Covers(candidate, groups) if *candidate == port => Some(*groups),
         _ => None,
     })
@@ -2441,7 +2427,9 @@ fn cover_mask(must: &MustSet, port: DomainPortId) -> Option<GroupMask> {
 
 /// Replace the coverage fact for one port. An empty mask removes the fact.
 fn set_cover(must: &mut MustSet, port: DomainPortId, groups: GroupMask) {
-    must.retain(|fact| !matches!(fact, MustFact::Covers(candidate, _) if *candidate == port));
+    must.retain_details(
+        |fact| !matches!(fact, MustFact::Covers(candidate, _) if *candidate == port),
+    );
     if !groups.is_empty() {
         must.insert(MustFact::covers(port, groups));
     }
@@ -2498,6 +2486,7 @@ fn rename_cover_role(must: &mut MustSet, old: GroupRoleId, new: GroupRoleId) {
         return;
     }
     let ports: Vec<DomainPortId> = must
+        .details()
         .iter()
         .filter_map(|fact| match fact {
             MustFact::Covers(port, mask) if mask.contains(old.raw()) => Some(*port),
@@ -2623,16 +2612,7 @@ fn all_loans_held(may: &MaySet, holder: SlotId) -> Vec<LoanRoleId> {
 }
 
 pub(super) fn loan_targets(may: &MaySet, loans: &[LoanRoleId]) -> BTreeSet<SlotId> {
-    let set: BTreeSet<LoanRoleId> = loans.iter().copied().collect();
-    let mut targets = BTreeSet::new();
-    for fact in may {
-        if let MayFact::Targets(loan, target) = fact {
-            if set.contains(loan) {
-                targets.insert(*target);
-            }
-        }
-    }
-    targets
+    loans.iter().flat_map(|&loan| may.targets(loan)).collect()
 }
 
 fn end_loans(may: &mut MaySet, loans: &BTreeSet<LoanRoleId>) {
@@ -2670,7 +2650,7 @@ fn transfer_domain_facts(must: &mut MustSet, source: SlotId, destination: SlotId
     if source == destination {
         return;
     }
-    let facts: Vec<MustFact> = must.iter().copied().collect();
+    let facts: Vec<MustFact> = must.details().iter().copied().collect();
     for fact in facts {
         match fact {
             MustFact::BelongsTo(slot, port) if slot == source => {
@@ -2695,7 +2675,7 @@ fn transfer_domain_facts(must: &mut MustSet, source: SlotId, destination: SlotId
 }
 
 fn remove_domain_slot_facts(must: &mut MustSet, slot: SlotId) {
-    must.retain(|fact| match fact {
+    must.retain_details(|fact| match fact {
         MustFact::BelongsTo(candidate, _) => *candidate != slot,
         MustFact::SameSource(left, right) => *left != slot && *right != slot,
         MustFact::Separate(left, right) => *left != slot && *right != slot,
@@ -2706,6 +2686,7 @@ fn remove_domain_slot_facts(must: &mut MustSet, slot: SlotId) {
 fn close_same_source(must: &mut MustSet) {
     loop {
         let facts: Vec<(SlotId, SlotId)> = must
+            .details()
             .iter()
             .filter_map(|fact| match fact {
                 MustFact::SameSource(left, right) => Some((*left, *right)),
@@ -2750,7 +2731,7 @@ fn same_source_walk(must: &MustSet, left: SlotId, right: SlotId) -> bool {
         if current == right {
             return true;
         }
-        for fact in must {
+        for fact in must.details() {
             if let MustFact::SameSource(a, b) = fact {
                 let next = if *a == current {
                     Some(*b)
@@ -2872,7 +2853,7 @@ fn live_group_roles(
     port: DomainPortId,
 ) -> BTreeSet<GroupRoleId> {
     let mut roles = BTreeSet::new();
-    for fact in must {
+    for fact in must.details() {
         let MustFact::BelongsTo(slot, candidate) = *fact else {
             continue;
         };
@@ -2918,6 +2899,7 @@ fn propagate_domain_field(
         return;
     }
     let ports: BTreeSet<DomainPortId> = must
+        .details()
         .iter()
         .filter_map(|fact| match fact {
             MustFact::BelongsTo(slot, port) if *slot == source => Some(*port),
@@ -2933,6 +2915,7 @@ fn propagate_domain_field(
     for port in ports {
         must.insert(MustFact::belongs_to(destination, port));
         let others: Vec<SlotId> = must
+            .details()
             .iter()
             .filter_map(|fact| match fact {
                 MustFact::BelongsTo(slot, candidate)
@@ -3256,7 +3239,8 @@ fn sibling_has_same_target(may: &MaySet, target: Option<SlotId>, sibling: SlotId
 
 /// Other live row-view groups that share one source-domain port.
 fn group_siblings(must: &MustSet, port: DomainPortId, exclude: &[SlotId]) -> Vec<SlotId> {
-    must.iter()
+    must.details()
+        .iter()
         .filter_map(|fact| match fact {
             MustFact::BelongsTo(slot, candidate)
                 if *candidate == port && !exclude.contains(slot) =>
@@ -3422,11 +3406,11 @@ fn recombine_outcomes(
     Some([
         (
             key.with_label_at(position, ObservationLabel::Tag(err_tag)),
-            BaseState::reachable(error_may, error_must).normalized(),
+            BaseState::from_sets(error_may, error_must).normalized(),
         ),
         (
             key.with_label_at(position, ObservationLabel::Tag(ok_tag)),
-            BaseState::reachable(may.clone(), must.clone()).normalized(),
+            BaseState::from_sets(may.clone(), must.clone()).normalized(),
         ),
     ])
 }
@@ -3682,7 +3666,7 @@ fn apply_append_rows(
         .or_else(|| port_of(must, incoming))
         .unwrap_or(roles.domain_port);
     must.insert(MustFact::belongs_to(target, port));
-    let facts: Vec<MustFact> = must.iter().copied().collect();
+    let facts: Vec<MustFact> = must.details().iter().copied().collect();
     for fact in facts {
         match fact {
             MustFact::SameSource(left, right) if left == incoming && right != target => {
@@ -3707,6 +3691,7 @@ fn apply_append_rows(
         None
     };
     let others: Vec<SlotId> = must
+        .details()
         .iter()
         .filter_map(|fact| match fact {
             MustFact::BelongsTo(slot, candidate)
@@ -3972,7 +3957,7 @@ fn apply_recombine_rows(
     // Select the port whose witness names one of those roles rather than
     // silently falling back to an unrelated prepared port.
     if cover_mask(must, port).is_none() {
-        if let Some(found) = must.iter().find_map(|fact| match fact {
+        if let Some(found) = must.details().iter().find_map(|fact| match fact {
             MustFact::Covers(candidate, mask)
                 if left_role.is_some_and(|role| mask.contains(role.raw()))
                     || right_role.is_some_and(|role| mask.contains(role.raw())) =>
@@ -3997,7 +3982,7 @@ fn apply_recombine_rows(
         let extra_nonempty = live_group_roles(shape, must, port)
             .difference(&operands)
             .any(|role| {
-                let slot = must.iter().find_map(|fact| match fact {
+                let slot = must.details().iter().find_map(|fact| match fact {
                     MustFact::BelongsTo(slot, candidate)
                         if *candidate == port && shape.group_role(*slot) == Some(*role) =>
                     {
@@ -4090,7 +4075,7 @@ fn apply_recombine_rows(
                 .map(GroupRoleId::from_u32)
                 .collect();
             let stale_unmapped = stale_cover_roles.iter().all(|role| {
-                !must.iter().any(|fact| match fact {
+                !must.details().iter().any(|fact| match fact {
                     MustFact::BelongsTo(slot, candidate) if *candidate == port => {
                         shape.group_role(*slot) == Some(*role)
                     }
@@ -4106,7 +4091,7 @@ fn apply_recombine_rows(
                 && stale_unmapped
                 && missing_operands == stale_cover_roles.len();
             let mapped_incomplete = operands_in_witness
-                && must.iter().any(|fact| match fact {
+                && must.details().iter().any(|fact| match fact {
                     MustFact::BelongsTo(slot, candidate) if *candidate == port => {
                         shape.group_role(*slot).is_some_and(|role| {
                             !live.contains(&role)
@@ -4127,7 +4112,7 @@ fn apply_recombine_rows(
                     if !cover.contains(role.raw()) {
                         return false;
                     }
-                    let slot = must.iter().find_map(|fact| match fact {
+                    let slot = must.details().iter().find_map(|fact| match fact {
                         MustFact::BelongsTo(slot, candidate)
                             if *candidate == port && shape.group_role(*slot) == Some(*role) =>
                         {
@@ -4207,6 +4192,7 @@ fn apply_recombine_rows(
         set_cover(must, port, mask);
     }
     let others: Vec<SlotId> = must
+        .details()
         .iter()
         .filter_map(|fact| match fact {
             MustFact::BelongsTo(slot, candidate)
@@ -4294,7 +4280,7 @@ fn ordinary_loans_restore_targets(
         if !ordinary_borrow {
             continue;
         }
-        for target in loan_targets(may, &[*loan]) {
+        for target in may.targets(*loan) {
             // Aggregate targets may be partially moved field by field through
             // the reference; their structural children and external-loan
             // checks already protect the remaining value. A leaf target has no
@@ -4309,6 +4295,59 @@ fn ordinary_loans_restore_targets(
         }
     }
     true
+}
+
+/// A move or explicit drop can vacate a cell inside a suspended generator.
+/// Keep that possibility across joins until a write restores the cell.
+/// A missing guarantee alone does not mean a yielded value was consumed.
+fn record_yielded_vacancy(
+    shape: &ContextShape,
+    may: &mut MaySet,
+    must: &MustSet,
+    place: Option<(SlotId, Option<SlotId>)>,
+) {
+    let Some((slot, Some(holder))) = place else {
+        return;
+    };
+    if !shape.is_frame_local(slot) || !may.holds_yielded_loan(holder) {
+        return;
+    }
+    if must.contains(&MustFact::field_vacant(slot)) {
+        may.insert(MayFact::field_initialization(slot, InitAlternative::Vacant));
+    } else if must.contains(&MustFact::vacant(slot)) {
+        may.insert(MayFact::initialization(slot, InitAlternative::Vacant));
+    }
+}
+
+fn unrestored_yielded_loan(
+    shape: &ContextShape,
+    may: &MaySet,
+    must: &MustSet,
+    holder: SlotId,
+    ending: &BTreeSet<LoanRoleId>,
+) -> Option<LoanRoleId> {
+    if ending.is_empty() || !may.holds_yielded_loan(holder) {
+        return None;
+    }
+    ending.iter().copied().find(|&loan| {
+        shape.loan_mode(loan) == Some(RefMode::Exclusive)
+            && may.targets(loan).any(|slot| {
+                if !shape.is_frame_local(slot) {
+                    return false;
+                }
+                // A live array handle does not prove its elements are present.
+                may.iter().any(|fact| match *fact {
+                    MayFact::FamilyMemberMoved(array, _) | MayFact::CursorMemberMoved(array, _) => {
+                        shape.is_in_storage_subtree(array, slot)
+                    }
+                    MayFact::Initialization(target, InitAlternative::Vacant)
+                    | MayFact::FieldInitialization(target, InitAlternative::Vacant) => {
+                        target == slot && !reference_target_full(shape, must, slot)
+                    }
+                    _ => false,
+                })
+            })
+    })
 }
 
 /// A child loan survives its last parent holder if another slot still
@@ -4352,14 +4391,13 @@ pub(super) fn inherited_suspensions<'a>(
 ) -> impl Iterator<Item = MayFact> + 'a {
     let exclusive = shape.loan_mode(lender) == Some(RefMode::Exclusive)
         || may.contains(&MayFact::SuspendsExclusive(lender));
-    let first = MayFact::Suspends(lender, SlotId::from_u32(0));
     exclusive
         .then_some(MayFact::SuspendsExclusive(child))
         .into_iter()
-        .chain(may.range(first..).map_while(move |fact| match *fact {
-            MayFact::Suspends(loan, slot) if loan == lender => Some(MayFact::Suspends(child, slot)),
-            _ => None,
-        }))
+        .chain(
+            may.suspensions(lender)
+                .map(move |slot| MayFact::Suspends(child, slot)),
+        )
 }
 
 /// A surviving reborrow still suspends the nearest live lenders after its
@@ -4398,7 +4436,7 @@ pub(super) fn remove_holder_facts(
             continue;
         }
         inherited.extend(inherited_suspensions(shape, may, loan, child));
-        pending.extend(parent_loans(may, loan).map(|parent| (child, parent)));
+        pending.extend(may.parents(loan).map(|parent| (child, parent)));
     }
     may.retain(|fact| {
         !fact.ends_with_loans(ending)
@@ -4420,7 +4458,9 @@ fn release_holder_loans(
     holder: SlotId,
 ) -> bool {
     let ending = loans_ending_with(may, holder);
-    if !ordinary_loans_restore_targets(shape, may, must, &ending) {
+    if !ordinary_loans_restore_targets(shape, may, must, &ending)
+        || unrestored_yielded_loan(shape, may, must, holder, &ending).is_some()
+    {
         return false;
     }
     let targeted = remove_holder_facts(shape, may, holder, &ending);
@@ -4516,13 +4556,8 @@ fn shared_access_loan(
         {
             return None;
         }
-        may.iter()
-            .any(|target_fact| match target_fact {
-                MayFact::Targets(candidate, loan_target) if candidate == loan => {
-                    *loan_target == target || slot_is_in_subtree(shape, target, *loan_target)
-                }
-                _ => false,
-            })
+        may.targets(*loan)
+            .any(|slot| slot_is_in_subtree(shape, target, slot))
             .then_some(*loan)
     })
 }
@@ -4636,15 +4671,10 @@ fn read_authorized(
     let Some(holder) = holder else {
         return false;
     };
-    for loan in holder_loans(shape, may, holder) {
-        if may.iter().any(|target_fact| {
-            matches!(target_fact, MayFact::Targets(candidate, slot)
-                if *candidate == loan && slot_is_in_subtree(shape, target, *slot))
-        }) {
-            return true;
-        }
-    }
-    false
+    holder_loans(shape, may, holder).into_iter().any(|loan| {
+        may.targets(loan)
+            .any(|slot| slot_is_in_subtree(shape, target, slot))
+    })
 }
 
 /// Whether a live loan on the target itself or a descendant suspends a direct
@@ -4676,29 +4706,28 @@ fn conflicting_loan(
     holder: Option<SlotId>,
     writing: bool,
 ) -> Option<LoanRoleId> {
-    let live = live_loans(may);
-    if live.is_empty() {
-        return None;
-    }
+    let mut live = may.live_loans().peekable();
+    live.peek()?;
     let mut authorizing = BTreeSet::new();
     let mut exact_access = BTreeSet::new();
     if let Some(holder) = holder {
         for loan in holder_loans(shape, may, holder) {
-            if !live.contains(&loan) {
+            if !may.contains(&MayFact::live_loan(loan)) {
                 continue;
             }
-            if may.iter().any(|target_fact| {
-                matches!(target_fact, MayFact::Targets(candidate, slot) if *candidate == loan && slot_is_in_subtree(shape, target, *slot))
-            }) {
+            if may.contains(&MayFact::targets(loan, target)) {
+                exact_access.insert(loan);
                 authorizing.insert(loan);
-                if may.iter().any(|target_fact| {
-                    matches!(target_fact, MayFact::Targets(candidate, slot) if *candidate == loan && *slot == target)
-                }) {
-                    exact_access.insert(loan);
-                }
+            } else if may
+                .targets(loan)
+                .any(|slot| slot_is_in_subtree(shape, target, slot))
+            {
+                authorizing.insert(loan);
             }
         }
     }
+    let can_suspend = !authorizing.is_empty() && may.has_parents();
+    let frame_target = shape.is_generator_frame_slot(target);
     for loan in live {
         if authorizing.contains(&loan) {
             continue;
@@ -4713,16 +4742,11 @@ fn conflicting_loan(
         // A loan held by another instance can refer to a shared body-cell
         // role. A loan targeting this frame root identifies it unambiguously,
         // even when another frame holds that loan.
-        if shape.is_generator_frame_slot(target)
+        if frame_target
             && !may.contains(&MayFact::targets(loan, target))
-            && may.iter().any(|fact| match fact {
-                MayFact::HeldBy(candidate, holder, _) => {
-                    *candidate == loan
-                        && *holder != target
-                        && shape.is_generator_frame_slot(*holder)
-                }
-                _ => false,
-            })
+            && may
+                .holders(loan)
+                .any(|holder| holder != target && shape.is_generator_frame_slot(holder))
         {
             continue;
         }
@@ -4730,7 +4754,8 @@ fn conflicting_loan(
         // reference's whole authority, even when the child targets a disjoint
         // sibling. Split-half views are not in a `Parent` relation, so they do
         // not trip this check.
-        if !is_split_at_output_loan(shape, loan)
+        if can_suspend
+            && !is_split_at_output_loan(shape, loan)
             && !shape.is_generator_internal_loan(loan)
             && authorizing
                 .iter()
@@ -4738,16 +4763,8 @@ fn conflicting_loan(
         {
             return Some(loan);
         }
-        for fact in may {
-            let (MayFact::Targets(candidate, loan_target)
-            | MayFact::Suspends(candidate, loan_target)) = fact
-            else {
-                continue;
-            };
-            if *candidate != loan {
-                continue;
-            }
-            if *loan_target == target {
+        for loan_target in may.suspensions(loan).chain(may.targets(loan)) {
+            if loan_target == target {
                 // An exact access path supersedes sibling/parent loans on the
                 // same slot, but a live child reborrow still suspends that
                 // exact path until the child ends.
@@ -4762,29 +4779,21 @@ fn conflicting_loan(
                 }
                 continue;
             }
-            if saved_in_stationary_frame(shape, may, target, loan, *loan_target) {
+            if saved_in_stationary_frame(shape, may, target, loan, loan_target) {
                 continue;
             }
             // A descendant of the accessed target is a more specific child
             // loan. Without a reference path, an ancestor loan also blocks
             // direct access to the whole subtree.
-            if (slot_is_in_subtree(shape, *loan_target, target)
+            if (slot_is_in_subtree(shape, loan_target, target)
                 && !holder.is_some_and(|h| regions::separate_from(may, must, h, loan)))
-                || (holder.is_none() && slot_is_in_subtree(shape, target, *loan_target))
+                || (holder.is_none() && slot_is_in_subtree(shape, target, loan_target))
             {
                 return Some(loan);
             }
         }
     }
     None
-}
-
-fn parent_loans(may: &MaySet, loan: LoanRoleId) -> impl Iterator<Item = LoanRoleId> + '_ {
-    let first = MayFact::parent(loan, LoanRoleId::from_u32(0));
-    may.range(first..).map_while(move |fact| match *fact {
-        MayFact::Parent(child, parent) if child == loan => Some(parent),
-        _ => None,
-    })
 }
 
 /// Follow grants only while each reborrow has a single possible parent.
@@ -4794,7 +4803,7 @@ pub(super) fn unique_grants(
 ) -> impl Iterator<Item = LoanRoleId> + '_ {
     let mut seen = BTreeSet::new();
     std::iter::successors(Some(loan), |&id| {
-        let mut parents = parent_loans(may, id);
+        let mut parents = may.parents(id);
         let first = parents.next()?;
         parents.next().is_none().then_some(first)
     })
@@ -4858,7 +4867,7 @@ pub(super) fn loan_descends_from(may: &MaySet, loan: LoanRoleId, ancestor: LoanR
     let mut frontier = vec![loan];
     let mut seen = BTreeSet::from([loan]);
     while let Some(current) = frontier.pop() {
-        for parent in parent_loans(may, current) {
+        for parent in may.parents(current) {
             if !seen.insert(parent) {
                 continue;
             }
@@ -5337,32 +5346,7 @@ pub(super) fn consume_slot_facts(may: &mut MaySet, must: &mut MustSet, slot: Slo
         MayFact::HeldBy(_, holder, _) | MayFact::ViewOffset(_, holder, ..) => *holder != slot,
         _ => true,
     });
-    must.retain(|fact| match fact {
-        MustFact::Full(candidate)
-        | MustFact::EmptyArray(candidate)
-        | MustFact::AppendPosition(candidate, _)
-        | MustFact::EmptyArraysAt(candidate, _)
-        | MustFact::InactivePayload(candidate)
-        | MustFact::Enrolled(candidate, _, _)
-        | MustFact::EnrolledChild(candidate, ..)
-        | MustFact::BoolValue(candidate, _)
-        | MustFact::Vacant(candidate)
-        | MustFact::VacantPayload(candidate, _)
-        | MustFact::FieldFull(candidate)
-        | MustFact::FieldVacant(candidate)
-        | MustFact::CaptureReady(candidate)
-        | MustFact::SharedOrigin(candidate, _)
-        | MustFact::FrameCompleted(candidate)
-        | MustFact::Owns(candidate)
-        | MustFact::ControlsPackage(candidate)
-        | MustFact::CanRead(candidate)
-        | MustFact::CanWrite(candidate)
-        | MustFact::BelongsTo(candidate, _) => *candidate != slot,
-        MustFact::Separate(left, right) | MustFact::SameSource(left, right) => {
-            *left != slot && *right != slot
-        }
-        MustFact::ValidStorage(_) | MustFact::Covers(_, _) => true,
-    });
+    must.consume_slot(slot);
 }
 
 /// Filter and split switch entries by the tested carrier's possible labels.
@@ -5560,7 +5544,7 @@ fn refine_take_none(shape: &ContextShape, result: SlotId, base: &BaseState) -> B
             set_cover(&mut must, port, next);
         }
     }
-    BaseState::reachable(may, must)
+    BaseState::from_sets(may, must)
 }
 
 fn forget_absent_obligations(shape: &ContextShape, root: SlotId, state: &mut BaseState) {
@@ -5570,7 +5554,7 @@ fn forget_absent_obligations(shape: &ContextShape, root: SlotId, state: &mut Bas
                 | MayFact::CapturedField(holder, _, super::facts::CapturedResource::Completion(_))
                 if slot_is_in_subtree(shape, *holder, root))
         });
-        must.retain(|fact| {
+        must.retain_details(|fact| {
             !matches!(fact, MustFact::Enrolled(holder, _, _) | MustFact::EnrolledChild(holder, ..)
                 if slot_is_in_subtree(shape, *holder, root))
         });
@@ -5860,7 +5844,7 @@ fn suspend_edges(
                 return CheckedEdges::bad();
             }
         }
-        output.insert_join(key.clone(), BaseState::reachable(may, must));
+        output.insert_join(key.clone(), BaseState::from_sets(may, must));
     }
     let mut edges = CheckedEdges::success(vec![(continuation, output)]);
     if !suspension.is_unreachable() {
@@ -6082,7 +6066,7 @@ fn move_enrollments(must: &mut MustSet, source: SlotId, destination: SlotId) {
         return;
     }
     let mut moved = Vec::new();
-    must.retain(|fact| {
+    must.retain_details(|fact| {
         moved.push(match *fact {
             MustFact::Enrolled(slot, body, site) if slot == source => {
                 MustFact::Enrolled(destination, body, site)
@@ -6690,6 +6674,14 @@ fn apply_operation_to_slot(
                 &mut may,
                 &mut must,
             );
+            if moved && indirect_value_place(shape, body, *source) {
+                record_yielded_vacancy(
+                    shape,
+                    &mut may,
+                    &must,
+                    place_slot(shape, body, input_may, input_must, *source),
+                );
+            }
             if let Some((slot, Some(holder))) = write_target {
                 if moved
                     && slot != holder
@@ -6789,7 +6781,7 @@ fn apply_operation_to_slot(
                         base != target_slot || !has_dereference || !moved_handle
                     });
                     if vacant && base_present {
-                        return Applied::Continue(BaseState::reachable(may, must));
+                        return Applied::Continue(BaseState::from_sets(may, must));
                     }
                 }
             }
@@ -6857,6 +6849,9 @@ fn apply_operation_to_slot(
                 &mut may,
                 &mut must,
             );
+            if dropped && *reason == CleanupReason::ExplicitDrop {
+                record_yielded_vacancy(shape, &mut may, &must, write_target);
+            }
             if let Some(slot) = payload.filter(|_| dropped) {
                 retain_empty_box(shape, &mut must, slot, *target);
                 if input_must.contains(&MustFact::can_write(slot)) {
@@ -6919,7 +6914,7 @@ fn apply_operation_to_slot(
             write_target.map(|(slot, _)| slot),
             &mut must,
         );
-        Applied::Continue(BaseState::reachable(may, must))
+        Applied::Continue(BaseState::from_sets(may, must))
     } else {
         Applied::Bad
     }
@@ -8368,16 +8363,12 @@ fn move_value(
         // payload through the same box handle is only an empty-slot write when
         // that payload allocation is still live and no live loan still names
         // the destination subtree.
-        let restored_box = shape.is_box_slot(destination)
-            && destination_base == Some(destination)
-            && {
+        let restored_box =
+            shape.is_box_slot(destination) && destination_base == Some(destination) && {
                 let members: BTreeSet<SlotId> =
                     subtree_slots(shape, destination).into_iter().collect();
-                !live_loans(may).into_iter().any(|loan| {
-                    may.iter().any(|fact| {
-                        matches!(fact, MayFact::Targets(candidate, slot) if *candidate == loan && members.contains(slot))
-                    })
-                })
+                !may.live_loans()
+                    .any(|loan| may.targets(loan).any(|slot| members.contains(&slot)))
             };
         let storage_live = shape
             .footprint(destination)
@@ -8982,7 +8973,7 @@ fn move_field_value(
         shape.footprint(source),
         shape.footprint(destination),
     );
-    pin_moved_yielded_owner(shape, may, source, destination);
+    pin_moved_yielded_owner(shape, may, destination);
 
     if source_is_field {
         if source_had_field_fact {
@@ -9296,45 +9287,27 @@ fn relocate_owned_payload(
 /// The frame still holds a borrow into the yielded storage. When the caller
 /// moves that owner into a new binding, the internal loan must require the new
 /// binding's address so dropping it before the frame completes is rejected.
-fn pin_moved_yielded_owner(
-    shape: &ContextShape,
-    may: &mut MaySet,
-    _source: SlotId,
-    destination: SlotId,
-) {
-    let live = live_loans(may);
+fn pin_moved_yielded_owner(shape: &ContextShape, may: &mut MaySet, destination: SlotId) {
+    if !shape.is_owned_array_slot(destination) {
+        return;
+    }
     let mut pins: BTreeSet<LoanRoleId> = BTreeSet::new();
-    for loan in &live {
-        let mut current = *loan;
+    for loan in may.live_loans() {
+        let mut current = loan;
         let mut seen = BTreeSet::new();
-        let mut internal = None;
         while seen.insert(current) {
-            if shape.is_generator_internal_loan(current) && live.contains(&current) {
-                internal = Some(current);
+            if shape.is_generator_internal_loan(current)
+                && may.contains(&MayFact::live_loan(current))
+            {
+                if current != loan {
+                    pins.insert(current);
+                }
                 break;
             }
-            let mut next = None;
-            for fact in may.iter() {
-                if let MayFact::Parent(child, parent) = fact {
-                    if *child == current {
-                        next = Some(*parent);
-                        break;
-                    }
-                }
-            }
-            let Some(parent) = next else {
+            let Some(parent) = may.parents(current).next() else {
                 break;
             };
             current = parent;
-        }
-        let Some(internal) = internal else {
-            continue;
-        };
-        if internal == *loan {
-            continue;
-        }
-        if shape.is_owned_array_slot(destination) {
-            pins.insert(internal);
         }
     }
     for internal in pins {
@@ -9905,27 +9878,28 @@ fn subtree_has_hole_except(
     root: SlotId,
     disjoint: impl Fn(FamilyMemberKey) -> bool,
 ) -> bool {
-    let inside = |slot| slot == root || slot_is_in_subtree(shape, slot, root);
-    has_hole(must, may, root, inside, disjoint)
+    let members = shape.storage_members(root);
+    has_hole(must, may, root, &members, disjoint)
 }
 
 fn has_hole(
     must: &MustSet,
     may: &MaySet,
     root: SlotId,
-    inside: impl Fn(SlotId) -> bool,
+    members: &RoleMask<SlotId>,
     disjoint: impl Fn(FamilyMemberKey) -> bool,
 ) -> bool {
-    may.iter().any(|fact| match fact {
-        MayFact::FamilyMemberMoved(slot, key) => {
-            inside(*slot) && !(*slot == root && disjoint(*key))
-        }
-        MayFact::CursorMemberMoved(slot, _) => inside(*slot),
-        MayFact::FieldInitialization(slot, InitAlternative::Vacant) => inside(*slot),
-        _ => false,
-    }) || must
-        .iter()
-        .any(|fact| matches!(fact, MustFact::FieldVacant(slot) if inside(*slot)))
+    must.has_vacant_field(members)
+        || may.iter().any(|fact| match fact {
+            MayFact::FamilyMemberMoved(slot, key) => {
+                members.contains(*slot) && !(*slot == root && disjoint(*key))
+            }
+            MayFact::CursorMemberMoved(slot, _)
+            | MayFact::FieldInitialization(slot, InitAlternative::Vacant) => {
+                members.contains(*slot)
+            }
+            _ => false,
+        })
 }
 
 /// Remap element-family and prepared-child state after removing one provably
@@ -10512,6 +10486,13 @@ fn field_borrow_permission(
     } else {
         return None;
     };
+    // A field reborrow through a yielded item uses the enclosing frame's
+    // grant. Only the marker on this holder identifies that frame instance.
+    let through_frame = |frame| {
+        grants
+            .iter()
+            .any(|&marker| may.contains(&MayFact::depends(frame, DependencyTarget::Loan(marker))))
+    };
     Some(!may.iter().any(|fact| match fact {
         MayFact::Targets(loan, other) | MayFact::Suspends(loan, other)
             if !grants.contains(loan) && may.contains(&MayFact::live_loan(*loan)) =>
@@ -10519,7 +10500,7 @@ fn field_borrow_permission(
             (mode == RefMode::Exclusive
                 || shape.loan_mode(*loan) != Some(RefMode::Shared)
                 || may.contains(&MayFact::SuspendsExclusive(*loan)))
-                && (slot_is_in_subtree(shape, target, *other)
+                && ((slot_is_in_subtree(shape, target, *other) && !through_frame(*other))
                     || (slot_is_in_subtree(shape, *other, target)
                         && !saved_frame_borrow(shape, may, *loan, *other)))
                 // Both halves of a split name the same sequence role. Their
@@ -11659,7 +11640,7 @@ fn ordinary_reference_restoration_reason(
         if !exclusive && shape.loan_mode(loan).is_some() {
             continue;
         }
-        for target in loan_targets(may, &[loan]) {
+        for target in may.targets(loan) {
             if reference_target_full(shape, must, target) {
                 continue;
             }
@@ -11839,7 +11820,6 @@ fn outward_frame_loan(shape: &ContextShape, may: &MaySet, target: SlotId) -> Opt
     if internals.is_empty() {
         return None;
     }
-    let live = live_loans(may);
     let mut owned = internals.clone();
     loop {
         let mut grew = false;
@@ -11854,7 +11834,7 @@ fn outward_frame_loan(shape: &ContextShape, may: &MaySet, target: SlotId) -> Opt
             break;
         }
     }
-    live.into_iter().find(|loan| {
+    may.live_loans().find(|loan| {
         if internals.contains(loan) {
             return false;
         }
@@ -11864,16 +11844,27 @@ fn outward_frame_loan(shape: &ContextShape, may: &MaySet, target: SlotId) -> Opt
             }
             _ => false,
         });
-        if !owned.contains(loan) && !targets_frame_allocation {
-            return false;
-        }
-        may.iter().any(|fact| match fact {
-            MayFact::HeldBy(candidate, holder, _) => {
-                *candidate == *loan
-                    && !members.contains(holder)
-                    && !shape.is_in_storage_subtree(*holder, target)
+        if !targets_frame_allocation {
+            if !owned.contains(loan) {
+                return false;
             }
-            _ => false,
+            // The internal loan belongs to the body. An explicit resume
+            // marker identifies the frame instance that owns the child.
+            let mut owners = may.yielding_frames(*loan).peekable();
+            if owners.peek().is_some()
+                && owners.all(|frame| {
+                    shape
+                        .frame_value(frame)
+                        .is_some_and(|schema| internals.contains(&schema.internal))
+                        && !members.contains(&frame)
+                        && !shape.is_in_storage_subtree(frame, target)
+                })
+            {
+                return false;
+            }
+        }
+        may.holders(*loan).any(|holder| {
+            !members.contains(&holder) && !shape.is_in_storage_subtree(holder, target)
         })
     })
 }
@@ -11890,19 +11881,22 @@ fn rebase_returned_child_loans(
     must: &MustSet,
     target: SlotId,
 ) {
-    let destroyed_storage: BTreeSet<StorageRoleId> =
-        subtree_footprint(shape, target).into_iter().collect();
-    let target_members: BTreeSet<SlotId> = subtree_slots(shape, target).into_iter().collect();
     let parents = loans_held_by(may, target);
-    for child in live_loans(may) {
-        if !parent_loans(may, child).any(|parent| parents.contains(&parent)) {
-            continue;
-        }
-        let held_outside = may.iter().any(|fact| {
-            matches!(fact, MayFact::HeldBy(candidate, holder, _)
-                if *candidate == child
-                    && !target_members.contains(holder)
-                    && slot_initialized(shape, must, *holder))
+    if parents.is_empty() {
+        return;
+    }
+    let members = subtree_slots(shape, target);
+    let target_members: BTreeSet<SlotId> = members.iter().copied().collect();
+    let destroyed_storage: BTreeSet<_> = storage_footprint(shape, target, members)
+        .into_iter()
+        .collect();
+    let children: Vec<_> = may
+        .live_loans()
+        .filter(|&child| may.parents(child).any(|parent| parents.contains(&parent)))
+        .collect();
+    for child in children {
+        let held_outside = may.holders(child).any(|holder| {
+            !target_members.contains(&holder) && slot_initialized(shape, must, holder)
         });
         if !held_outside {
             continue;
@@ -11912,16 +11906,12 @@ fn rebase_returned_child_loans(
         // must not also pin disjoint siblings. Retain independent address
         // requirements, e.g. the claim that controls a shared payload.
         let mut addresses = BTreeSet::new();
-        for parent in parent_loans(may, child).filter(|p| parents.contains(p)) {
-            let owners = loan_targets(may, &[parent]);
-            for fact in may.iter() {
-                let MayFact::NeedsAddress(loan, role) = *fact else {
-                    continue;
-                };
-                if loan != parent || destroyed_storage.contains(&role) {
+        for parent in may.parents(child).filter(|p| parents.contains(p)) {
+            for role in may.addresses(parent) {
+                if destroyed_storage.contains(&role) {
                     continue;
                 }
-                let whole_owner = owners.iter().any(|&owner| {
+                let whole_owner = may.targets(parent).any(|owner| {
                     shape.footprint(owner).contains(&role)
                         && !targets.is_empty()
                         && targets
@@ -12002,17 +11992,10 @@ fn drop_place(
         // A write-through destination replaces the old value at the end of
         // its own access path; loans targeting that same subtree are the path
         // being written through, not unrelated external survivors.
-        for loan in live_loans(may) {
-            let targets_subtree = may.iter().any(|fact| {
-                matches!(
-                    fact,
-                    MayFact::Targets(candidate, slot)
-                        if *candidate == loan
-                            && (slot_is_in_subtree(shape, *slot, target)
-                                || slot_is_in_subtree(shape, target, *slot))
-                )
-            });
-            if targets_subtree {
+        for loan in may.live_loans() {
+            if may.targets(loan).any(|slot| {
+                slot_is_in_subtree(shape, slot, target) || slot_is_in_subtree(shape, target, slot)
+            }) {
                 access_exempt.insert(loan);
             }
         }
@@ -12766,23 +12749,16 @@ fn drop_slot(
     let holder_present =
         |holder| slot_may_hold_value(must, shape.summary_owner(holder).unwrap_or(holder));
     if target_initialized {
-        let dead_loans: BTreeSet<LoanRoleId> = live_loans(may)
-            .into_iter()
-            .filter(|loan| {
-                let held = may.iter().any(|fact| {
-                    matches!(*fact, MayFact::HeldBy(id, holder, _)
-                        if id == *loan && holder_present(holder))
-                });
-                let targets_destroyed = may.iter().any(|fact| match fact {
-                    MayFact::Targets(candidate, slot) if *candidate == *loan => {
-                        destroyed_region.contains(slot)
-                    }
-                    MayFact::NeedsAddress(candidate, storage) if *candidate == *loan => {
-                        destroyed.contains(storage)
-                    }
-                    _ => false,
-                });
-                targets_destroyed && !held
+        let dead_loans = may
+            .live_loans()
+            .filter(|&loan| {
+                !may.holders(loan).any(holder_present)
+                    && (may
+                        .targets(loan)
+                        .any(|slot| destroyed_region.contains(&slot))
+                        || may
+                            .addresses(loan)
+                            .any(|storage| destroyed.contains(&storage)))
             })
             .collect();
         end_loans(may, &dead_loans);
@@ -12793,14 +12769,12 @@ fn drop_slot(
         // suspended frames. Once the view itself is being destroyed, any such
         // loan that is not a matrix element child and not a prepared local
         // borrow can no longer be used and is ended with the view.
-        let stale: BTreeSet<LoanRoleId> = live_loans(may)
-            .into_iter()
-            .filter(|loan| {
-                !shape.is_matrix_element_loan(*loan)
-                    && shape.loan_mode(*loan).is_none()
-                    && may.iter().any(|fact| {
-                        matches!(fact, MayFact::Targets(candidate, slot) if candidate == loan && *slot == target)
-                    })
+        let stale = may
+            .live_loans()
+            .filter(|&loan| {
+                !shape.is_matrix_element_loan(loan)
+                    && shape.loan_mode(loan).is_none()
+                    && may.contains(&MayFact::targets(loan, target))
             })
             .collect();
         end_loans(may, &stale);
@@ -12810,55 +12784,39 @@ fn drop_slot(
     // footprint blocks the drop. A loan held inside the dropped value is an
     // internal dependency and may be ended by the cleanup. Loans that grant
     // the current dereference are the access path, not an external blocker.
-    for loan in live_loans(may) {
+    for loan in may.live_loans() {
         if exempt_loans.contains(&loan) {
             continue;
         }
         // Only an initialized value owns the full footprint. In particular,
         // two frame slots can share the same prepared generator body slots.
         // A direct loan on the slot or a field also protects a vacant target.
-        let invalidated = may.iter().any(|fact| match *fact {
-            MayFact::NeedsAddress(id, storage) if id == loan => {
-                target_initialized && destroyed.contains(&storage)
-            }
-            MayFact::Targets(id, slot) if id == loan => {
-                if target_initialized {
-                    shape.is_field_slot(slot) && destroyed_region.contains(&slot)
-                } else {
-                    slot_is_within(shape, slot, target) || slot_is_within(shape, target, slot)
-                }
-            }
-            _ => false,
-        });
+        let invalidated = if target_initialized {
+            may.targets(loan)
+                .any(|slot| destroyed_region.contains(&slot) && shape.is_field_slot(slot))
+                || may
+                    .addresses(loan)
+                    .any(|storage| destroyed.contains(&storage))
+        } else {
+            may.targets(loan).any(|slot| {
+                slot_is_within(shape, slot, target) || slot_is_within(shape, target, slot)
+            })
+        };
         if !invalidated {
             continue;
         }
         let target_frame = shape.is_generator_frame_slot(target);
         // A borrowed caller slot can retain a loan created in this activation.
         // Its owner outlives this cleanup just like any other external holder.
-        let holders: Vec<SlotId> = may
-            .iter()
-            .filter_map(|fact| match fact {
-                MayFact::HeldBy(candidate, holder, _)
-                    if *candidate == loan
-                        && holder_present(*holder)
-                        && !(target_frame
-                            && *holder != target
-                            && !may.contains(&MayFact::targets(*candidate, target))
-                            && shape.is_generator_frame_slot(*holder)) =>
-                {
-                    Some(*holder)
-                }
-                _ => None,
-            })
-            .collect();
-        if holders.is_empty() {
-            continue;
-        }
-        let held_inside = holders
-            .iter()
-            .all(|holder| holder_inside(shape, target, *holder, &destroyed));
-        if !held_inside {
+        let external_holder = may.holders(loan).any(|holder| {
+            holder_present(holder)
+                && !(target_frame
+                    && holder != target
+                    && !may.contains(&MayFact::targets(loan, target))
+                    && shape.is_generator_frame_slot(holder))
+                && !holder_inside(shape, target, holder, &destroyed)
+        });
+        if external_holder {
             return false;
         }
     }
@@ -12878,8 +12836,15 @@ fn drop_slot(
     // the target and its prepared structural subtree. Stale cardinality,
     // initialization, implementation, and family-move facts on a replacement
     // value would otherwise survive the store into this slot.
-    let destroyed_slots: BTreeSet<SlotId> = shape.value_slots(target).collect();
-    for slot in &destroyed_slots {
+    // Only suspended frames have storage outside the value's own slots.
+    let value_slots;
+    let destroyed_slots = if shape.frame_values().is_empty() {
+        &destroyed_region
+    } else {
+        value_slots = shape.value_slots(target).collect::<BTreeSet<_>>();
+        &value_slots
+    };
+    for slot in destroyed_slots {
         if shape.is_matrix_slot(*slot) {
             remove_domain_slot_facts(must, *slot);
         }
@@ -12894,7 +12859,7 @@ fn drop_slot(
             remove_domain_slot_facts(must, *slot);
         }
     }
-    must.retain(|fact| {
+    must.retain_details(|fact| {
         !matches!(fact, MustFact::SameSource(left, right) | MustFact::Separate(left, right)
         if destroyed_slots.contains(left) || destroyed_slots.contains(right))
     });
@@ -12934,61 +12899,20 @@ fn drop_slot(
                 .collect();
             let storages: BTreeSet<StorageRoleId> =
                 shape.frame_storage_subtree(target).into_iter().collect();
-            must.retain(|fact| match fact {
-                MustFact::Full(slot)
-                | MustFact::Vacant(slot)
-                | MustFact::VacantPayload(slot, _)
-                | MustFact::FieldFull(slot)
-                | MustFact::FieldVacant(slot)
-                | MustFact::EmptyArray(slot)
-                | MustFact::AppendPosition(slot, _)
-                | MustFact::EmptyArraysAt(slot, _)
-                | MustFact::InactivePayload(slot)
-                | MustFact::Enrolled(slot, _, _)
-                | MustFact::EnrolledChild(slot, ..)
-                | MustFact::CaptureReady(slot)
-                | MustFact::SharedOrigin(slot, _)
-                | MustFact::FrameCompleted(slot)
-                | MustFact::Owns(slot)
-                | MustFact::ControlsPackage(slot)
-                | MustFact::CanRead(slot)
-                | MustFact::CanWrite(slot) => !slots.contains(slot),
-                MustFact::ValidStorage(storage) => !storages.contains(storage),
-                _ => true,
-            });
+            must.drop_values(&slots, Some(&storages));
         }
     }
-    must.retain(|fact| match fact {
-        MustFact::Full(slot)
-        | MustFact::Vacant(slot)
-        | MustFact::VacantPayload(slot, _)
-        | MustFact::FieldFull(slot)
-        | MustFact::FieldVacant(slot)
-        | MustFact::EmptyArray(slot)
-        | MustFact::AppendPosition(slot, _)
-        | MustFact::EmptyArraysAt(slot, _)
-        | MustFact::InactivePayload(slot)
-        | MustFact::Enrolled(slot, _, _)
-        | MustFact::EnrolledChild(slot, ..)
-        | MustFact::CaptureReady(slot)
-        | MustFact::SharedOrigin(slot, _)
-        | MustFact::FrameCompleted(slot)
-        | MustFact::Owns(slot)
-        | MustFact::ControlsPackage(slot)
-        | MustFact::CanRead(slot)
-        | MustFact::CanWrite(slot) => !destroyed_slots.contains(slot),
-        _ => true,
-    });
+    must.drop_values(destroyed_slots, None);
     // Once a value or holder is destroyed, no surviving fact may name a loan
     // whose holders are all gone. This also removes dependencies on destroyed
     // cells and on loans that no longer exist, so a later check cannot be
     // authorized or blocked by a dead object.
-    if target_initialized {
+    if target_initialized && !may.is_empty() {
         let destroyed_storage = destroyed_region
             .iter()
             .flat_map(|slot| shape.footprint(*slot).iter().copied())
             .collect();
-        prune_destroyed_loan_facts(shape, may, must, &destroyed_region, &destroyed_storage);
+        prune_destroyed_loan_facts(shape, may, &destroyed_region, &destroyed_storage);
     }
     // An array summary has no independently occupied cell. The array
     // handle alone records whether its storage contains a value.
@@ -13009,54 +12933,19 @@ fn drop_slot(
 fn prune_destroyed_loan_facts(
     shape: &ContextShape,
     may: &mut MaySet,
-    _must: &MustSet,
     destroyed_slots: &BTreeSet<SlotId>,
     destroyed_storage: &BTreeSet<StorageRoleId>,
 ) {
-    let live = live_loans(may);
-    let mut loans: BTreeSet<LoanRoleId> = BTreeSet::new();
-    for fact in may.iter() {
-        match *fact {
-            MayFact::LiveLoan(loan)
-            | MayFact::HeldBy(loan, _, _)
-            | MayFact::Targets(loan, _)
-            | MayFact::NeedsAddress(loan, _)
-            | MayFact::NeedsLifetime(loan, _)
-            | MayFact::SuspendsExclusive(loan)
-            | MayFact::Suspends(loan, _)
-            | MayFact::MemberPath(loan, _)
-            | MayFact::ViewOffset(loan, ..)
-            | MayFact::DropGuard(loan, _)
-            | MayFact::RestoreOnEnd(loan, _) => {
-                loans.insert(loan);
+    let live: RoleMask<_> = may.live_loans().collect();
+    let surviving: RoleMask<_> = may
+        .iter()
+        .filter_map(|fact| match *fact {
+            MayFact::HeldBy(loan, holder, _)
+                if !destroyed_slots.contains(&holder) && live.contains(loan) =>
+            {
+                Some(loan)
             }
-            MayFact::Parent(child, parent) => {
-                loans.insert(child);
-                loans.insert(parent);
-            }
-            MayFact::Depends(_, crate::analysis::facts::DependencyTarget::Loan(loan)) => {
-                loans.insert(loan);
-            }
-            _ => {}
-        }
-    }
-    let stale: BTreeSet<LoanRoleId> = loans
-        .into_iter()
-        .filter(|loan| {
-            if !live.contains(loan) {
-                return true;
-            }
-            let holders: Vec<SlotId> = may
-                .iter()
-                .filter_map(|fact| match fact {
-                    MayFact::HeldBy(candidate, holder, _) if *candidate == *loan => Some(*holder),
-                    _ => None,
-                })
-                .collect();
-            holders.is_empty()
-                || holders
-                    .iter()
-                    .all(|holder| destroyed_slots.contains(holder))
+            _ => None,
         })
         .collect();
     let destroyed_allocations: BTreeSet<crate::ids::AllocationRoleId> = destroyed_storage
@@ -13074,14 +12963,14 @@ fn prune_destroyed_loan_facts(
         | MayFact::MemberPath(loan, _)
         | MayFact::ViewOffset(loan, ..)
         | MayFact::DropGuard(loan, _)
-        | MayFact::RestoreOnEnd(loan, _) => !stale.contains(&loan),
-        MayFact::Parent(child, parent) => !stale.contains(&child) && !stale.contains(&parent),
+        | MayFact::RestoreOnEnd(loan, _) => surviving.contains(loan),
+        MayFact::Parent(child, parent) => surviving.contains(child) && surviving.contains(parent),
         MayFact::Depends(slot, target) => {
             if destroyed_slots.contains(&slot) {
                 return false;
             }
             match target {
-                crate::analysis::facts::DependencyTarget::Loan(loan) => !stale.contains(&loan),
+                crate::analysis::facts::DependencyTarget::Loan(loan) => surviving.contains(loan),
                 crate::analysis::facts::DependencyTarget::Cell(storage) => {
                     !destroyed_storage.contains(&storage)
                 }
@@ -13954,21 +13843,12 @@ fn drop_field_children(
 pub(super) fn include_parent_loans(may: &MaySet, loans: &mut BTreeSet<LoanRoleId>) {
     let mut pending: Vec<_> = loans.iter().copied().collect();
     while let Some(child) = pending.pop() {
-        for parent in parent_loans(may, child) {
+        for parent in may.parents(child) {
             if loans.insert(parent) {
                 pending.push(parent);
             }
         }
     }
-}
-
-fn live_loans(may: &MaySet) -> BTreeSet<LoanRoleId> {
-    may.iter()
-        .filter_map(|fact| match fact {
-            MayFact::LiveLoan(loan) => Some(*loan),
-            _ => None,
-        })
-        .collect()
 }
 
 /// Whether the frame's persistent internal loan authorizes another resume.
@@ -14072,28 +13952,20 @@ fn yielded_reference_escape(shape: &ContextShape, may: &MaySet, source: SlotId) 
     ) {
         return false;
     }
-    let live = live_loans(may);
     for fact in may {
         let MayFact::HeldBy(loan, holder, _) = fact else {
             continue;
         };
-        if *holder != source || !live.contains(loan) {
-            continue;
-        }
-        for target_fact in may {
-            let MayFact::Targets(candidate, target) = target_fact else {
-                continue;
-            };
-            if *candidate != *loan {
-                continue;
-            }
-            if shape
-                .generator_frame_slots()
-                .iter()
-                .any(|frame| target != frame && slot_is_in_subtree(shape, *target, *frame))
-            {
-                return true;
-            }
+        if *holder == source
+            && may.contains(&MayFact::live_loan(*loan))
+            && may.targets(*loan).any(|target| {
+                shape
+                    .generator_frame_slots()
+                    .iter()
+                    .any(|&frame| target != frame && slot_is_in_subtree(shape, target, frame))
+            })
+        {
+            return true;
         }
     }
     false
@@ -14162,11 +14034,10 @@ fn movable_payload_loans(
     let inline: BTreeSet<_> = storage_subtree(shape, root, |slot| !handle(slot))
         .into_iter()
         .collect();
-    live_loans(may)
-        .into_iter()
+    may.live_loans()
         .filter(|&loan| {
             let mut follows = false;
-            for target in loan_targets(may, &[loan]) {
+            for target in may.targets(loan) {
                 if !members.contains(&target) {
                     continue;
                 }
@@ -14209,10 +14080,8 @@ fn movable_self_loans(
         // internal, yielded, and saved self-borrow loans travel with it. An
         // ordinary source borrow of the payload still pins the handle.
         let mut exempt = self_loans_held_by(may, slot);
-        let live = live_loans(may);
-        let mut frame_owned: BTreeSet<LoanRoleId> = live
-            .iter()
-            .copied()
+        let mut frame_owned: BTreeSet<LoanRoleId> = may
+            .live_loans()
             .filter(|loan| shape.is_generator_internal_loan(*loan))
             .collect();
         loop {
@@ -14220,7 +14089,7 @@ fn movable_self_loans(
             for fact in may {
                 if let MayFact::Parent(child, parent) = fact {
                     if frame_owned.contains(parent)
-                        && live.contains(child)
+                        && may.contains(&MayFact::live_loan(*child))
                         && frame_owned.insert(*child)
                     {
                         grew = true;
@@ -14232,26 +14101,20 @@ fn movable_self_loans(
             }
         }
         let handle_storage = shape.footprint(slot);
-        for loan in live {
+        for loan in may.live_loans() {
             if frame_owned.contains(&loan) {
                 exempt.insert(loan);
                 continue;
             }
-            let targets_slot = may.iter().any(|fact| {
-                matches!(fact, MayFact::Targets(candidate, target) if *candidate == loan && *target == slot)
-            });
-            if !targets_slot {
+            if !may.contains(&MayFact::targets(loan, slot)) {
                 // The loan is aimed at payload storage or an external lender.
                 // Moving the handle relocates only the handle cell, so the
                 // loan stays valid unless it requires the handle storage
                 // itself to remain put.
-                let needs_handle_address = may.iter().any(|fact| match fact {
-                    MayFact::NeedsAddress(candidate, storage) if *candidate == loan => {
-                        handle_storage.contains(storage)
-                    }
-                    _ => false,
-                });
-                if !needs_handle_address {
+                if !may
+                    .addresses(loan)
+                    .any(|storage| handle_storage.contains(&storage))
+                {
                     exempt.insert(loan);
                 }
                 continue;
@@ -14289,7 +14152,7 @@ fn movable_self_loans(
                 internal_children.entry(*parent).or_default().insert(*child);
             }
         }
-        for loan in live_loans(may) {
+        for loan in may.live_loans() {
             let mut has_target = false;
             let mut targets_frame = false;
             let mut pending = vec![loan];
@@ -14365,23 +14228,22 @@ fn storage_subtree(
     root: SlotId,
     descend: impl Fn(SlotId) -> bool,
 ) -> Vec<SlotId> {
+    if shape.storage_leaf(root) {
+        return vec![root];
+    }
     let mut output = Vec::new();
     let mut stack = vec![root];
-    let mut seen = BTreeSet::new();
+    let mut seen = RoleMask::default();
     while let Some(slot) = stack.pop() {
         if !seen.insert(slot) {
             continue;
         }
         output.push(slot);
-        if !descend(slot) {
+        if !descend(slot) || shape.storage_leaf(slot) {
             continue;
         }
-        for child in shape.field_children(slot) {
-            stack.push(*child);
-        }
-        for field in shape.env_field_slots(slot) {
-            stack.push(*field);
-        }
+        stack.extend(shape.field_children(slot));
+        stack.extend(shape.env_field_slots(slot));
         // The frame schema lists every prepared cell, including fields and
         // array elements. Visit those through their owner so a traversal
         // that stops at a handle cannot reach its payload by a second edge.
@@ -14401,27 +14263,16 @@ fn subtree_footprint(shape: &ContextShape, root: SlotId) -> Vec<StorageRoleId> {
 }
 
 fn storage_footprint(shape: &ContextShape, root: SlotId, slots: Vec<SlotId>) -> Vec<StorageRoleId> {
-    let mut output = Vec::new();
-    for slot in slots {
-        for storage in shape.footprint(slot) {
-            if !output.contains(storage) {
-                output.push(*storage);
-            }
-        }
-    }
-    // A projected operation must also see a loan on an ancestor aggregate
-    // while it mutates only one child; include ancestor storage without
-    // pulling in disjoint sibling subtrees.
-    let mut parent = shape.field_parent(root);
-    while let Some(slot) = parent {
-        for storage in shape.footprint(slot) {
-            if !output.contains(storage) {
-                output.push(*storage);
-            }
-        }
-        parent = shape.field_parent(slot);
-    }
-    output
+    // Include ancestor storage but keep disjoint sibling fields out.
+    let ancestors =
+        std::iter::successors(shape.field_parent(root), |&slot| shape.field_parent(slot));
+    let mut seen = RoleMask::default();
+    slots
+        .into_iter()
+        .chain(ancestors)
+        .flat_map(|slot| shape.footprint(slot).iter().copied())
+        .filter(|&s| seen.insert(s))
+        .collect()
 }
 
 fn relocation_footprint(shape: &ContextShape, root: SlotId) -> Vec<StorageRoleId> {
@@ -14442,9 +14293,10 @@ fn live_loan_needs_address_including_unheld(may: &MaySet, roles: &[StorageRoleId
     if roles.is_empty() {
         return false;
     }
-    let live = live_loans(may);
-    may.iter().any(|fact| match fact {
-        MayFact::NeedsAddress(loan, storage) => live.contains(loan) && roles.contains(storage),
+    may.iter().any(|fact| match *fact {
+        MayFact::NeedsAddress(loan, storage) => {
+            roles.contains(&storage) && may.contains(&MayFact::live_loan(loan))
+        }
         _ => false,
     })
 }
@@ -14457,13 +14309,12 @@ fn live_loan_needs_address_except(
     if roles.is_empty() {
         return false;
     }
-    let live = live_loans(may);
-    may.iter().any(|fact| match fact {
+    may.iter().any(|fact| match *fact {
         MayFact::NeedsAddress(loan, storage) => {
-            live.contains(loan)
-                && loan_has_holder(may, *loan)
-                && !exempt.contains(loan)
-                && roles.contains(storage)
+            roles.contains(&storage)
+                && !exempt.contains(&loan)
+                && may.contains(&MayFact::live_loan(loan))
+                && loan_has_holder(may, loan)
         }
         _ => false,
     })
@@ -14472,8 +14323,7 @@ fn live_loan_needs_address_except(
 /// Whether a live loan still has a holder. A stale live marker left after its
 /// last holder was consumed cannot pin any address.
 pub(super) fn loan_has_holder(may: &MaySet, loan: LoanRoleId) -> bool {
-    let first = MayFact::held_by(loan, SlotId::from_u32(0));
-    matches!(may.range(first..).next(), Some(MayFact::HeldBy(id, ..)) if *id == loan)
+    may.holders(loan).next().is_some()
 }
 
 fn holder_inside(

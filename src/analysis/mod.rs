@@ -72,7 +72,7 @@ pub use specialization::{
     check_inline_layout, prepare_specializations, PreparationError, SpecializationError,
     SpecializationLimits, SpecializationState, SpecializationTable, TypeSummary,
 };
-pub use state::{AbstractState, BaseState, ConsistencyError};
+pub use state::{AbstractState, BaseState, ConsistencyError, MaySet, MustSet};
 pub use transfer::{
     join_edges, transfer_operation, transfer_terminator, CheckedEdges, CheckedStep,
     FrameSuspension, UnsupportedFeature, UnsupportedOp,

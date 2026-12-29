@@ -25,8 +25,8 @@ struct Enrollment {
 fn pending_children(
     holder: SlotId,
     group: bool,
-    may: &BTreeSet<MayFact>,
-    must: &BTreeSet<MustFact>,
+    may: &MaySet,
+    must: &MustSet,
 ) -> Option<Vec<Enrollment>> {
     if !must.contains(&MustFact::full(holder)) || !must.contains(&MustFact::owns(holder)) {
         return None;
@@ -129,7 +129,7 @@ impl ProgramSolver<'_> {
                 must.insert(MustFact::owns(result_slot));
                 must.insert(MustFact::can_read(result_slot));
             }
-            let current = AbstractState::single(key, BaseState::reachable(may, must));
+            let current = AbstractState::single(key, BaseState::from_sets(may, must));
             let mut joined = if group {
                 current.clone()
             } else {

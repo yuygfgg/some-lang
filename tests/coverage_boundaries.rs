@@ -170,7 +170,7 @@ fn argument_coverage_masks_are_imported() {
             let Some(must) = base.must() else {
                 continue;
             };
-            for fact in must {
+            for fact in must.iter() {
                 if let MustFact::Covers(_, mask) = fact {
                     if mask.len() == 2 {
                         saw_two_role_mask = true;
@@ -342,7 +342,7 @@ fn many_to_one_family_fold_deduplicates_returned_mask() {
         .iter()
         .find_map(|(_, base)| match base.must() {
             Some(must) => must.iter().find_map(|fact| match fact {
-                MustFact::Covers(candidate, mask) if *candidate == port => Some(*mask),
+                MustFact::Covers(candidate, mask) if candidate == port => Some(mask),
                 _ => None,
             }),
             None => None,
@@ -372,7 +372,7 @@ fn many_to_one_family_fold_deduplicates_returned_mask() {
         .iter()
         .find_map(|(_, base)| match base.must() {
             Some(must) => must.iter().find_map(|fact| match fact {
-                MustFact::Covers(candidate, mask) if *candidate == port => Some(*mask),
+                MustFact::Covers(candidate, mask) if candidate == port => Some(mask),
                 _ => None,
             }),
             None => None,

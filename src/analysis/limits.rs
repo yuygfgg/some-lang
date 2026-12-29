@@ -249,12 +249,11 @@ impl AnalysisLimits {
 
 impl Default for AnalysisLimits {
     fn default() -> Self {
-        // A desktop entry with many callback combinations can retain
-        // about 47 million compressed facts and visit over 400 million.
-        // Allow growth while bounding both memory and repeated transfers.
+        // Count logical runs and visits independently of the bitmap layout.
+        // Bound retained state and repeated transfers separately.
         Self {
-            max_fact_visits: 768_000_000,
-            ..Self::new(96_000_000, 65_536, 4_000_000)
+            max_fact_visits: 1_536_000_000,
+            ..Self::new(192_000_000, 65_536, 8_000_000)
         }
     }
 }
@@ -267,9 +266,9 @@ mod tests {
     fn default_analysis_reports_the_first_excess() {
         let limits = AnalysisLimits::default();
         for (kind, limit) in [
-            (LimitKind::Facts, 96_000_000),
-            (LimitKind::FactVisits, 768_000_000),
-            (LimitKind::WorkItems, 4_000_000),
+            (LimitKind::Facts, 192_000_000),
+            (LimitKind::FactVisits, 1_536_000_000),
+            (LimitKind::WorkItems, 8_000_000),
         ] {
             limits.check(kind, limit, None, None).unwrap();
             let error = limits.check(kind, limit + 1, None, None).unwrap_err();

@@ -87,7 +87,7 @@ impl ProgramSolver<'_> {
     fn callable_may_access_lender(
         &self,
         ids: impl Iterator<Item = ImplementationId>,
-        environment: Option<(&ContextShape, SlotId, &BTreeSet<MayFact>)>,
+        environment: Option<(&ContextShape, SlotId, &MaySet)>,
     ) -> bool {
         let mut known = false;
         for id in ids {
@@ -127,13 +127,7 @@ impl ProgramSolver<'_> {
         !known
     }
 
-    fn opaque_payload(
-        &self,
-        shape: &ContextShape,
-        ty: TypeId,
-        slot: SlotId,
-        may: &BTreeSet<MayFact>,
-    ) -> bool {
+    fn opaque_payload(&self, shape: &ContextShape, ty: TypeId, slot: SlotId, may: &MaySet) -> bool {
         match self.types.get(ty) {
             Some(TypeKind::Nominal {
                 definition,
@@ -195,8 +189,8 @@ impl ProgramSolver<'_> {
         shape: &ContextShape,
         slot: SlotId,
         ty: TypeId,
-        may: &BTreeSet<MayFact>,
-        must: &mut BTreeSet<MustFact>,
+        may: &MaySet,
+        must: &mut MustSet,
         (body, point): (BodyId, ProgramPoint),
     ) -> Result<(), AnalysisFailure> {
         if !self.opaque_payload(shape, ty, slot, may) {

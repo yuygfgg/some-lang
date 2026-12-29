@@ -447,10 +447,16 @@ An abort skips destructors and preserves output already written.
 See [how to read a diagnostic](../skills/some-lang/references/13-projects.md#134-locating-errors-from-diagnostics)
 to trace a failure to its source.
 
-`R002` reports an analysis limit. The default budgets include 96 million
-stored facts, 768 million fact visits and 4 million work items per analysis.
-The solver counts a compressed run once in storage. It counts each fact
-that a transfer reads toward the visit limit.
+`R001` reports a preparation limit. During MIR lowering, the compiler
+allows 40 million work units for speculative type inference per function
+body. Each probe counts the constraints, variables, requests and types
+in its snapshot. Explicit types on local bindings can reduce the number
+of probes. The final type check has a separate budget.
+
+`R002` reports an ownership analysis limit. Each analysis allows up to
+192 million stored facts, 1.536 billion fact visits and 8 million work items
+by default. The solver counts a run of consecutive guarantees once in
+the stored history. Each fact that a transfer reads counts as one visit.
 
 `R004` reports an execution limit. Both interpreters allow 500,000
 instructions per run by default. Check for an unintended loop before

@@ -1227,6 +1227,10 @@ impl fmt::Display for InferenceError {
 
 impl std::error::Error for InferenceError {}
 
+/// Cumulative cost of speculative solves while lowering one body.
+/// A body with 1,024 live mutable references can use 34 million units.
+pub(crate) const MAX_PROBE_WORK: usize = 40_000_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InferenceLimits {
     pub max_constraints: usize,
@@ -1344,7 +1348,7 @@ impl<'d> TypeInference<'d> {
             literal_vars: BTreeMap::new(),
             limits: InferenceLimits::default(),
             scheduled: 0,
-            remaining_probe_work: 8_000_000,
+            remaining_probe_work: MAX_PROBE_WORK,
             probe_limit_span: None,
             iterations: 0,
             limit_hit: None,
@@ -4950,5 +4954,24 @@ fn check_float_literal(kind: FloatType, value: f64, span: Span) -> Result<(), In
             span,
             detail: format!("floating literal {value} does not fit {name}"),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speculative_solves_can_spend_the_exact_budget() {
+        let definitions = Definitions::new();
+        let mut types = TypeInterner::new();
+        let mut inference = TypeInference::new(&definitions, &types);
+        // This body has only the primitive types in its snapshot.
+        inference.remaining_probe_work = types.len();
+        assert!(inference.solved_snapshot(&mut types).is_some());
+        assert_eq!(inference.remaining_probe_work, 0);
+        assert_eq!(inference.probe_limit_span, None);
+        assert!(inference.solved_snapshot(&mut types).is_none());
+        assert_eq!(inference.probe_limit_span, Some(Span::synthetic()));
     }
 }

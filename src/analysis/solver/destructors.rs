@@ -276,8 +276,12 @@ impl ProgramSolver<'_> {
                 continue;
             };
             let may = saved.clone().copied().chain(new_may).collect();
-            let must = must.difference(old_must).copied().chain(new_must).collect();
-            output = output.join(&BaseState::reachable(may, must));
+            let must = must
+                .iter()
+                .filter(|fact| !old_must.contains(fact))
+                .chain(new_must.iter())
+                .collect();
+            output = output.join(&BaseState::from_sets(may, must));
         }
         Ok(output)
     }
@@ -301,7 +305,7 @@ impl ProgramSolver<'_> {
         let mut must = must.clone();
         for (_, entry) in shape.entry_state().iter() {
             if let BaseState::Reachable { must: local, .. } = entry {
-                must.extend(local);
+                must.extend(local.iter());
             }
         }
         must.extend([
@@ -320,7 +324,7 @@ impl ProgramSolver<'_> {
         }
         shape.record_loan_mode(loan, RefMode::Exclusive);
         let entry =
-            AbstractState::single(shape.entry_partition_key(), BaseState::reachable(may, must));
+            AbstractState::single(shape.entry_partition_key(), BaseState::from_sets(may, must));
         let key = ContextKey::new(hook, arguments.to_vec(), entry.clone());
         let (context, new) = self
             .contexts

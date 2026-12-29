@@ -3,12 +3,10 @@
 //! The regular transfer rule still checks the operation. If a selected
 //! local has an outside dependency, the caller uses the complete state.
 
-use std::collections::BTreeSet;
-
 use crate::analysis::boundary::Dependencies;
-use crate::analysis::facts::{InitAlternative, MayFact, MustFact};
+use crate::analysis::facts::MayFact;
 use crate::analysis::shape::{ContextShape, OwnershipConvention};
-use crate::analysis::state::{AbstractState, BaseState};
+use crate::analysis::state::{AbstractState, BaseState, FactProjection};
 use crate::ids::SlotId;
 use crate::mir::{Operand, OperationKind, Projection, TypedBody};
 
@@ -153,6 +151,18 @@ impl LocalTransfer {
         // An isolated slot cannot hold a loan. Only preexisting stale
         // loans can make its destruction affect another slot.
         let cleanup = self.effect == Effect::Cleanup && dependencies.is_some_and(|d| d.stale_loans);
+        // StorageLive inspects the reserved storage only. It has no input value.
+        let slots = if self.effect == Effect::StorageLive {
+            &[][..]
+        } else {
+            &self.slots
+        };
+        let roles = FactProjection::new(
+            slots.iter().copied(),
+            self.slots
+                .iter()
+                .flat_map(|&slot| shape.footprint(slot).iter().copied()),
+        );
         let mut selected = AbstractState::new();
         for (key, base) in state.iter() {
             let BaseState::Reachable { may, must } = base else {
@@ -161,62 +171,26 @@ impl LocalTransfer {
             if dependencies.is_some_and(|d| !d.isolated(shape, &self.slots, must)) {
                 return None;
             }
-            let mut selected_must = BTreeSet::new();
-            let mut selected_may = if cleanup {
+            let selected_may = if cleanup {
                 may.clone()
             } else {
-                BTreeSet::new()
+                may.iter()
+                    .filter(|fact| match fact {
+                        MayFact::Initialization(slot, _)
+                        | MayFact::FieldInitialization(slot, _) => roles.contains(*slot),
+                        _ => false,
+                    })
+                    .copied()
+                    .collect()
             };
-            for &slot in &self.slots {
-                selected_must.extend(
-                    shape
-                        .footprint(slot)
-                        .iter()
-                        .copied()
-                        .map(MustFact::valid_storage)
-                        .filter(|f| must.contains(f)),
-                );
-                if self.effect == Effect::StorageLive {
-                    continue;
-                }
-                selected_must.extend(local_facts(slot).into_iter().filter(|f| must.contains(f)));
-                if cleanup {
-                    continue;
-                }
-                for alternative in [InitAlternative::Full, InitAlternative::Vacant] {
-                    for fact in [
-                        MayFact::initialization(slot, alternative),
-                        MayFact::field_initialization(slot, alternative),
-                    ] {
-                        if may.contains(&fact) {
-                            selected_may.insert(fact);
-                        }
-                    }
-                }
-            }
             selected.insert(
                 key.clone(),
                 BaseState::Reachable {
                     may: selected_may,
-                    must: selected_must,
+                    must: must.locals(&roles),
                 },
             );
         }
         Some((selected, visits))
     }
-}
-
-fn local_facts(slot: SlotId) -> [MustFact; 10] {
-    [
-        MustFact::Full(slot),
-        MustFact::Vacant(slot),
-        MustFact::Owns(slot),
-        MustFact::FieldFull(slot),
-        MustFact::FieldVacant(slot),
-        MustFact::CanRead(slot),
-        MustFact::CanWrite(slot),
-        MustFact::BoolValue(slot, false),
-        MustFact::BoolValue(slot, true),
-        MustFact::InactivePayload(slot),
-    ]
 }

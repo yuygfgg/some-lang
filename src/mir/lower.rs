@@ -36,7 +36,7 @@ use crate::types::definitions::{
 };
 use crate::types::infer::{
     ExpectedSource, InferenceResult, LiteralInfo, RequestKey as InferRequestKey, TypeInference,
-    TypeTerm,
+    TypeTerm, MAX_PROBE_WORK,
 };
 use crate::types::prelude::IntrinsicKind;
 use crate::types::{
@@ -954,7 +954,10 @@ fn lower_body(
             DiagnosticCode::ResourceLimit(ResourceLimitCode::Preparation),
             "type inference during MIR lowering exceeded its work limit",
             span,
-        ));
+        )
+        .with_note(format!(
+            "speculative type inference allows {MAX_PROBE_WORK} work units per body"
+        )));
     }
 
     let LoweringContext {

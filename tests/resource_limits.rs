@@ -17,7 +17,7 @@ use some_lang::analysis::{
     analyze_program, prepare_specializations, AnalysisFailure, AnalysisLimits, LimitKind,
     PreparationError, ProgramAnalysis, SpecializationError, SpecializationLimits,
 };
-use some_lang::diagnostic::{DiagnosticCode, InternalCode, ResourceLimitCode};
+use some_lang::diagnostic::{CapabilityCode, DiagnosticCode, InternalCode, ResourceLimitCode};
 use some_lang::driver::{
     analyze_main, check_main, check_specializations, CompiledProgram, SomeLangDriver,
     EXIT_SOURCE_REJECTED,
@@ -67,6 +67,33 @@ fn linear_code_stores_changes_between_points() {
             .expect("straight-line code fits the default fact limit");
         assert!(report.analysis.contexts.fact_count() < 50_000);
     }
+}
+
+#[test]
+#[ignore = "large inference and ownership workload"]
+fn many_live_references_reach_the_ownership_check() {
+    let mut body = String::from("fn main() -> void {\n");
+    for i in 0..1024 {
+        body.push_str(&format!("let @x{i} = {i};\n"));
+    }
+    for i in 0..1024 {
+        body.push_str(&format!("let r{i} = &mut x{i};\n"));
+    }
+    let before_writes = body.len();
+    for i in 0..1024 {
+        body.push_str(&format!("*r{i} += 1;\n"));
+    }
+    for i in 0..1024 {
+        body.push_str(&format!("drop r{i};\n"));
+    }
+    body.push_str("}\n");
+    program::checked("many_loans.lang", &body);
+
+    body.insert_str(before_writes, "x1023 += 1;\n");
+    let errors = program::capability_rejection("many_loans_conflict.lang", &body);
+    assert!(errors.iter().any(|diagnostic| {
+        diagnostic.code == DiagnosticCode::Capability(CapabilityCode::ConflictingBorrow)
+    }));
 }
 
 #[test]

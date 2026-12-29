@@ -466,7 +466,7 @@ pub(super) fn cleanup_failure(
         if let Some(reason) = cleanup_obligation_failure(shape, body, slot, may) {
             return reason;
         }
-        if let Some(reason) = frame_drop_failure(shape, body, may, slot) {
+        if let Some(reason) = frame_drop_failure(shape, body, may, must, slot) {
             return reason;
         }
         if let Some(loan) = conflicting_loan(shape, may, must, slot, holder, true) {
@@ -486,8 +486,20 @@ fn frame_drop_failure(
     shape: &ContextShape,
     body: &TypedBody,
     may: &MaySet,
+    must: &MustSet,
     slot: SlotId,
 ) -> Option<FailureReason> {
+    let ending = loans_ending_with(may, slot);
+    if let Some(loan) = unrestored_yielded_loan(shape, may, must, slot, &ending) {
+        return Some(
+            FailureReason::new(
+                Code::VacancyViolation,
+                "the yielded reference leaves a generator value uninitialized",
+            )
+            .with_loan(shape, body, loan)
+            .with_note("restore the value through the reference before the borrow ends"),
+        );
+    }
     let loan = outward_frame_loan(shape, may, slot)?;
     Some(
         FailureReason::new(
@@ -579,7 +591,7 @@ pub(super) fn operation_failure(
             };
             resolved
                 .and_then(|(slot, _)| cleanup_obligation_failure(shape, body, slot, may))
-                .or_else(|| frame_drop_failure(shape, body, may, resolved?.0))
+                .or_else(|| frame_drop_failure(shape, body, may, must, resolved?.0))
                 .or_else(|| place(target, access))
                 .unwrap_or_else(|| {
                     FailureReason::new(Code::SurvivingDependency, format!(

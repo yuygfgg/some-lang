@@ -35,8 +35,8 @@ fn state_masks(state: &AbstractState) -> BTreeSet<GroupMask> {
     let mut masks = BTreeSet::new();
     for (_, base) in state.iter() {
         if let BaseState::Reachable { must, .. } = base {
-            for fact in must {
-                if let MustFact::Covers(_, mask) = *fact {
+            for fact in must.iter() {
+                if let MustFact::Covers(_, mask) = fact {
                     masks.insert(mask);
                 }
             }

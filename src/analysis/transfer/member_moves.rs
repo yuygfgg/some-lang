@@ -216,7 +216,7 @@ pub(super) fn check_access(
             return Err(denied());
         };
         if holder_loans(shape, may, holder) != BTreeSet::from([grant])
-            || loan_targets(may, &[grant]) != BTreeSet::from([root])
+            || !may.targets(grant).eq([root])
         {
             return Err(denied());
         }

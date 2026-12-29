@@ -14,11 +14,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use crate::analysis::facts::{GroupRoleId, MayFact, MustFact, RestorationContractId};
 use crate::analysis::partitions::{ObservationLabel, PartitionKey};
 use crate::analysis::query::ExitObligation;
-use crate::analysis::state::{AbstractState, BaseState};
+use crate::analysis::state::{AbstractState, BaseState, MaySet, MustSet, RoleMask};
 use crate::ids::{
     AllocationRoleId, BlockId, BodyId, DomainPortId, FieldId, FrameStateId, LoanOriginId,
     LoanRoleId, LocalId, PlaceId, ProgramPoint, SelectionId, SlotId, StorageOriginId,
@@ -37,7 +38,7 @@ pub(super) fn common_view_offset(mut offsets: impl Iterator<Item = Option<u64>>)
 /// Keep every start for a descriptor. A callback can return a start in
 /// another body's coordinates alongside one in the current body.
 pub(super) fn view_snapshots(
-    may: &BTreeSet<MayFact>,
+    may: &MaySet,
     loan: LoanRoleId,
     holder: SlotId,
 ) -> impl Iterator<Item = (BodyId, Option<u64>)> + '_ {
@@ -235,7 +236,7 @@ pub(super) struct IndexedReborrow {
     /// ancestor. The possible origins of that local do not prove one.
     pub through_member: bool,
     /// A field selector belongs to the grant. A callee need not spell it.
-    pub path: std::sync::Arc<[MemberStep]>,
+    pub path: Arc<[MemberStep]>,
     pub independent: bool,
 }
 
@@ -814,20 +815,26 @@ impl BorrowRoles {
         &self,
         holder: SlotId,
         target: SlotId,
-        may: &mut BTreeSet<MayFact>,
-        must: &mut BTreeSet<MustFact>,
+        may: &mut MaySet,
+        must: &mut MustSet,
     ) {
+        self.grant(holder, target, may);
+        for &storage in &self.storage {
+            may.insert(MayFact::needs_address(self.loan, storage));
+            must.insert(MustFact::valid_storage(storage));
+        }
+        must.extend([MustFact::full(target), MustFact::can_read(target)]);
+    }
+
+    /// Connect the holder to the lender. The caller supplies address
+    /// requirements and the initialization state of the storage.
+    pub(super) fn grant(&self, holder: SlotId, target: SlotId, may: &mut MaySet) {
         may.extend([
             MayFact::live_loan(self.loan),
             MayFact::held_by(self.loan, holder),
             MayFact::targets(self.loan, target),
             MayFact::needs_lifetime(self.loan, self.allocation),
         ]);
-        for &storage in &self.storage {
-            may.insert(MayFact::needs_address(self.loan, storage));
-            must.insert(MustFact::valid_storage(storage));
-        }
-        must.extend([MustFact::full(target), MustFact::can_read(target)]);
     }
 
     /// Construct borrow roles without a parent or restoration contract.
@@ -900,7 +907,7 @@ pub(super) struct MemberPaths {
 struct ArraySlot {
     depth: u32,
     ty: Option<TypeId>,
-    paths: std::sync::Arc<MemberPaths>,
+    paths: Arc<MemberPaths>,
 }
 
 /// How a slice obtains its start in the current body's coordinates.
@@ -912,9 +919,72 @@ pub(super) enum ViewStart {
     Unknown,
 }
 
+/// Tables built once for each body layout. Instantiation and imported
+/// generic fields can refine the layout. Ordinary calls share it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct BodyLayout {
+    place_slots: BTreeMap<PlaceId, SlotId>,
+    place_value_types: BTreeMap<PlaceId, TypeId>,
+    place_copyable: BTreeMap<PlaceId, bool>,
+    element_slots: BTreeMap<(SlotId, u64), SlotId>,
+    field_slots: BTreeMap<(SlotId, Vec<FieldStep>), SlotId>,
+    field_paths: BTreeMap<SlotId, FieldPath>,
+    // Slots with structural fields or captures. Frame children depend on
+    // the caller and live in ContextShape::frame_values.
+    composite_slots: RoleMask<SlotId>,
+    field_children: BTreeMap<SlotId, Vec<SlotId>>,
+    field_parent: BTreeMap<SlotId, SlotId>,
+    direct_local_slots: BTreeMap<LocalId, SlotId>,
+    // Generator locals in the shared schema keep their original identities
+    // when a reference crosses a callback or an adapter.
+    frame_locals: RoleMask<SlotId>,
+    slot_footprints: BTreeMap<SlotId, Vec<StorageRoleId>>,
+    storage_allocations: BTreeMap<StorageRoleId, AllocationRoleId>,
+    borrows: BTreeMap<ProgramPoint, BorrowRoles>,
+    borrow_modes: BTreeMap<ProgramPoint, RefMode>,
+    slot_copyable: BTreeMap<SlotId, bool>,
+    slot_conventions: BTreeMap<SlotId, OwnershipConvention>,
+    writable_slots: BTreeSet<SlotId>,
+    temporary_slots: BTreeSet<SlotId>,
+    callable_environment_slots: BTreeSet<SlotId>,
+    env_field_slots: BTreeMap<SlotId, Vec<SlotId>>,
+    capture_owners: BTreeMap<SlotId, SlotId>,
+    capture_fields: BTreeMap<PlaceId, (SlotId, u32)>,
+    matrix_roles: BTreeMap<ProgramPoint, MatrixRoles>,
+    intrinsic_kinds: BTreeMap<ProgramPoint, IntrinsicKind>,
+    array_edit_lengths: BTreeMap<ProgramPoint, u64>,
+    group_roles: BTreeMap<SlotId, GroupRoleId>,
+    take_none_variants: BTreeMap<SlotId, VariantId>,
+    take_residual_slots: BTreeMap<SlotId, SlotId>,
+    split_at_roles: BTreeMap<ProgramPoint, SplitAtRoles>,
+    split_at_result_slots: BTreeSet<SlotId>,
+    matrix_slots: BTreeSet<SlotId>,
+    row_view_slots: BTreeSet<SlotId>,
+    /// Owned arrays and inline arrays with nested array paths.
+    array_slots: BTreeMap<SlotId, ArraySlot>,
+    /// Types from each owning box down to its innermost payload.
+    box_slots: BTreeMap<SlotId, Vec<TypeId>>,
+    claim_slots: BTreeSet<SlotId>,
+    branch_constants: BTreeMap<LocalId, bool>,
+    cleanup_sets: CleanupSetTable,
+    parameter_clears_children: Vec<bool>,
+}
+
+/// The defining body owns these sites across all calls and substitutions.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(super) struct OriginMetadata {
+    pub(super) storage_origins: BTreeMap<StorageRoleId, StorageOriginId>,
+    pub(super) storage_origin_sites: BTreeMap<StorageOriginId, StorageOriginSite>,
+    pub(super) loan_origins: BTreeMap<LoanRoleId, LoanOriginId>,
+    pub(super) loan_origin_sites: BTreeMap<LoanOriginId, LoanOriginSite>,
+    pub(super) selections: BTreeMap<SelectionId, SelectionRecord>,
+}
+
 /// Immutable prepared shape for one abstract context.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContextShape {
+    layout: Arc<BodyLayout>,
+    pub(super) origins: Arc<OriginMetadata>,
     /// The program's immutable byte strings are readable on every path,
     /// including paths on which no literal expression has executed.
     pub(super) literal_pool: Option<(SlotId, StorageRoleId, AllocationRoleId)>,
@@ -928,7 +998,7 @@ pub struct ContextShape {
     /// A proven sequence of repeated suspension sites for a finite generator.
     pub(super) yield_sequence: Option<Vec<FrameStateId>>,
     /// Addressable roles of other bodies. Local instantiated types take precedence.
-    foreign_schema: Option<std::sync::Arc<ContextShape>>,
+    foreign_schema: Option<Arc<ContextShape>>,
     pub(super) array_payload_borrows: BTreeMap<LoanRoleId, ArrayBorrow>,
     /// Reference slots whose declared referent cannot be an Array or Box
     /// handle. A generic parameter without a concrete type proves neither.
@@ -946,7 +1016,7 @@ pub struct ContextShape {
     pub(super) selected_row_loans: BTreeSet<LoanRoleId>,
     /// Each body shares scalar proofs across all type instantiations. The
     /// layout needs index values early. Other proofs wait for the first call.
-    proofs: std::sync::Arc<std::sync::OnceLock<crate::mir::symbolic::Proofs>>,
+    proofs: Arc<std::sync::OnceLock<crate::mir::symbolic::Proofs>>,
     pub(super) guarded_moves: BTreeSet<ProgramPoint>,
     pub(super) plain_locals: BTreeSet<LocalId>,
     pub(super) scalar_dereferences: BTreeSet<PlaceId>,
@@ -954,9 +1024,6 @@ pub struct ContextShape {
     /// and its payload share a slot, even when the payload is a reference.
     pub(super) box_dereferences: BTreeMap<LocalId, BTreeMap<Vec<Projection>, TypeId>>,
     pub(super) shared_scalar_projections: BTreeSet<PlaceId>,
-    place_slots: BTreeMap<PlaceId, SlotId>,
-    place_value_types: BTreeMap<PlaceId, TypeId>,
-    place_copyable: BTreeMap<PlaceId, bool>,
     pub(super) thread_slots: BTreeMap<SlotId, super::thread::Contract>,
     pub(super) thread_places: BTreeMap<PlaceId, super::thread::Contract>,
     pub(super) element_places: BTreeMap<PlaceId, ElementPlace>,
@@ -966,17 +1033,7 @@ pub struct ContextShape {
     pub(super) summary_owners: BTreeMap<SlotId, SlotId>,
     /// Variant fields that contain a projected resource.
     pub(super) resource_payloads: BTreeSet<SlotId>,
-    element_slots: BTreeMap<(SlotId, u64), SlotId>,
-    field_slots: BTreeMap<(SlotId, Vec<FieldStep>), SlotId>,
-    field_paths: BTreeMap<SlotId, FieldPath>,
-    field_children: BTreeMap<SlotId, Vec<SlotId>>,
-    field_parent: BTreeMap<SlotId, SlotId>,
     pub(super) field_value_types: BTreeMap<SlotId, TypeId>,
-    direct_local_slots: BTreeMap<LocalId, SlotId>,
-    slot_footprints: BTreeMap<SlotId, Vec<StorageRoleId>>,
-    storage_allocations: BTreeMap<StorageRoleId, AllocationRoleId>,
-    borrows: BTreeMap<ProgramPoint, BorrowRoles>,
-    borrow_modes: BTreeMap<ProgramPoint, RefMode>,
     loan_modes: BTreeMap<LoanRoleId, RefMode>,
     /// Direct slices of an owned sequence keep their bounds across captures.
     pub(super) direct_slices: BTreeMap<LoanRoleId, (SlotId, u64, u64)>,
@@ -988,41 +1045,18 @@ pub struct ContextShape {
     pub(super) view_starts: BTreeMap<LoanRoleId, ViewStart>,
     /// The element type of each sequence and each reference to a sequence.
     pub(super) sequence_elements: BTreeMap<SlotId, TypeId>,
-    slot_copyable: BTreeMap<SlotId, bool>,
-    slot_conventions: BTreeMap<SlotId, OwnershipConvention>,
-    writable_slots: BTreeSet<SlotId>,
-    temporary_slots: BTreeSet<SlotId>,
-    callable_environment_slots: BTreeSet<SlotId>,
-    env_field_slots: BTreeMap<SlotId, Vec<SlotId>>,
     /// Share the same set of constructors with later generic instantiations.
-    pub(super) closure_candidates: std::sync::Arc<super::prepare::ClosureCandidates>,
-    capture_owners: BTreeMap<SlotId, SlotId>,
-    capture_fields: BTreeMap<PlaceId, (SlotId, u32)>,
+    pub(super) closure_candidates: Arc<super::prepare::ClosureCandidates>,
     env_parameter: Option<SlotId>,
     generator_internal: Option<GeneratorInternalRoles>,
     generator_frame: Option<GeneratorFrameSchema>,
     pub(super) resumes: BTreeMap<ProgramPoint, ResumeRoles>,
-    matrix_roles: BTreeMap<ProgramPoint, MatrixRoles>,
-    intrinsic_kinds: BTreeMap<ProgramPoint, IntrinsicKind>,
-    array_edit_lengths: BTreeMap<ProgramPoint, u64>,
-    group_roles: BTreeMap<SlotId, GroupRoleId>,
-    take_none_variants: BTreeMap<SlotId, VariantId>,
-    take_residual_slots: BTreeMap<SlotId, SlotId>,
-    split_at_roles: BTreeMap<ProgramPoint, SplitAtRoles>,
-    split_at_result_slots: BTreeSet<SlotId>,
-    matrix_slots: BTreeSet<SlotId>,
-    row_view_slots: BTreeSet<SlotId>,
-    /// Owned arrays and inline arrays with nested array paths.
-    array_slots: BTreeMap<SlotId, ArraySlot>,
     variant_observations: Vec<VariantObservation>,
     /// Erased function values have a fixed coordinate after the enum and
     /// frame positions. A collection can hold several bodies at once and
     /// must never be given a single choice for its element family.
     pub(crate) callable_locals: BTreeMap<SlotId, LocalId>,
     frame_values: BTreeMap<SlotId, FrameValueSchema>,
-    /// Types from each owning box down to its innermost payload.
-    box_slots: BTreeMap<SlotId, Vec<TypeId>>,
-    claim_slots: BTreeSet<SlotId>,
     generator_frame_slots: BTreeSet<SlotId>,
     variant_position_by_slot: BTreeMap<SlotId, usize>,
     /// Nested enum and generator state observations, indexed by each ancestor.
@@ -1030,7 +1064,6 @@ pub struct ContextShape {
     variant_position_by_local: BTreeMap<LocalId, usize>,
     pub(super) boolean_slots: BTreeSet<SlotId>,
     pub(super) boolean_literals: BTreeMap<crate::ids::ConstantId, bool>,
-    branch_constants: BTreeMap<LocalId, bool>,
     /// A direct length comparison proves this owned array empty on one edge.
     pub(super) empty_edges: BTreeMap<BlockId, (SlotId, bool)>,
     pub(super) constant_locals: BTreeMap<LocalId, u64>,
@@ -1041,13 +1074,6 @@ pub struct ContextShape {
     /// A root has no suspended caller to check restoration after a parameter moves.
     pub(super) root_targets: BTreeMap<SlotId, SlotId>,
     result_exit: Option<ResultExit>,
-    cleanup_sets: CleanupSetTable,
-    parameter_clears_children: Vec<bool>,
-    storage_origins: BTreeMap<StorageRoleId, StorageOriginId>,
-    storage_origin_sites: BTreeMap<StorageOriginId, StorageOriginSite>,
-    loan_origins: BTreeMap<LoanRoleId, LoanOriginId>,
-    loan_origin_sites: BTreeMap<LoanOriginId, LoanOriginSite>,
-    selections: BTreeMap<SelectionId, SelectionRecord>,
 }
 
 impl ContextShape {
@@ -1092,38 +1118,27 @@ impl ContextShape {
 
     /// Resolve an explicit cleanup set prepared for this context.
     pub fn cleanup_set(&self, id: crate::ids::CleanupSetId) -> Option<&CleanupSet> {
-        self.cleanup_sets.get(id)
+        self.layout.cleanup_sets.get(id)
     }
 
     /// All explicit cleanup sets prepared for this context.
     pub fn cleanup_sets(&self) -> &CleanupSetTable {
-        &self.cleanup_sets
+        &self.layout.cleanup_sets
     }
 
     /// Per parameter, whether a clear/length-changing operation can remove
     /// referent children without leaving per-child facts.
     pub fn parameter_clears_children(&self) -> &[bool] {
-        &self.parameter_clears_children
+        &self.layout.parameter_clears_children
     }
 
-    pub(crate) fn install_origin_metadata(
-        &mut self,
-        storage_origins: BTreeMap<StorageRoleId, StorageOriginId>,
-        storage_origin_sites: BTreeMap<StorageOriginId, StorageOriginSite>,
-        loan_origins: BTreeMap<LoanRoleId, LoanOriginId>,
-        loan_origin_sites: BTreeMap<LoanOriginId, LoanOriginSite>,
-        selections: BTreeMap<SelectionId, SelectionRecord>,
-    ) {
-        self.storage_origins = storage_origins;
-        self.storage_origin_sites = storage_origin_sites;
-        self.loan_origins = loan_origins;
-        self.loan_origin_sites = loan_origin_sites;
-        self.selections = selections;
+    fn layout_mut(&mut self) -> &mut BodyLayout {
+        Arc::make_mut(&mut self.layout)
     }
 
     /// Resolve a prepared place to its slot.
     pub fn place_slot(&self, place: PlaceId) -> Option<SlotId> {
-        self.place_slots.get(&place).copied()
+        self.layout.place_slots.get(&place).copied()
     }
 
     /// The resolved value type of a prepared place, when preparation could
@@ -1134,13 +1149,13 @@ impl ContextShape {
     /// the reference target type, and `Index`/`Subslice` resolve to the element
     /// type. Generic parameters are preserved rather than erased.
     pub fn place_value_type(&self, place: PlaceId) -> Option<TypeId> {
-        self.place_value_types.get(&place).copied()
+        self.layout.place_value_types.get(&place).copied()
     }
 
     /// Whether the projected value of a prepared place may be copied
     /// implicitly, when preparation could determine it.
     pub fn place_copyable(&self, place: PlaceId) -> Option<bool> {
-        self.place_copyable.get(&place).copied()
+        self.layout.place_copyable.get(&place).copied()
     }
 
     /// The coarse element-family metadata of an indexed prepared place.
@@ -1368,7 +1383,9 @@ impl ContextShape {
     pub fn element_slots(&self) -> &BTreeMap<(SlotId, u64), SlotId> {
         self.foreign_schema
             .as_ref()
-            .map_or(&self.element_slots, |schema| &schema.element_slots)
+            .map_or(&self.layout.element_slots, |schema| {
+                &schema.layout.element_slots
+            })
     }
 
     /// Whether a prepared slot is a constant-index element child.
@@ -1394,9 +1411,10 @@ impl ContextShape {
     /// Resolve a structural field path to its prepared child slot.
     pub fn field_slot(&self, base: SlotId, steps: &[FieldStep]) -> Option<SlotId> {
         let key = (base, steps.to_vec());
-        self.field_slots
+        self.layout
+            .field_slots
             .get(&key)
-            .or_else(|| self.foreign_schema.as_ref()?.field_slots.get(&key))
+            .or_else(|| self.foreign_schema.as_ref()?.layout.field_slots.get(&key))
             .copied()
     }
 
@@ -1423,9 +1441,10 @@ impl ContextShape {
 
     /// The structural path of a prepared field slot.
     pub fn field_path(&self, slot: SlotId) -> Option<&FieldPath> {
-        self.field_paths
+        self.layout
+            .field_paths
             .get(&slot)
-            .or_else(|| self.foreign_schema.as_ref()?.field_paths.get(&slot))
+            .or_else(|| self.foreign_schema.as_ref()?.layout.field_paths.get(&slot))
     }
 
     /// Whether a slot is a prepared aggregate field (it has a structural path).
@@ -1437,9 +1456,10 @@ impl ContextShape {
     ///
     /// The parent is either another field slot or the aggregate base slot.
     pub fn field_parent(&self, slot: SlotId) -> Option<SlotId> {
-        self.field_parent
+        self.layout
+            .field_parent
             .get(&slot)
-            .or_else(|| self.foreign_schema.as_ref()?.field_parent.get(&slot))
+            .or_else(|| self.foreign_schema.as_ref()?.layout.field_parent.get(&slot))
             .copied()
     }
 
@@ -1450,9 +1470,16 @@ impl ContextShape {
 
     /// The immediate prepared child fields of a slot in declaration order.
     pub fn field_children(&self, slot: SlotId) -> &[SlotId] {
-        self.field_children
+        self.layout
+            .field_children
             .get(&slot)
-            .or_else(|| self.foreign_schema.as_ref()?.field_children.get(&slot))
+            .or_else(|| {
+                self.foreign_schema
+                    .as_ref()?
+                    .layout
+                    .field_children
+                    .get(&slot)
+            })
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
@@ -1579,9 +1606,10 @@ impl ContextShape {
     /// Slots replaced by a whole-value write. A generator's suspended
     /// locals can share roles with another instance and are handled separately.
     pub(crate) fn value_slots(&self, root: SlotId) -> impl Iterator<Item = SlotId> + '_ {
-        let mut pending = vec![root];
+        let mut first = Some(root);
+        let mut pending = Vec::new();
         std::iter::from_fn(move || {
-            let slot = pending.pop()?;
+            let slot = first.take().or_else(|| pending.pop())?;
             pending.extend(self.field_children(slot));
             pending.extend(self.env_field_slots(slot));
             Some(slot)
@@ -1606,15 +1634,15 @@ impl ContextShape {
 
     /// All prepared field slots in path order.
     pub fn field_paths(&self) -> &BTreeMap<SlotId, FieldPath> {
-        &self.field_paths
+        &self.layout.field_paths
     }
 
     /// All prepared immediate field-child lists.
     pub fn field_children_map(&self) -> &BTreeMap<SlotId, Vec<SlotId>> {
-        &self.field_children
+        &self.layout.field_children
     }
 
-    pub(crate) fn share_foreign_schema(&mut self, schema: std::sync::Arc<ContextShape>) {
+    pub(crate) fn share_foreign_schema(&mut self, schema: Arc<ContextShape>) {
         self.foreign_schema = Some(schema);
     }
 
@@ -1657,7 +1685,14 @@ impl ContextShape {
 
     pub(crate) fn merge_foreign_field_schema(&mut self, other: &ContextShape) {
         self.merge_borrowed_layout(other);
-        self.row_view_slots.extend(&other.row_view_slots);
+        if let Some(frame) = other.generator_frame_schema() {
+            for &slot in frame.locals.values() {
+                self.mark_frame_local(slot);
+            }
+        }
+        self.layout_mut()
+            .row_view_slots
+            .extend(&other.layout.row_view_slots);
         self.direct_slices.extend(&other.direct_slices);
         // A returned borrow of an owned sequence keeps its absolute
         // start. Relative starts need the descriptor's translated snapshot.
@@ -1670,6 +1705,7 @@ impl ContextShape {
     }
 
     fn merge_borrowed_layout(&mut self, other: &ContextShape) {
+        let layout = Arc::make_mut(&mut self.layout);
         self.element_summaries
             .extend(other.element_summaries.clone());
         self.summary_owners.extend(&other.summary_owners);
@@ -1685,64 +1721,73 @@ impl ContextShape {
                 .iter()
                 .map(|(loan, index)| (*loan, *index)),
         );
-        for (key, slot) in &other.field_slots {
-            self.field_slots.entry(key.clone()).or_insert(*slot);
+        for (key, slot) in &other.layout.field_slots {
+            layout.field_slots.entry(key.clone()).or_insert(*slot);
         }
-        for (slot, path) in &other.field_paths {
-            self.field_paths
+        for (slot, path) in &other.layout.field_paths {
+            layout
+                .field_paths
                 .entry(*slot)
                 .or_insert_with(|| path.clone());
         }
-        for (parent, children) in &other.field_children {
-            let entry = self.field_children.entry(*parent).or_default();
+        for (parent, children) in &other.layout.field_children {
+            layout.composite_slots.insert(*parent);
+            let entry = layout.field_children.entry(*parent).or_default();
             for child in children {
                 if !entry.contains(child) {
                     entry.push(*child);
                 }
             }
         }
-        for (slot, parent) in &other.field_parent {
-            self.field_parent.entry(*slot).or_insert(*parent);
+        for (slot, parent) in &other.layout.field_parent {
+            layout.field_parent.entry(*slot).or_insert(*parent);
         }
         for (slot, ty) in &other.field_value_types {
             self.field_value_types.entry(*slot).or_insert(*ty);
         }
-        for (key, slot) in &other.element_slots {
-            self.element_slots.entry(*key).or_insert(*slot);
+        for (key, slot) in &other.layout.element_slots {
+            layout.element_slots.entry(*key).or_insert(*slot);
         }
-        for (slot, footprint) in &other.slot_footprints {
-            self.slot_footprints
+        for (slot, footprint) in &other.layout.slot_footprints {
+            layout
+                .slot_footprints
                 .entry(*slot)
                 .or_insert_with(|| footprint.clone());
         }
-        for (storage, allocation) in &other.storage_allocations {
-            self.storage_allocations
+        for (storage, allocation) in &other.layout.storage_allocations {
+            layout
+                .storage_allocations
                 .entry(*storage)
                 .or_insert(*allocation);
         }
-        for (slot, copyable) in &other.slot_copyable {
-            self.slot_copyable.entry(*slot).or_insert(*copyable);
+        for (slot, copyable) in &other.layout.slot_copyable {
+            layout.slot_copyable.entry(*slot).or_insert(*copyable);
         }
-        for (slot, convention) in &other.slot_conventions {
-            self.slot_conventions.entry(*slot).or_insert(*convention);
+        for (slot, convention) in &other.layout.slot_conventions {
+            layout.slot_conventions.entry(*slot).or_insert(*convention);
         }
         self.loan_modes
             .extend(other.loan_modes.iter().map(|(loan, mode)| (*loan, *mode)));
         self.literal_loans.extend(&other.literal_loans);
-        self.writable_slots
-            .extend(other.writable_slots.iter().copied());
-        self.capture_owners.extend(&other.capture_owners);
-        for (slot, fields) in &other.env_field_slots {
-            self.env_field_slots
+        layout
+            .writable_slots
+            .extend(other.layout.writable_slots.iter().copied());
+        layout.capture_owners.extend(&other.layout.capture_owners);
+        for (slot, fields) in &other.layout.env_field_slots {
+            layout.composite_slots.insert(*slot);
+            layout
+                .env_field_slots
                 .entry(*slot)
                 .or_insert_with(|| fields.clone());
         }
-        for (slot, role) in &other.group_roles {
-            self.group_roles.entry(*slot).or_insert(*role);
+        for (slot, role) in &other.layout.group_roles {
+            layout.group_roles.entry(*slot).or_insert(*role);
         }
-        self.box_slots.extend(other.box_slots.clone());
-        self.claim_slots.extend(other.claim_slots.iter().copied());
-        self.array_slots.extend(other.array_slots.clone());
+        layout.box_slots.extend(other.layout.box_slots.clone());
+        layout
+            .claim_slots
+            .extend(other.layout.claim_slots.iter().copied());
+        layout.array_slots.extend(other.layout.array_slots.clone());
         self.generator_frame_slots
             .extend(other.generator_frame_slots.iter().copied());
     }
@@ -1754,7 +1799,7 @@ impl ContextShape {
 
     /// Resolve a direct local to its slot.
     pub fn direct_local_slot(&self, local: LocalId) -> Option<SlotId> {
-        self.direct_local_slots.get(&local).copied()
+        self.layout.direct_local_slots.get(&local).copied()
     }
 
     /// Resolve a place, falling back to the direct-local mapping for an
@@ -1776,9 +1821,16 @@ impl ContextShape {
 
     /// A capture can outlive its concrete layout when a callback is erased.
     pub(super) fn capture_owner(&self, slot: SlotId) -> Option<SlotId> {
-        self.capture_owners
+        self.layout
+            .capture_owners
             .get(&slot)
-            .or_else(|| self.foreign_schema.as_ref()?.capture_owners.get(&slot))
+            .or_else(|| {
+                self.foreign_schema
+                    .as_ref()?
+                    .layout
+                    .capture_owners
+                    .get(&slot)
+            })
             .copied()
     }
 
@@ -1787,9 +1839,16 @@ impl ContextShape {
     /// The slice follows capture order and includes the union of possible
     /// fields for an erased function value.
     pub fn env_field_slots(&self, slot: SlotId) -> &[SlotId] {
-        self.env_field_slots
+        self.layout
+            .env_field_slots
             .get(&slot)
-            .or_else(|| self.foreign_schema.as_ref()?.env_field_slots.get(&slot))
+            .or_else(|| {
+                self.foreign_schema
+                    .as_ref()?
+                    .layout
+                    .env_field_slots
+                    .get(&slot)
+            })
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
@@ -1807,25 +1866,32 @@ impl ContextShape {
     /// The resolved field slot of a capture place, when the place is
     /// `env.*.i`.
     pub fn capture_field_slot(&self, place: PlaceId) -> Option<SlotId> {
-        self.capture_fields.get(&place)?;
+        self.layout.capture_fields.get(&place)?;
         self.place_slot(place)
     }
 
     /// The environment base slot and field index of a capture place.
     pub fn capture_field(&self, place: PlaceId) -> Option<(SlotId, u32)> {
-        self.capture_fields.get(&place).copied()
+        self.layout.capture_fields.get(&place).copied()
     }
 
     /// All prepared environment field slots in base-slot order.
     pub fn env_fields(&self) -> &BTreeMap<SlotId, Vec<SlotId>> {
-        &self.env_field_slots
+        &self.layout.env_field_slots
     }
 
     /// The ordered storage footprint of a slot.
     pub fn slot_footprint(&self, slot: SlotId) -> Option<&[StorageRoleId]> {
-        self.slot_footprints
+        self.layout
+            .slot_footprints
             .get(&slot)
-            .or_else(|| self.foreign_schema.as_ref()?.slot_footprints.get(&slot))
+            .or_else(|| {
+                self.foreign_schema
+                    .as_ref()?
+                    .layout
+                    .slot_footprints
+                    .get(&slot)
+            })
             .map(Vec::as_slice)
     }
 
@@ -1836,11 +1902,13 @@ impl ContextShape {
 
     /// The allocation that owns one storage role.
     pub fn storage_allocation(&self, storage: StorageRoleId) -> Option<AllocationRoleId> {
-        self.storage_allocations
+        self.layout
+            .storage_allocations
             .get(&storage)
             .or_else(|| {
                 self.foreign_schema
                     .as_ref()?
+                    .layout
                     .storage_allocations
                     .get(&storage)
             })
@@ -1849,17 +1917,17 @@ impl ContextShape {
 
     /// The prepared creation-site origin of one storage role.
     pub fn storage_origin(&self, storage: StorageRoleId) -> Option<StorageOriginId> {
-        self.storage_origins.get(&storage).copied()
+        self.origins.storage_origins.get(&storage).copied()
     }
 
     /// All prepared storage-role origins in role order.
     pub fn storage_origins(&self) -> &BTreeMap<StorageRoleId, StorageOriginId> {
-        &self.storage_origins
+        &self.origins.storage_origins
     }
 
     /// The storage origin of one prepared storage role.
     pub fn storage_origin_site(&self, origin: StorageOriginId) -> Option<&StorageOriginSite> {
-        self.storage_origin_sites.get(&origin)
+        self.origins.storage_origin_sites.get(&origin)
     }
 
     /// Count the actual arguments at entry. A suspended lender in the
@@ -1921,7 +1989,7 @@ impl ContextShape {
         loan: LoanRoleId,
         holder: SlotId,
         parent: Option<SlotId>,
-        may: &mut BTreeSet<MayFact>,
+        may: &mut MaySet,
     ) {
         let (Some(scope), Some(start)) = (self.view_scope, self.view_starts.get(&loan)) else {
             return;
@@ -1968,13 +2036,13 @@ impl ContextShape {
     }
 
     /// Restoring a member needs one definite index on every path.
-    pub(super) fn view_offset(&self, holder: SlotId, may: &BTreeSet<MayFact>) -> Option<u64> {
+    pub(super) fn view_offset(&self, holder: SlotId, may: &MaySet) -> Option<u64> {
         let mut starts = self.view_offsets(holder, may)?.into_iter();
         let first = starts.next()?;
         starts.next().is_none().then_some(first)
     }
 
-    fn sequence_element(&self, slot: SlotId) -> Option<TypeId> {
+    pub(super) fn sequence_element(&self, slot: SlotId) -> Option<TypeId> {
         self.sequence_elements
             .get(&slot)
             .or_else(|| self.foreign_schema.as_ref()?.sequence_elements.get(&slot))
@@ -1983,12 +2051,7 @@ impl ContextShape {
 
     /// A reference to rows[i] can still target the whole table. Its
     /// column offset cannot identify a row in that coarser layout.
-    fn absolute_view_start(
-        &self,
-        loan: LoanRoleId,
-        holder: SlotId,
-        may: &BTreeSet<MayFact>,
-    ) -> Option<u64> {
+    fn absolute_view_start(&self, loan: LoanRoleId, holder: SlotId, may: &MaySet) -> Option<u64> {
         let start = self
             .view_starts
             .get(&loan)
@@ -2012,11 +2075,7 @@ impl ContextShape {
     /// A loan's live parent chain describes access rights. Releasing an
     /// intermediate holder can shorten that chain, but cannot move the slice.
     /// Keep all possible starts or return unknown. Never truncate the set.
-    pub(super) fn view_offsets(
-        &self,
-        holder: SlotId,
-        may: &BTreeSet<MayFact>,
-    ) -> Option<BTreeSet<u64>> {
+    pub(super) fn view_offsets(&self, holder: SlotId, may: &MaySet) -> Option<BTreeSet<u64>> {
         const MAX_STARTS: usize = 8;
         let mut starts = BTreeSet::new();
         for &fact in may {
@@ -2024,6 +2083,11 @@ impl ContextShape {
                 continue;
             };
             if slot != holder {
+                continue;
+            }
+            // A resume marker protects the frame. Only the reference
+            // grant on this holder selects a position in the sequence.
+            if may.targets(loan).next().is_none() && may.yielding_frames(loan).next().is_some() {
                 continue;
             }
             if let Some(&(offset, _)) = self.shared_slices.get(&loan) {
@@ -2052,7 +2116,7 @@ impl ContextShape {
 
     /// The prepared creation-site origin of one loan role.
     pub fn loan_origin(&self, loan: LoanRoleId) -> Option<LoanOriginId> {
-        self.loan_origins.get(&loan).copied()
+        self.origins.loan_origins.get(&loan).copied()
     }
 
     pub(super) fn array_borrow(&self, loan: LoanRoleId) -> Option<ArrayBorrow> {
@@ -2084,17 +2148,17 @@ impl ContextShape {
 
     /// All prepared loan-role origins in role order.
     pub fn loan_origins(&self) -> &BTreeMap<LoanRoleId, LoanOriginId> {
-        &self.loan_origins
+        &self.origins.loan_origins
     }
 
     /// The site of one prepared loan origin.
     pub fn loan_origin_site(&self, origin: LoanOriginId) -> Option<&LoanOriginSite> {
-        self.loan_origin_sites.get(&origin)
+        self.origins.loan_origin_sites.get(&origin)
     }
 
     /// All reserved field, element, and row selection roles in identity order.
     pub fn selections(&self) -> &BTreeMap<SelectionId, SelectionRecord> {
-        &self.selections
+        &self.origins.selections
     }
 
     /// The reserved internal self-loan roles for a generator body.
@@ -2160,7 +2224,7 @@ impl ContextShape {
 
     /// The prepared borrow roles for a program point.
     pub fn borrow_roles(&self, point: ProgramPoint) -> Option<&BorrowRoles> {
-        self.borrows.get(&point)
+        self.layout.borrows.get(&point)
     }
 
     /// Alias for [`ContextShape::borrow_roles`].
@@ -2170,7 +2234,7 @@ impl ContextShape {
 
     /// The reference mode prepared for a borrow program point.
     pub fn borrow_mode(&self, point: ProgramPoint) -> Option<RefMode> {
-        self.borrow_modes.get(&point).copied()
+        self.layout.borrow_modes.get(&point).copied()
     }
 
     /// The reference mode prepared for a reserved loan role.
@@ -2183,7 +2247,8 @@ impl ContextShape {
 
     /// The aggregate field selector of a prepared borrow loan.
     pub fn loan_field(&self, loan: LoanRoleId) -> Option<usize> {
-        self.borrows
+        self.layout
+            .borrows
             .values()
             .find(|roles| roles.loan == loan)
             .and_then(|roles| roles.field)
@@ -2191,9 +2256,16 @@ impl ContextShape {
 
     /// Whether a slot was prepared as copyable.
     pub fn slot_copyable(&self, slot: SlotId) -> Option<bool> {
-        self.slot_copyable
+        self.layout
+            .slot_copyable
             .get(&slot)
-            .or_else(|| self.foreign_schema.as_ref()?.slot_copyable.get(&slot))
+            .or_else(|| {
+                self.foreign_schema
+                    .as_ref()?
+                    .layout
+                    .slot_copyable
+                    .get(&slot)
+            })
             .copied()
     }
 
@@ -2203,18 +2275,25 @@ impl ContextShape {
     /// an initialized mutable binding or reused temporary even when a branch
     /// join has dropped the `CanWrite` guarantee.
     pub fn slot_writable(&self, slot: SlotId) -> bool {
-        self.writable_slots.contains(&slot)
+        self.layout.writable_slots.contains(&slot)
             || self
                 .foreign_schema
                 .as_ref()
-                .is_some_and(|schema| schema.writable_slots.contains(&slot))
+                .is_some_and(|schema| schema.layout.writable_slots.contains(&slot))
     }
 
     /// The prepared ownership convention of a slot.
     pub fn slot_convention(&self, slot: SlotId) -> Option<OwnershipConvention> {
-        self.slot_conventions
+        self.layout
+            .slot_conventions
             .get(&slot)
-            .or_else(|| self.foreign_schema.as_ref()?.slot_conventions.get(&slot))
+            .or_else(|| {
+                self.foreign_schema
+                    .as_ref()?
+                    .layout
+                    .slot_conventions
+                    .get(&slot)
+            })
             .copied()
     }
 
@@ -2224,40 +2303,41 @@ impl ContextShape {
     /// single-body analysis that was not prepared through a `Definitions`
     /// instance falls back to the standard registry in the solver.
     pub fn intrinsic_kind(&self, point: ProgramPoint) -> Option<IntrinsicKind> {
-        self.intrinsic_kinds.get(&point).copied()
+        self.layout.intrinsic_kinds.get(&point).copied()
     }
 
     /// All prepared intrinsic call kinds in program-point order.
     pub fn intrinsic_kinds(&self) -> &BTreeMap<ProgramPoint, IntrinsicKind> {
-        &self.intrinsic_kinds
+        &self.layout.intrinsic_kinds
     }
 
     /// Array length before a local edit with a known position.
     pub(crate) fn array_edit_lengths(&self) -> &BTreeMap<ProgramPoint, u64> {
-        &self.array_edit_lengths
+        &self.layout.array_edit_lengths
     }
 
     /// The reserved matrix roles at one intrinsic call site.
     pub fn matrix_roles(&self, point: ProgramPoint) -> Option<&MatrixRoles> {
-        self.matrix_roles.get(&point)
+        self.layout.matrix_roles.get(&point)
     }
 
     /// All reserved matrix roles in program-point order.
     pub fn matrix_roles_map(&self) -> &BTreeMap<ProgramPoint, MatrixRoles> {
-        &self.matrix_roles
+        &self.layout.matrix_roles
     }
 
     /// The fixed group-role index of one prepared group slot.
     pub fn group_role(&self, slot: SlotId) -> Option<GroupRoleId> {
-        self.group_roles
+        self.layout
+            .group_roles
             .get(&slot)
-            .or_else(|| self.foreign_schema.as_ref()?.group_roles.get(&slot))
+            .or_else(|| self.foreign_schema.as_ref()?.layout.group_roles.get(&slot))
             .copied()
     }
 
     /// All prepared group-role assignments in slot order.
     pub fn group_roles(&self) -> &BTreeMap<SlotId, GroupRoleId> {
-        &self.group_roles
+        &self.layout.group_roles
     }
 
     /// The `Option::None` variant of a `take_row` result slot.
@@ -2265,22 +2345,22 @@ impl ContextShape {
     /// The switch transfer uses this to apply proven-empty elimination on the
     /// exhaustion edge without consulting classifier parity or loop counters.
     pub fn take_none_variant(&self, slot: SlotId) -> Option<VariantId> {
-        self.take_none_variants.get(&slot).copied()
+        self.layout.take_none_variants.get(&slot).copied()
     }
 
     /// All `take_row` result slots with their `Option::None` variant.
     pub fn take_none_variants(&self) -> &BTreeMap<SlotId, VariantId> {
-        &self.take_none_variants
+        &self.layout.take_none_variants
     }
 
     /// The residual source group slot for one `take_row` result.
     pub fn take_residual_slot(&self, result: SlotId) -> Option<SlotId> {
-        self.take_residual_slots.get(&result).copied()
+        self.layout.take_residual_slots.get(&result).copied()
     }
 
     /// All `take_row` result-to-residual slot mappings.
     pub fn take_residual_slots(&self) -> &BTreeMap<SlotId, SlotId> {
-        &self.take_residual_slots
+        &self.layout.take_residual_slots
     }
 
     /// A local whose every write installs the same Boolean constant.
@@ -2288,7 +2368,7 @@ impl ContextShape {
     /// This is purely a control-flow refinement for a literal condition such as
     /// `while (true)`. It is not a loop-counter or arithmetic theorem.
     pub fn branch_constant(&self, local: LocalId) -> Option<bool> {
-        self.branch_constants.get(&local).copied()
+        self.layout.branch_constants.get(&local).copied()
     }
 
     /// Record the reference mode of a loan role imported across a call
@@ -2300,7 +2380,7 @@ impl ContextShape {
 
     /// All locals with a proven Boolean branch value.
     pub fn branch_constants(&self) -> &BTreeMap<LocalId, bool> {
-        &self.branch_constants
+        &self.layout.branch_constants
     }
 
     /// The provable integer constant held by a local, when preparation proved
@@ -2316,22 +2396,22 @@ impl ContextShape {
 
     /// The reserved slice split roles at one intrinsic call site.
     pub fn split_at_roles(&self, point: ProgramPoint) -> Option<&SplitAtRoles> {
-        self.split_at_roles.get(&point)
+        self.layout.split_at_roles.get(&point)
     }
 
     /// All reserved slice split role sets in program-point order.
     pub fn split_at_roles_map(&self) -> &BTreeMap<ProgramPoint, SplitAtRoles> {
-        &self.split_at_roles
+        &self.layout.split_at_roles
     }
 
     /// Whether a slot is a split result tuple temporary.
     pub fn is_split_at_result(&self, slot: SlotId) -> bool {
-        self.split_at_result_slots.contains(&slot)
+        self.layout.split_at_result_slots.contains(&slot)
     }
 
     /// All split result tuple slots in canonical order.
     pub fn split_at_result_slots(&self) -> &BTreeSet<SlotId> {
-        &self.split_at_result_slots
+        &self.layout.split_at_result_slots
     }
 
     /// Whether a loan role was reserved as a source-domain loan.
@@ -2345,23 +2425,24 @@ impl ContextShape {
 
     /// Whether a loan role was reserved as an element-child loan.
     pub fn is_matrix_element_loan(&self, loan: LoanRoleId) -> bool {
-        self.matrix_roles
+        self.layout
+            .matrix_roles
             .values()
             .any(|roles| roles.element_loans.contains(&loan))
     }
 
     /// Whether a prepared slot has a matrix value type.
     pub fn is_matrix_slot(&self, slot: SlotId) -> bool {
-        self.matrix_slots.contains(&slot)
+        self.layout.matrix_slots.contains(&slot)
     }
 
     /// Whether a prepared slot has a row-view value type.
     pub fn is_row_view_slot(&self, slot: SlotId) -> bool {
-        self.row_view_slots.contains(&slot)
+        self.layout.row_view_slots.contains(&slot)
             || self
                 .foreign_schema
                 .as_ref()
-                .is_some_and(|schema| schema.row_view_slots.contains(&slot))
+                .is_some_and(|schema| schema.layout.row_view_slots.contains(&slot))
     }
 
     /// A cell and its group share a slot, but only the group owns the
@@ -2375,12 +2456,12 @@ impl ContextShape {
 
     /// All matrix slots in canonical order.
     pub fn matrix_slots(&self) -> &BTreeSet<SlotId> {
-        &self.matrix_slots
+        &self.layout.matrix_slots
     }
 
     /// All row-view slots in canonical order.
     pub fn row_view_slots(&self) -> &BTreeSet<SlotId> {
-        &self.row_view_slots
+        &self.layout.row_view_slots
     }
 
     /// Whether a prepared slot holds an owned `Array` handle whose backing
@@ -2390,9 +2471,10 @@ impl ContextShape {
     }
 
     fn array_slot(&self, slot: SlotId) -> Option<&ArraySlot> {
-        self.array_slots
+        self.layout
+            .array_slots
             .get(&slot)
-            .or_else(|| self.foreign_schema.as_ref()?.array_slots.get(&slot))
+            .or_else(|| self.foreign_schema.as_ref()?.layout.array_slots.get(&slot))
     }
 
     pub(super) fn array_depth(&self, slot: SlotId) -> u32 {
@@ -2435,7 +2517,8 @@ impl ContextShape {
     }
 
     pub(crate) fn nested_arrays(&self) -> impl Iterator<Item = SlotId> + '_ {
-        self.array_slots
+        self.layout
+            .array_slots
             .iter()
             .filter_map(|(&slot, array)| (!array.paths.arrays.is_empty()).then_some(slot))
     }
@@ -2602,6 +2685,21 @@ impl ContextShape {
         self.frame_values.insert(slot, schema);
     }
 
+    pub(super) fn mark_frame_local(&mut self, slot: SlotId) {
+        self.layout_mut().frame_locals.insert(slot);
+    }
+
+    /// A borrow can reach an inner generator even when this body only
+    /// sees the frame through a generic reference.
+    pub(super) fn is_frame_local(&self, slot: SlotId) -> bool {
+        self.foreign_schema.as_ref().is_some_and(|schema| {
+            schema
+                .layout
+                .frame_locals
+                .contains(self.field_base(slot).unwrap_or(slot))
+        })
+    }
+
     /// The prepared frame-value schema of a frame slot.
     pub fn frame_value(&self, slot: SlotId) -> Option<&FrameValueSchema> {
         self.frame_values.get(&slot)
@@ -2666,18 +2764,51 @@ impl ContextShape {
     /// fields and closure environment fields.
     pub fn frame_storage_subtree_slots(&self, frame: SlotId) -> Vec<SlotId> {
         let mut output = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut stack: Vec<SlotId> = self.frame_child_slots(frame).to_vec();
+        self.walk_storage(self.frame_child_slots(frame).to_vec(), |slot| {
+            output.push(slot)
+        });
+        output
+    }
+
+    /// Collect the whole subtree once when a check queries many slots.
+    pub(super) fn storage_members(&self, root: SlotId) -> RoleMask<SlotId> {
+        self.walk_storage(vec![root], |_| {})
+    }
+
+    fn walk_storage(
+        &self,
+        mut stack: Vec<SlotId>,
+        mut visit: impl FnMut(SlotId),
+    ) -> RoleMask<SlotId> {
+        let mut seen = RoleMask::default();
         while let Some(slot) = stack.pop() {
             if !seen.insert(slot) {
                 continue;
             }
-            output.push(slot);
-            stack.extend(self.field_children(slot).iter().copied());
-            stack.extend(self.env_field_slots(slot).iter().copied());
-            stack.extend(self.frame_child_slots(slot).iter().copied());
+            visit(slot);
+            if !self.storage_leaf(slot) {
+                stack.extend(self.storage_children(slot));
+            }
         }
-        output
+        seen
+    }
+
+    fn storage_children(&self, slot: SlotId) -> impl Iterator<Item = SlotId> + '_ {
+        self.field_children(slot)
+            .iter()
+            .chain(self.env_field_slots(slot))
+            .chain(self.frame_child_slots(slot))
+            .copied()
+    }
+
+    /// Rule out descendants before looking up individual child lists.
+    pub(super) fn storage_leaf(&self, slot: SlotId) -> bool {
+        !self.layout.composite_slots.contains(slot)
+            && !self
+                .foreign_schema
+                .as_ref()
+                .is_some_and(|schema| schema.layout.composite_slots.contains(slot))
+            && !self.frame_values.contains_key(&slot)
     }
 
     /// Whether `candidate` is `root`, a prepared field/environment descendant,
@@ -2686,30 +2817,23 @@ impl ContextShape {
         if candidate == root {
             return true;
         }
-        let mut stack = vec![root];
-        let mut seen = BTreeSet::new();
-        while let Some(slot) = stack.pop() {
-            if !seen.insert(slot) {
-                continue;
-            }
-            for child in self.field_children(slot) {
-                if *child == candidate {
+        if self.storage_leaf(root) {
+            return false;
+        }
+        let mut stack = Vec::new();
+        let mut seen = RoleMask::default();
+        let mut slot = root;
+        loop {
+            for child in self.storage_children(slot) {
+                if child == candidate {
                     return true;
                 }
-                stack.push(*child);
-            }
-            for field in self.env_field_slots(slot) {
-                if *field == candidate {
-                    return true;
+                if !self.storage_leaf(child) && seen.insert(child) {
+                    stack.push(child);
                 }
-                stack.push(*field);
             }
-            for child in self.frame_child_slots(slot) {
-                if *child == candidate {
-                    return true;
-                }
-                stack.push(*child);
-            }
+            let Some(next) = stack.pop() else { break };
+            slot = next;
         }
         false
     }
@@ -2728,9 +2852,10 @@ impl ContextShape {
         let mut result = Vec::new();
         let mut stack = vec![slot];
         while let Some(parent) = stack.pop() {
-            if let Some(children) = self.field_children.get(&parent) {
+            if let Some(children) = self.layout.field_children.get(&parent) {
                 if children.iter().all(|child| {
-                    self.field_paths
+                    self.layout
+                        .field_paths
                         .get(child)
                         .and_then(|path| path.steps.last())
                         .is_some_and(|step| step.variant().is_some())
@@ -2820,32 +2945,32 @@ impl ContextShape {
 
     /// All prepared place-to-slot mappings in key order.
     pub fn places(&self) -> &BTreeMap<PlaceId, SlotId> {
-        &self.place_slots
+        &self.layout.place_slots
     }
 
     /// All prepared place value types in place order.
     pub fn place_value_types(&self) -> &BTreeMap<PlaceId, TypeId> {
-        &self.place_value_types
+        &self.layout.place_value_types
     }
 
     /// All prepared direct-local-to-slot mappings in key order.
     pub fn direct_locals(&self) -> &BTreeMap<LocalId, SlotId> {
-        &self.direct_local_slots
+        &self.layout.direct_local_slots
     }
 
     /// All prepared slot footprints in key order.
     pub fn slot_footprints(&self) -> &BTreeMap<SlotId, Vec<StorageRoleId>> {
-        &self.slot_footprints
+        &self.layout.slot_footprints
     }
 
     /// All prepared borrow roles in program-point order.
     pub fn borrows(&self) -> &BTreeMap<ProgramPoint, BorrowRoles> {
-        &self.borrows
+        &self.layout.borrows
     }
 
     /// All prepared storage-to-allocation mappings in role order.
     pub fn storage_allocations(&self) -> &BTreeMap<StorageRoleId, AllocationRoleId> {
-        &self.storage_allocations
+        &self.layout.storage_allocations
     }
 
     /// All prepared loan modes in loan-role order.
@@ -2855,7 +2980,7 @@ impl ContextShape {
 
     /// All slots with prepared write authority in canonical order.
     pub fn writable_slots(&self) -> &BTreeSet<SlotId> {
-        &self.writable_slots
+        &self.layout.writable_slots
     }
 
     /// Whether a slot was prepared as a compiler temporary.
@@ -2865,12 +2990,12 @@ impl ContextShape {
     /// from a temporary is consumed with the call and must not survive as a
     /// phantom holder.
     pub fn slot_is_temporary(&self, slot: SlotId) -> bool {
-        self.temporary_slots.contains(&slot)
+        self.layout.temporary_slots.contains(&slot)
     }
 
     /// Whether a slot stores a compiler callable-environment handle.
     pub fn is_callable_environment_slot(&self, slot: SlotId) -> bool {
-        self.callable_environment_slots.contains(&slot)
+        self.layout.callable_environment_slots.contains(&slot)
     }
 
     /// Whether a slot stores a box handle whose payload is indirect.
@@ -2879,18 +3004,19 @@ impl ContextShape {
     }
 
     pub(super) fn box_chain(&self, slot: SlotId) -> Option<&[TypeId]> {
-        self.box_slots
+        self.layout
+            .box_slots
             .get(&slot)
-            .or_else(|| self.foreign_schema.as_ref()?.box_slots.get(&slot))
+            .or_else(|| self.foreign_schema.as_ref()?.layout.box_slots.get(&slot))
             .map(Vec::as_slice)
     }
 
     pub fn is_claim_slot(&self, slot: SlotId) -> bool {
-        self.claim_slots.contains(&slot)
+        self.layout.claim_slots.contains(&slot)
             || self
                 .foreign_schema
                 .as_ref()
-                .is_some_and(|schema| schema.claim_slots.contains(&slot))
+                .is_some_and(|schema| schema.layout.claim_slots.contains(&slot))
     }
 
     /// Whether a slot stores a generator frame, directly or behind a box.
@@ -2928,25 +3054,28 @@ impl ContextShapeBuilder {
 
     /// Attach explicit cleanup sets to this context shape.
     pub fn cleanup_sets(mut self, cleanup_sets: CleanupSetTable) -> Self {
-        self.shape.cleanup_sets = cleanup_sets;
+        self.shape.layout_mut().cleanup_sets = cleanup_sets;
         self
     }
 
     /// Map a place to a slot.
     pub fn place(mut self, place: PlaceId, slot: SlotId) -> Self {
-        self.shape.place_slots.insert(place, slot);
+        self.shape.layout_mut().place_slots.insert(place, slot);
         self
     }
 
     /// Record the resolved value type of a place.
     pub fn place_value_type(mut self, place: PlaceId, ty: TypeId) -> Self {
-        self.shape.place_value_types.insert(place, ty);
+        self.shape.layout_mut().place_value_types.insert(place, ty);
         self
     }
 
     /// Record whether the projected value of a place is implicitly copyable.
     pub fn place_copyable(mut self, place: PlaceId, copyable: bool) -> Self {
-        self.shape.place_copyable.insert(place, copyable);
+        self.shape
+            .layout_mut()
+            .place_copyable
+            .insert(place, copyable);
         self
     }
 
@@ -2974,13 +3103,19 @@ impl ContextShapeBuilder {
 
     /// Record the child slot for one constant index of an array slot.
     pub fn element_slot(mut self, base: SlotId, index: u64, slot: SlotId) -> Self {
-        self.shape.element_slots.insert((base, index), slot);
+        self.shape
+            .layout_mut()
+            .element_slots
+            .insert((base, index), slot);
         self
     }
 
     /// Map a direct local to a slot.
     pub fn direct_local(mut self, local: LocalId, slot: SlotId) -> Self {
-        self.shape.direct_local_slots.insert(local, slot);
+        self.shape
+            .layout_mut()
+            .direct_local_slots
+            .insert(local, slot);
         self
     }
 
@@ -2997,6 +3132,7 @@ impl ContextShapeBuilder {
     {
         let storage: BTreeSet<StorageRoleId> = storage.into_iter().collect();
         self.shape
+            .layout_mut()
             .slot_footprints
             .insert(slot, storage.into_iter().collect());
         self
@@ -3016,7 +3152,10 @@ impl ContextShapeBuilder {
         storage: StorageRoleId,
         allocation: AllocationRoleId,
     ) -> Self {
-        self.shape.storage_allocations.insert(storage, allocation);
+        self.shape
+            .layout_mut()
+            .storage_allocations
+            .insert(storage, allocation);
         self
     }
 
@@ -3026,20 +3165,24 @@ impl ContextShapeBuilder {
             self.shape.literal_loans.insert(roles.loan);
         }
         self.shape.loan_modes.insert(roles.loan, mode);
-        self.shape.borrow_modes.insert(point, mode);
-        self.shape.borrows.insert(point, roles);
+        let layout = self.shape.layout_mut();
+        layout.borrow_modes.insert(point, mode);
+        layout.borrows.insert(point, roles);
         self
     }
 
     /// Mark a slot copyable or noncopyable.
     pub fn copyable(mut self, slot: SlotId, copyable: bool) -> Self {
-        self.shape.slot_copyable.insert(slot, copyable);
+        self.shape.layout_mut().slot_copyable.insert(slot, copyable);
         self
     }
 
     /// Set a slot's ownership convention.
     pub fn convention(mut self, slot: SlotId, convention: OwnershipConvention) -> Self {
-        self.shape.slot_conventions.insert(slot, convention);
+        self.shape
+            .layout_mut()
+            .slot_conventions
+            .insert(slot, convention);
         self
     }
 
@@ -3048,19 +3191,22 @@ impl ContextShapeBuilder {
     /// The entry state then guarantees `CanWrite` for the slot, and the shape
     /// remembers the authority for overwrite rules that cross a branch join.
     pub fn writable(mut self, slot: SlotId) -> Self {
-        self.shape.writable_slots.insert(slot);
+        self.shape.layout_mut().writable_slots.insert(slot);
         self
     }
 
     /// Mark a slot as a compiler temporary.
     pub fn temporary(mut self, slot: SlotId) -> Self {
-        self.shape.temporary_slots.insert(slot);
+        self.shape.layout_mut().temporary_slots.insert(slot);
         self
     }
 
     /// Mark a slot as a compiler callable-environment handle.
     pub fn callable_environment_slot(mut self, slot: SlotId) -> Self {
-        self.shape.callable_environment_slots.insert(slot);
+        self.shape
+            .layout_mut()
+            .callable_environment_slots
+            .insert(slot);
         self
     }
 
@@ -3070,12 +3216,12 @@ impl ContextShapeBuilder {
     }
 
     pub(super) fn box_with_chain(mut self, slot: SlotId, chain: Vec<TypeId>) -> Self {
-        self.shape.box_slots.insert(slot, chain);
+        self.shape.layout_mut().box_slots.insert(slot, chain);
         self
     }
 
     pub fn claim_slot(mut self, slot: SlotId) -> Self {
-        self.shape.claim_slots.insert(slot);
+        self.shape.layout_mut().claim_slots.insert(slot);
         self
     }
 
@@ -3090,16 +3236,17 @@ impl ContextShapeBuilder {
     where
         I: IntoIterator<Item = SlotId>,
     {
+        let layout = self.shape.layout_mut();
         let fields: Vec<_> = fields.into_iter().collect();
-        if let Some(old) = self.shape.env_field_slots.remove(&slot) {
+        if let Some(old) = layout.env_field_slots.remove(&slot) {
             for field in old {
-                self.shape.capture_owners.remove(&field);
+                layout.capture_owners.remove(&field);
             }
         }
-        self.shape
+        layout
             .capture_owners
             .extend(fields.iter().map(|&field| (field, slot)));
-        self.shape.env_field_slots.insert(slot, fields);
+        layout.env_field_slots.insert(slot, fields);
         self
     }
 
@@ -3111,8 +3258,9 @@ impl ContextShapeBuilder {
         index: u32,
         field_slot: SlotId,
     ) -> Self {
-        self.shape.place_slots.insert(place, field_slot);
-        self.shape.capture_fields.insert(place, (env, index));
+        let layout = self.shape.layout_mut();
+        layout.place_slots.insert(place, field_slot);
+        layout.capture_fields.insert(place, (env, index));
         self
     }
 
@@ -3134,21 +3282,20 @@ impl ContextShapeBuilder {
         slot: SlotId,
         ty: Option<TypeId>,
     ) -> Self {
+        let layout = self.shape.layout_mut();
         let parent = if steps.len() <= 1 {
             base
         } else {
-            self.shape
+            layout
                 .field_slots
                 .get(&(base, steps[..steps.len() - 1].to_vec()))
                 .copied()
                 .unwrap_or(base)
         };
-        self.shape.field_slots.insert((base, steps.clone()), slot);
-        self.shape
-            .field_paths
-            .insert(slot, FieldPath::new(base, steps));
-        self.shape.field_parent.insert(slot, parent);
-        let children = self.shape.field_children.entry(parent).or_default();
+        layout.field_slots.insert((base, steps.clone()), slot);
+        layout.field_paths.insert(slot, FieldPath::new(base, steps));
+        layout.field_parent.insert(slot, parent);
+        let children = layout.field_children.entry(parent).or_default();
         if !children.contains(&slot) {
             children.push(slot);
         }
@@ -3164,6 +3311,7 @@ impl ContextShapeBuilder {
         I: IntoIterator<Item = SlotId>,
     {
         self.shape
+            .layout_mut()
             .field_children
             .insert(parent, children.into_iter().collect());
         self
@@ -3180,7 +3328,10 @@ impl ContextShapeBuilder {
         convention: OwnershipConvention,
         mode: Option<RefMode>,
     ) -> Self {
-        self.shape.slot_conventions.insert(slot, convention);
+        self.shape
+            .layout_mut()
+            .slot_conventions
+            .insert(slot, convention);
         self.parameters.push((slot, mode));
         self
     }
@@ -3201,12 +3352,12 @@ impl ContextShapeBuilder {
 
     /// Record the analysis kind of one intrinsic call site.
     pub fn intrinsic_kind(mut self, point: ProgramPoint, kind: IntrinsicKind) -> Self {
-        self.shape.intrinsic_kinds.insert(point, kind);
+        self.shape.layout_mut().intrinsic_kinds.insert(point, kind);
         self
     }
 
     pub(crate) fn array_edit_lengths(mut self, edits: BTreeMap<ProgramPoint, u64>) -> Self {
-        self.shape.array_edit_lengths = edits;
+        self.shape.layout_mut().array_edit_lengths = edits;
         self
     }
 
@@ -3219,31 +3370,40 @@ impl ContextShapeBuilder {
         for &loan in &roles.element_loans {
             self.shape.record_loan_mode(loan, RefMode::Exclusive);
         }
-        self.shape.matrix_roles.insert(point, roles);
+        self.shape.layout_mut().matrix_roles.insert(point, roles);
         self
     }
 
     /// Assign a fixed group-role index to one prepared group slot.
     pub fn group_role(mut self, slot: SlotId, role: GroupRoleId) -> Self {
-        self.shape.group_roles.insert(slot, role);
+        self.shape.layout_mut().group_roles.insert(slot, role);
         self
     }
 
     /// Record the `Option::None` variant of one `take_row` result slot.
     pub fn take_none_variant(mut self, slot: SlotId, variant: VariantId) -> Self {
-        self.shape.take_none_variants.insert(slot, variant);
+        self.shape
+            .layout_mut()
+            .take_none_variants
+            .insert(slot, variant);
         self
     }
 
     /// Record the residual source slot of one `take_row` result slot.
     pub fn take_residual_slot(mut self, result: SlotId, residual: SlotId) -> Self {
-        self.shape.take_residual_slots.insert(result, residual);
+        self.shape
+            .layout_mut()
+            .take_residual_slots
+            .insert(result, residual);
         self
     }
 
     /// Record a local whose every write installs the same Boolean constant.
     pub fn branch_constant(mut self, local: LocalId, value: bool) -> Self {
-        self.shape.branch_constants.insert(local, value);
+        self.shape
+            .layout_mut()
+            .branch_constants
+            .insert(local, value);
         self
     }
 
@@ -3255,25 +3415,25 @@ impl ContextShapeBuilder {
 
     /// Record the reserved roles at one slice split call site.
     pub fn split_at_roles(mut self, point: ProgramPoint, roles: SplitAtRoles) -> Self {
-        self.shape.split_at_roles.insert(point, roles);
+        self.shape.layout_mut().split_at_roles.insert(point, roles);
         self
     }
 
     /// Mark a tuple temporary as a split result.
     pub fn split_at_result(mut self, slot: SlotId) -> Self {
-        self.shape.split_at_result_slots.insert(slot);
+        self.shape.layout_mut().split_at_result_slots.insert(slot);
         self
     }
 
     /// Mark a slot as carrying a matrix value.
     pub fn matrix_slot(mut self, slot: SlotId) -> Self {
-        self.shape.matrix_slots.insert(slot);
+        self.shape.layout_mut().matrix_slots.insert(slot);
         self
     }
 
     /// Mark a slot as carrying a row-view value.
     pub fn row_view_slot(mut self, slot: SlotId) -> Self {
-        self.shape.row_view_slots.insert(slot);
+        self.shape.layout_mut().row_view_slots.insert(slot);
         self
     }
 
@@ -3287,9 +3447,10 @@ impl ContextShapeBuilder {
         slot: SlotId,
         depth: u32,
         ty: Option<TypeId>,
-        paths: std::sync::Arc<MemberPaths>,
+        paths: Arc<MemberPaths>,
     ) -> Self {
         self.shape
+            .layout_mut()
             .array_slots
             .insert(slot, ArraySlot { depth, ty, paths });
         self
@@ -3337,7 +3498,7 @@ impl ContextShapeBuilder {
     where
         I: IntoIterator<Item = bool>,
     {
-        self.shape.parameter_clears_children = flags.into_iter().collect();
+        self.shape.layout_mut().parameter_clears_children = flags.into_iter().collect();
         self
     }
 
@@ -3348,7 +3509,14 @@ impl ContextShapeBuilder {
     }
     /// Finish the immutable shape.
     pub fn build(mut self) -> ContextShape {
-        let mut must = BTreeSet::from_iter(self.shape.literal_facts());
+        let layout = self.shape.layout_mut();
+        layout.composite_slots = layout
+            .field_children
+            .keys()
+            .chain(layout.env_field_slots.keys())
+            .copied()
+            .collect();
+        let mut must = MustSet::from_iter(self.shape.literal_facts());
         for (slot, mode) in &self.parameters {
             must.insert(MustFact::full(*slot));
             must.insert(MustFact::owns(*slot));
@@ -3364,14 +3532,14 @@ impl ContextShapeBuilder {
 
         must.extend(
             self.shape
-                .writable_slots
+                .writable_slots()
                 .iter()
                 .copied()
                 .map(MustFact::can_write),
         );
         self.shape.entry_state = AbstractState::single(
             self.shape.entry_partition_key(),
-            BaseState::reachable(BTreeSet::new(), must),
+            BaseState::from_sets(MaySet::new(), must),
         );
         self.shape.exit_obligations.sort_unstable();
         self.shape.exit_obligations.dedup();
@@ -3385,6 +3553,61 @@ mod tests {
 
     fn point(block: u32, operation: u32) -> ProgramPoint {
         ProgramPoint::new(crate::ids::BlockId::from_u32(block), operation)
+    }
+
+    #[test]
+    fn storage_traversal_includes_imported_fields_and_captures() {
+        let [root, field, capture, nested, other] = [1, 63, 64, 128, 1024].map(SlotId::from_u32);
+        let owner = ContextShape::builder()
+            .field(root, vec![FieldStep::Tuple(0)], field, None)
+            .env_field_slots(field, [capture])
+            .field_children(capture, [nested])
+            .build();
+        let mut schema = ContextShape::default();
+        schema.merge_foreign_field_schema(&owner);
+        let mut borrower = ContextShape::default();
+        borrower.share_foreign_schema(schema.into());
+        for shape in [&owner, &borrower] {
+            assert_eq!(
+                shape.storage_members(root),
+                [root, field, capture, nested].into_iter().collect()
+            );
+            assert!(shape.is_in_storage_subtree(nested, root));
+            assert!(shape.is_in_storage_subtree(nested, nested));
+            assert!(!shape.is_in_storage_subtree(other, root));
+            assert!(!shape.is_in_storage_subtree(root, nested));
+        }
+    }
+
+    #[test]
+    fn storage_members_include_frame_children_once() {
+        let [frame, owner, child, nested] = [0, 63, 64, 127].map(SlotId::from_u32);
+        let mut shape = ContextShape::builder()
+            .field(owner, vec![FieldStep::Tuple(0)], child, None)
+            .env_field_slots(child, [nested])
+            .build();
+        shape.add_frame_value_slot(
+            frame,
+            FrameValueSchema::new(
+                BodyId::from_u32(0),
+                FrameStateId::from_u32(0),
+                FrameStateId::from_u32(1),
+                vec![],
+                vec![ObservationLabel::Inactive],
+                LoanRoleId::from_u32(0),
+                vec![owner, child],
+                vec![],
+            ),
+        );
+        assert_eq!(
+            shape.frame_storage_subtree_slots(frame),
+            [child, nested, owner]
+        );
+        assert_eq!(
+            shape.storage_members(frame),
+            [frame, owner, child, nested].into_iter().collect()
+        );
+        assert_eq!(shape.value_slots(frame).collect::<Vec<_>>(), [frame]);
     }
 
     #[test]

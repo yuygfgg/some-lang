@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 
 use crate::analysis::facts::MustFact;
 use crate::analysis::partitions::{ObservationLabel, PartitionKey};
-use crate::analysis::state::{AbstractState, BaseState};
+use crate::analysis::state::{AbstractState, BaseState, MaySet, MustSet};
 
 use super::observe::ConcreteObservation;
 
@@ -166,9 +166,9 @@ fn select_partition(
                 });
             }
         }
-        for fact in must {
+        for fact in must.iter() {
             // The concrete group records spawn sites, not solver contexts.
-            let observed = match *fact {
+            let observed = match fact {
                 MustFact::EnrolledChild(slot, body, site, _) => {
                     MustFact::Enrolled(slot, body, site)
                 }
@@ -177,7 +177,7 @@ fn select_partition(
             if !observation.must.contains(&observed) {
                 mismatches.push(Mismatch {
                     partition: key.clone(),
-                    kind: MismatchKind::MustNotSupported { fact: *fact },
+                    kind: MismatchKind::MustNotSupported { fact },
                 });
             }
         }
@@ -219,8 +219,8 @@ fn select_partition(
 /// implies the corresponding possible initialization and cardinality.
 fn implied_observation(
     fact: &crate::analysis::facts::MayFact,
-    may: &BTreeSet<crate::analysis::facts::MayFact>,
-    must: &BTreeSet<crate::analysis::facts::MustFact>,
+    may: &MaySet,
+    must: &MustSet,
 ) -> bool {
     use crate::analysis::facts::{CardinalityClass, InitAlternative, MayFact, MustFact};
     match *fact {

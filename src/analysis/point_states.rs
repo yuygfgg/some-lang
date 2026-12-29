@@ -5,161 +5,47 @@ use std::ops::{Bound, Index};
 use std::sync::{Arc, OnceLock};
 
 use super::boundary::Dependencies;
-use super::facts::{MayFact, MustFact};
+use super::facts::MayFact;
 use super::partitions::PartitionKey;
 use super::shape::ContextShape;
-use super::state::{AbstractState, BaseState};
+use super::state::{AbstractState, BaseState, MustSet};
 use super::transfer::{transfer_operation, CheckedStep};
-use crate::ids::{ImplementationId, ProgramPoint, SlotId, StorageRoleId};
+use crate::ids::{ImplementationId, ProgramPoint, SlotId};
 use crate::mir::TypedBody;
 
 mod local;
 use local::LocalTransfer;
 
-/// Keep the common one-role predicates inline. A full MustFact also has
-/// room for a domain mask, which would waste eight words on each run.
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum RunHead {
-    ValidStorage(StorageRoleId),
-    Full(SlotId),
-    Vacant(SlotId),
-    FieldFull(SlotId),
-    FieldVacant(SlotId),
-    InactivePayload(SlotId),
-    CanRead(SlotId),
-    CanWrite(SlotId),
-    Owns(SlotId),
-    CaptureReady(SlotId),
-    EmptyArray(SlotId),
-    Single(Box<MustFact>),
-}
-
-impl From<MustFact> for RunHead {
-    fn from(fact: MustFact) -> Self {
-        match fact {
-            MustFact::ValidStorage(id) => Self::ValidStorage(id),
-            MustFact::Full(id) => Self::Full(id),
-            MustFact::Vacant(id) => Self::Vacant(id),
-            MustFact::FieldFull(id) => Self::FieldFull(id),
-            MustFact::FieldVacant(id) => Self::FieldVacant(id),
-            MustFact::InactivePayload(id) => Self::InactivePayload(id),
-            MustFact::CanRead(id) => Self::CanRead(id),
-            MustFact::CanWrite(id) => Self::CanWrite(id),
-            MustFact::Owns(id) => Self::Owns(id),
-            MustFact::CaptureReady(id) => Self::CaptureReady(id),
-            MustFact::EmptyArray(id) => Self::EmptyArray(id),
-            other => Self::Single(Box::new(other)),
-        }
-    }
-}
-
-/// The allocator gives a record's fields consecutive roles. Store a sorted
-/// run once. The active solver state and transfer budget still see each fact.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct GuaranteeRun {
-    first: RunHead,
-    count: u32,
-}
-
-impl GuaranteeRun {
-    fn at(&self, offset: u32) -> Option<MustFact> {
-        let next = |id: SlotId| SlotId::from_u64(id.raw_u64() + u64::from(offset));
-        Some(match self.first {
-            RunHead::ValidStorage(id) => {
-                MustFact::ValidStorage(StorageRoleId::from_u64(id.raw_u64() + u64::from(offset))?)
-            }
-            RunHead::Full(id) => MustFact::Full(next(id)?),
-            RunHead::Vacant(id) => MustFact::Vacant(next(id)?),
-            RunHead::FieldFull(id) => MustFact::FieldFull(next(id)?),
-            RunHead::FieldVacant(id) => MustFact::FieldVacant(next(id)?),
-            RunHead::InactivePayload(id) => MustFact::InactivePayload(next(id)?),
-            RunHead::CanRead(id) => MustFact::CanRead(next(id)?),
-            RunHead::CanWrite(id) => MustFact::CanWrite(next(id)?),
-            RunHead::Owns(id) => MustFact::Owns(next(id)?),
-            RunHead::CaptureReady(id) => MustFact::CaptureReady(next(id)?),
-            RunHead::EmptyArray(id) => MustFact::EmptyArray(next(id)?),
-            RunHead::Single(ref fact) => return (offset == 0).then_some(**fact),
-        })
-    }
-
-    fn encode(facts: impl IntoIterator<Item = MustFact>) -> Box<[Self]> {
-        let mut runs = Vec::<Self>::new();
-        for fact in facts {
-            if let Some(last) = runs.last_mut() {
-                if last.count < u32::MAX && last.at(last.count) == Some(fact) {
-                    last.count += 1;
-                    continue;
-                }
-            }
-            runs.push(Self {
-                first: fact.into(),
-                count: 1,
-            });
-        }
-        runs.into_boxed_slice()
-    }
-
-    fn facts(&self) -> impl Iterator<Item = MustFact> + '_ {
-        (0..self.count).map(|offset| self.at(offset).expect("encoded role range"))
-    }
-}
-
-/// A complete partition without the search trees needed for transfer.
-/// The same representation holds suspended callers and new block entries.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct StoredFacts {
-    may: Box<[MayFact]>,
-    must: Box<[GuaranteeRun]>,
-}
-
-impl StoredFacts {
-    fn capture(base: &BaseState) -> Option<Self> {
-        Some(Self {
-            may: base.may()?.iter().copied().collect(),
-            must: GuaranteeRun::encode(base.must()?.iter().copied()),
-        })
-    }
-
-    fn size(&self) -> usize {
-        self.may.len() + self.must.len()
-    }
-
-    fn load(&self) -> BaseState {
-        BaseState::Reachable {
-            may: self.may.iter().copied().collect(),
-            must: self.must.iter().flat_map(GuaranteeRun::facts).collect(),
-        }
-    }
-}
-
-/// A suspended caller only needs its entire state when the callee exits.
-/// Encode each partition independently. No guard or callable label is lost.
+/// Suspend the caller as ordered partitions. Move the complete states so
+/// that the transfer and replay paths use the same representation.
 #[derive(Clone, Debug)]
-pub(super) struct Snapshot(Vec<(PartitionKey, StoredFacts)>);
+pub(super) struct Snapshot(Box<[(PartitionKey, BaseState)]>);
 
 impl Snapshot {
     pub(super) fn take(state: &mut AbstractState) -> Option<Self> {
-        let mut entries = Vec::with_capacity(state.entry_count());
-        for (key, base) in state.iter() {
-            entries.push((key.clone(), StoredFacts::capture(base)?));
-        }
-        let result = Self(entries);
-        if result.size().0 >= state.fact_count() {
+        if state.iter().any(|(_, base)| base.is_unreachable())
+            || state
+                .iter()
+                .map(|(_, base)| base.stored_facts())
+                .sum::<usize>()
+                >= state.fact_count()
+        {
             return None;
         }
-        *state = AbstractState::new();
-        Some(result)
+        Some(Self(
+            std::mem::take(state).into_entries().into_iter().collect(),
+        ))
     }
 
     pub(super) fn size(&self) -> (usize, usize) {
-        let facts = self.0.iter().map(|(_, facts)| facts.size()).sum();
+        let facts = self.0.iter().map(|(_, base)| base.stored_facts()).sum();
         (facts, self.0.len())
     }
 
     pub(super) fn load(&self) -> AbstractState {
         let mut result = AbstractState::new();
-        for (key, facts) in &self.0 {
-            *result.entry_or_insert_reachable(key) = facts.load();
+        for (key, base) in &self.0 {
+            *result.entry_or_insert_reachable(key) = base.clone();
         }
         result
     }
@@ -168,26 +54,22 @@ impl Snapshot {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Change {
     Remove(PartitionKey),
-    // None records an explicit unreachable entry. Remove deletes its key.
-    Create(PartitionKey, Option<StoredFacts>),
+    // An explicit unreachable entry still has a key.
+    Create(PartitionKey, BaseState),
     FromCommon(PartitionKey, Arc<BaseState>),
     // A transfer often makes the same change under many branch guards.
     // Store the delta once without merging their path-specific states.
-    Toggle(Box<[PartitionKey]>, Box<[MayFact]>, Box<[GuaranteeRun]>),
+    Toggle(Box<[PartitionKey]>, Box<[MayFact]>, MustSet),
 }
 
 impl Change {
-    fn difference(old: &BaseState, new: &BaseState) -> Option<(Vec<MayFact>, Vec<MustFact>)> {
+    fn difference(old: &BaseState, new: &BaseState) -> Option<(Vec<MayFact>, MustSet)> {
         let may = old
             .may()?
             .symmetric_difference(new.may()?)
             .copied()
             .collect();
-        let must = old
-            .must()?
-            .symmetric_difference(new.must()?)
-            .copied()
-            .collect();
+        let must = old.must()?.symmetric_difference(new.must()?);
         Some((may, must))
     }
 
@@ -195,7 +77,7 @@ impl Change {
         before: &AbstractState,
         after: &AbstractState,
         common: Option<&Arc<BaseState>>,
-    ) -> Vec<Self> {
+    ) -> Box<[Self]> {
         let mut changes = Vec::new();
         let mut toggles = BTreeMap::<_, Vec<PartitionKey>>::new();
         for (key, old) in before.iter() {
@@ -208,7 +90,7 @@ impl Change {
                     toggles.entry((may, must)).or_default().push(key.clone());
                 }
             } else if old != new {
-                changes.push(Self::Create(key.clone(), StoredFacts::capture(new)));
+                changes.push(Self::Create(key.clone(), new.clone()));
             }
         }
         for (key, new) in after.iter() {
@@ -232,16 +114,12 @@ impl Change {
                     }
                 }
             }
-            changes.push(Self::Create(key.clone(), StoredFacts::capture(new)));
+            changes.push(Self::Create(key.clone(), new.clone()));
         }
         changes.extend(toggles.into_iter().map(|((may, must), keys)| {
-            Self::Toggle(
-                keys.into_boxed_slice(),
-                may.into_boxed_slice(),
-                GuaranteeRun::encode(must),
-            )
+            Self::Toggle(keys.into_boxed_slice(), may.into_boxed_slice(), must)
         }));
-        changes
+        changes.into_boxed_slice()
     }
 
     fn apply(&self, state: &mut AbstractState) {
@@ -250,9 +128,7 @@ impl Change {
                 state.remove(key);
             }
             Self::Create(key, base) => {
-                *state.entry_or_insert_reachable(key) = base
-                    .as_ref()
-                    .map_or(BaseState::Unreachable, StoredFacts::load);
+                *state.entry_or_insert_reachable(key) = base.clone();
             }
             Self::FromCommon(key, common) => {
                 *state.entry_or_insert_reachable(key) = common.as_ref().clone();
@@ -262,8 +138,8 @@ impl Change {
                     let Some(BaseState::Reachable { may, must }) = state.get_mut(key) else {
                         unreachable!("a fact delta requires an existing partition");
                     };
-                    toggle(may, may_changes.iter().copied());
-                    toggle(must, must_changes.iter().flat_map(GuaranteeRun::facts));
+                    may.toggle(may_changes);
+                    must.toggle(must_changes);
                 }
             }
         }
@@ -272,23 +148,15 @@ impl Change {
     fn facts(&self) -> usize {
         match self {
             Self::Remove(_) | Self::FromCommon(..) => 0,
-            Self::Create(_, base) => base.as_ref().map_or(0, StoredFacts::size),
-            Self::Toggle(_, may, must) => may.len() + must.len(),
-        }
-    }
-}
-
-fn toggle<T: Ord>(set: &mut BTreeSet<T>, changes: impl Iterator<Item = T>) {
-    for item in changes {
-        if !set.remove(&item) {
-            set.insert(item);
+            Self::Create(_, base) => base.stored_facts(),
+            Self::Toggle(_, may, must) => may.len() + must.runs(),
         }
     }
 }
 
 #[derive(Clone, Debug)]
 struct Record {
-    changes: Vec<Change>,
+    changes: Box<[Change]>,
     entries: usize,
     // Borrowed inspection is a public API. Solver reads use load(), and
     // streaming dumps use visit(), so neither pins expanded history.
@@ -352,9 +220,13 @@ impl PointStates {
         };
         for change in self.records.values().flat_map(|r| &r.changes) {
             match change {
-                Change::Create(_, Some(state)) => state.may.iter().for_each(&mut record),
+                Change::Create(_, BaseState::Reachable { may, .. }) => {
+                    may.iter().for_each(&mut record)
+                }
                 Change::Toggle(_, may, _) => may.iter().for_each(&mut record),
-                Change::Remove(_) | Change::Create(_, None) | Change::FromCommon(..) => {}
+                Change::Remove(_)
+                | Change::Create(_, BaseState::Unreachable)
+                | Change::FromCommon(..) => {}
             }
         }
         candidates
@@ -545,13 +417,6 @@ impl PointStates {
     }
 
     pub fn insert(&mut self, point: ProgramPoint, state: AbstractState) {
-        let previous = self
-            .records
-            .range(..point)
-            .next_back()
-            .filter(|(p, _)| p.block == point.block)
-            .and_then(|(p, _)| self.load(p))
-            .unwrap_or_default();
         // A new fixed-point iteration can revise the middle of a block.
         // Rebase the next delta before replacing its predecessor.
         let next = self
@@ -560,6 +425,18 @@ impl PointStates {
             .next()
             .filter(|(p, _)| p.block == point.block)
             .and_then(|(p, _)| Some((*p, self.load(p)?)));
+        // Advancing to the next instruction consumes the working state.
+        // Read the old successor above while the cursor can still replay it.
+        let predecessor = self.latest.take_if(|(at, _)| {
+            at.block == point.block && at.operation.checked_add(1) == Some(point.operation)
+        });
+        let previous = predecessor
+            .map(|(_, state)| state)
+            .or_else(|| {
+                let (p, _) = self.records.range(..point).next_back()?;
+                (p.block == point.block).then(|| self.load(p).expect("predecessor exists"))
+            })
+            .unwrap_or_default();
         if let Some((p, next_state)) = next {
             self.record(p, &state, &next_state);
         }
@@ -632,7 +509,8 @@ impl<'a> IntoIterator for &'a PointStates {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{BlockId, SlotId};
+    use crate::analysis::facts::MustFact;
+    use crate::ids::{BlockId, SlotId, StorageRoleId};
 
     #[test]
     fn field_runs_round_trip_across_gaps_and_maximum_ids() {
@@ -655,9 +533,9 @@ mod tests {
             ]);
         }
         facts.sort();
-        let runs = GuaranteeRun::encode(facts.clone());
-        assert!(runs.len() < facts.len());
-        let decoded: Vec<_> = runs.iter().flat_map(GuaranteeRun::facts).collect();
+        let set: MustSet = facts.iter().copied().collect();
+        assert!(set.runs() < facts.len());
+        let decoded: Vec<_> = set.iter().collect();
         assert_eq!(decoded, facts);
     }
 
@@ -751,6 +629,21 @@ mod tests {
         let (index, visits) = Dependencies::collect(&state);
         assert!(!index.stale_loans);
         assert_eq!(visits, 4);
+
+        // A parent must also have a live holder on the path that names it.
+        let parent = LoanRoleId::from_u32(u32::MAX);
+        let edge = MayFact::parent(loan, parent);
+        state.entry_or_insert_reachable(&key).insert_may(edge);
+        let holder = MayFact::held_by(parent, SlotId::from_u32(64));
+        let live = MayFact::live_loan(parent);
+        let base = state.entry_or_insert_reachable(&other);
+        base.insert_may(live);
+        base.insert_may(holder);
+        assert!(Dependencies::collect(&state).0.stale_loans);
+        let base = state.entry_or_insert_reachable(&key);
+        base.insert_may(live);
+        base.insert_may(holder);
+        assert!(!Dependencies::collect(&state).0.stale_loans);
     }
 
     #[test]

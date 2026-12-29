@@ -164,10 +164,7 @@ impl MemberGrant {
 }
 
 fn sole_holder(may: &MaySet, loan: LoanRoleId) -> Option<SlotId> {
-    let mut holders = may.iter().filter_map(|fact| match *fact {
-        MayFact::HeldBy(id, slot, _) if id == loan => Some(slot),
-        _ => None,
-    });
+    let mut holders = may.holders(loan);
     let holder = holders.next()?;
     holders.next().is_none().then_some(holder)
 }
@@ -200,7 +197,7 @@ pub(super) fn indexed_grant(
         return None;
     }
     let array = element_family_base(shape, body, may, must, source)?;
-    if loan_targets(may, &[loan]) != BTreeSet::from([array]) {
+    if !may.targets(loan).eq([array]) {
         return None;
     }
     let index = shape.element_place(source)?.index;
@@ -221,7 +218,7 @@ fn returned_grants(shape: &ContextShape, may: &MaySet, field: SlotId) -> Option<
     }
     let mut grants = Vec::with_capacity(targets.len());
     let mut source = None;
-    for parent in parent_loans(may, loan) {
+    for parent in may.parents(loan) {
         let source_mode = shape.loan_mode(parent)?;
         if (mode == RefMode::Exclusive && source_mode != RefMode::Exclusive)
             || !may.contains(&MayFact::live_loan(parent))

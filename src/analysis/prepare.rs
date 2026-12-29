@@ -23,8 +23,8 @@ use crate::analysis::query::ExitObligation;
 use crate::analysis::shape::{
     ArrayBorrow, BorrowRoles, ContextShape, ContextShapeBuilder, FieldStep, GeneratorFrameSchema,
     GeneratorInternalRoles, IndexedReborrow, LoanOriginSite, MatrixGroupRoles, MatrixRoles,
-    MemberKind, MemberPaths, MemberStep, OwnershipConvention, ResultExit, ResumeRoles,
-    SelectionRecord, SplitAtRoles, StorageOriginSite, ViewStart,
+    MemberKind, MemberPaths, MemberStep, OriginMetadata, OwnershipConvention, ResultExit,
+    ResumeRoles, SelectionRecord, SplitAtRoles, StorageOriginSite, ViewStart,
 };
 use crate::ids::{
     AllocationRoleId, BlockId, BodyId, BoundaryPortId, DomainPortId, GenericParamId, Idx,
@@ -179,8 +179,17 @@ impl RoleAllocator {
                 self.next.storage = self.next.storage.max(storage.raw_u64() + 1);
             }
         }
-        if let Some(loan) = shape.loan_modes().keys().next_back() {
+        // Internal and resume loans have origins but no reference mode.
+        let modes = shape.loan_modes().keys().next_back();
+        let origins = shape.loan_origins().keys().next_back();
+        if let Some(loan) = modes.max(origins) {
             self.next.loan = self.next.loan.max(loan.raw_u64() + 1);
+        }
+        if let Some(frame) = shape.generator_frame_schema() {
+            self.next.slot = self.next.slot.max(frame.yielded_slot.raw_u64() + 1);
+        }
+        if let Some(storage) = shape.storage_origins().keys().next_back() {
+            self.next.storage = self.next.storage.max(storage.raw_u64() + 1);
         }
         for allocation in shape.storage_allocations().values() {
             self.next.allocation = self.next.allocation.max(allocation.raw_u64() + 1);
@@ -335,6 +344,20 @@ pub(super) struct InputLayout {
 }
 
 impl PreparedBodyShape {
+    /// Pair the boundary metadata with an instantiated layout. The generic
+    /// layout can be much larger than the metadata and stays in the table.
+    pub(super) fn with_shape(&self, shape: ContextShape) -> Self {
+        Self {
+            body: self.body,
+            shape,
+            parameter_slots: self.parameter_slots.clone(),
+            parameter_modes: self.parameter_modes.clone(),
+            return_slot: self.return_slot,
+            generic_params: self.generic_params.clone(),
+            local_types: self.local_types.clone(),
+        }
+    }
+
     /// Give a standalone function the initialized referents that an ordinary
     /// call imports from its caller. Referents outlive the entry frame.
     /// An exclusive argument has its own target. The checker can treat
@@ -363,16 +386,29 @@ impl PreparedBodyShape {
         definitions: &Definitions,
         allocator: &mut RoleAllocator,
     ) -> Result<InputLayout, PrepareError> {
+        let inputs = self
+            .parameter_slots
+            .iter()
+            .filter_map(|&slot| Some((slot, *self.local_types.get(&slot)?)));
+        self.referent_layout(inputs, types, definitions, allocator)
+    }
+
+    /// Give each reference a distinct target and a grant of the declared mode.
+    pub(super) fn referent_layout(
+        &self,
+        references: impl IntoIterator<Item = (SlotId, TypeId)>,
+        types: &TypeInterner,
+        definitions: &Definitions,
+        allocator: &mut RoleAllocator,
+    ) -> Result<InputLayout, PrepareError> {
         let mut roles = allocator.begin_body();
         let mut builder = ContextShape::builder();
         builder.shape.closure_candidates = self.shape.closure_candidates.clone();
         let mut loans = Vec::new();
         let mut layout = BTreeMap::new();
         let mut groups = 0;
-        for &holder in &self.parameter_slots {
-            let Some(&TypeKind::Reference { mode, target: ty }) =
-                self.local_types.get(&holder).and_then(|&ty| types.get(ty))
-            else {
+        for (holder, reference) in references {
+            let Some(&TypeKind::Reference { mode, target: ty }) = types.get(reference) else {
                 continue;
             };
             let target = roles.alloc_slot()?;
@@ -397,12 +433,8 @@ impl PreparedBodyShape {
             loans.push((holder, target, grant));
         }
         roles.finish();
-        for (&slot, &ty) in &layout {
-            builder = slot_properties(builder, slot, ty, definitions, types);
-        }
-        let mut shape = builder.build();
+        let mut shape = finish_shape(builder, &layout, self.return_slot, definitions, types);
         shape.field_value_types.extend(layout);
-        super::thread::prepare(&mut shape, std::iter::empty(), definitions, types);
         Ok(InputLayout {
             shape,
             grants: loans,
@@ -643,7 +675,11 @@ impl PreparedBodyShape {
 /// References and callbacks travel along structural paths. A box shares
 /// its payload's slot. A second collection needs its own selector, and
 /// protocol obligations cannot be split across possible members.
-fn member_kind(types: &TypeInterner, definitions: &Definitions, ty: TypeId) -> MemberKind {
+pub(super) fn member_kind(
+    types: &TypeInterner,
+    definitions: &Definitions,
+    ty: TypeId,
+) -> MemberKind {
     use crate::types::TypeDefKind;
     let mut kind = MemberKind::Independent;
     let mut pending = vec![(ty, true)];
@@ -3466,15 +3502,6 @@ fn generator_frame_signature(
     }
 }
 
-#[derive(Default)]
-struct PreparedOriginMetadata {
-    storage_origins: BTreeMap<StorageRoleId, StorageOriginId>,
-    storage_origin_sites: BTreeMap<StorageOriginId, StorageOriginSite>,
-    loan_origins: BTreeMap<LoanRoleId, LoanOriginId>,
-    loan_origin_sites: BTreeMap<LoanOriginId, LoanOriginSite>,
-    selections: BTreeMap<SelectionId, SelectionRecord>,
-}
-
 /// Build the deterministic storage-origin, loan-origin, and selection tables.
 ///
 /// Storage roles are visited in role order so the allocated origin IDs are
@@ -3487,7 +3514,7 @@ fn build_origin_metadata(
     shape: &ContextShape,
     borrow_origins: &BTreeMap<ProgramPoint, LoanOriginId>,
     roles: &mut BodyRoleAllocator<'_>,
-) -> Result<PreparedOriginMetadata, PrepareError> {
+) -> Result<OriginMetadata, PrepareError> {
     let mut storage_sites: BTreeMap<StorageRoleId, StorageOriginSite> = BTreeMap::new();
 
     for (local, slot) in shape.direct_locals() {
@@ -3548,7 +3575,7 @@ fn build_origin_metadata(
 
     let mut storage_roles: BTreeSet<StorageRoleId> = storage_sites.keys().copied().collect();
     storage_roles.extend(shape.storage_allocations().keys().copied());
-    let mut metadata = PreparedOriginMetadata::default();
+    let mut metadata = OriginMetadata::default();
     for storage in storage_roles {
         let origin = roles.alloc_storage_origin()?;
         metadata.storage_origins.insert(storage, origin);
@@ -4723,14 +4750,7 @@ pub(crate) fn prepare_body_layout(
         )
         .collect();
     shape.yield_sequence = yield_sequence;
-    let metadata = build_origin_metadata(body.id, &shape, &borrow_origins, &mut roles)?;
-    shape.install_origin_metadata(
-        metadata.storage_origins,
-        metadata.storage_origin_sites,
-        metadata.loan_origins,
-        metadata.loan_origin_sites,
-        metadata.selections,
-    );
+    shape.origins = build_origin_metadata(body.id, &shape, &borrow_origins, &mut roles)?.into();
 
     roles.finish();
 

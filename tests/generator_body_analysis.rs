@@ -15,6 +15,7 @@ pub mod program;
 
 use program::{body_id, capability_rejection as reject, checked, compile, prepare_all, run};
 use some_lang::analysis::{AnalysisLimits, MayFact, MustFact};
+use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
 use some_lang::driver::analyze_main;
 
 const COUNTER: &str = "gen counter(n: i64) -> i64 {\n\
@@ -344,6 +345,332 @@ fn small_cells_and_pair_bodies_are_accepted() {
         drop g;\n\
     }\n";
     checked("generator_bodies_pair.lang", pair);
+}
+
+#[test]
+fn a_callback_can_forward_a_loan_from_another_generator() {
+    let source = r#"
+        import /fmt/raw as out;
+        gen biases() -> &mut i64 {
+            let @n = 1;
+            yield &mut n;
+            yield &mut n;
+        }
+        gen pairs<G>(g: &mut G, @step: fn(&mut G) -> Option<&mut i64>) -> (i64, &mut i64) {
+            while (true) {
+                match (step(&mut *g)) {
+                    Option::Some(p) => { yield (10, move p); },
+                    Option::None => { break; },
+                }
+            }
+        }
+        fn main() -> void {
+            let @inner = biases();
+            let @outer = pairs(&mut inner, |g| next(move g));
+            for ((value, bias) in &mut outer) {
+                out::write_i64(value + *bias);
+                *bias += 1;
+            }
+        }
+    "#;
+    assert_eq!(run("forwarded_pair.lang", source), b"1112");
+}
+
+#[test]
+fn a_forwarded_item_keeps_its_storage_and_restoration_obligation() {
+    let source = r#"
+        gen cells() -> &mut i64 {
+            let @n = 1;
+            yield &mut n;
+            yield &mut n;
+        }
+        gen relay() -> &mut i64 {
+            let @g = cells();
+            for (p in &mut g) { yield move p; }
+        }
+        fn main() -> void {
+            let @g = relay();
+            for (p in &mut g) {
+                let q = &mut *p;
+                *q += 1;
+                drop q;
+                let old = move *p; *p = old;
+            }
+        }
+    "#;
+    run("forwarded_cell.lang", source);
+    let restored = "let old = move *p; *p = old;";
+    run(
+        "replaced_yield.lang",
+        &source.replace(restored, "drop *p; *p = 1;"),
+    );
+    for invalid in [
+        source
+            .replace("let @g = relay();", "let @g = cells();")
+            .replace("*p = old;", ""),
+        source.replace("*p = old;", ""),
+        source.replace(restored, "if (*p == 2) { drop *p; }"),
+    ] {
+        let diagnostics = reject("vacant_yield.lang", &invalid);
+        assert!(
+            diagnostics.iter().any(|error| {
+                error.code == DiagnosticCode::Capability(CapabilityCode::VacancyViolation)
+            }),
+            "{diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn a_forwarded_field_reborrow_still_excludes_overlapping_writes() {
+    let source = r#"
+        gen pair() -> &mut (i64, i64) {
+            let @value = (1, 2);
+            yield &mut value;
+        }
+        gen relay() -> &mut (i64, i64) {
+            let @g = pair();
+            for (p in &mut g) { yield move p; }
+        }
+        fn main() -> void {
+            let @g = relay();
+            for (p in &mut g) {
+                let first = &mut (*p).0;
+                *first += 1;
+                drop first;
+                (*p).1 += (*p).0;
+            }
+        }
+    "#;
+    run("forwarded_fields.lang", source);
+    let overlap = source.replace("*first += 1;", "(*p).0 = 0; *first += 1;");
+    reject("forwarded_alias.lang", &overlap);
+    let missing = source.replace("(*p).1 += (*p).0;", "drop (*p).1; (*p).0 = 0;");
+    reject("forwarded_missing_field.lang", &missing);
+}
+
+#[test]
+fn simultaneous_yields_from_one_body_keep_distinct_values() {
+    let source = r#"
+        import /fmt/raw as out;
+        gen cells() -> &mut i64 {
+            let @cell = 1;
+            yield &mut cell;
+            yield &mut cell;
+        }
+        gen relay() -> &mut i64 {
+            let @inner = cells();
+            for (r in &mut inner) { yield &mut *r; }
+        }
+        fn main() -> void {
+            let @left = CONSTRUCTOR();
+            let @right = CONSTRUCTOR();
+            for (p in &mut left) {
+                for (q in &mut right) {
+                    BODY
+                }
+            }
+        }
+    "#;
+    let modify = "let r = &mut *p; *q += 1; *r += *q; out::write_i64(*r);";
+    let missing = "let x = move *p; *q = x; out::write_i64(*p);";
+    for constructor in ["cells", "relay"] {
+        let source = source.replace("CONSTRUCTOR", constructor);
+        assert_eq!(
+            run("sibling_yields.lang", &source.replace("BODY", modify)),
+            b"36"
+        );
+        let errors = reject(
+            "sibling_cannot_restore.lang",
+            &source.replace("BODY", missing),
+        );
+        assert!(errors.iter().any(|error|
+            error.code == DiagnosticCode::Capability(CapabilityCode::UseAfterMove)),
+            "{errors:?}");
+    }
+}
+
+#[test]
+fn a_live_yield_only_blocks_its_own_frame() {
+    let source = r#"
+        gen item() -> &mut i64 {
+            let @pair = (1, 2);
+            yield &mut pair.1;
+        }
+        fn main() -> void {
+            let @left = item();
+            let @right = item();
+            let a = next(&mut left);
+            let b = next(&mut right);
+            drop b;
+            drop right;
+            drop a;
+        }
+    "#;
+    run("drop_sibling.lang", source);
+    for op in ["drop left;", "let _ = next(&mut left);"] {
+        let diagnostics = reject("live_frame.lang", &source.replace("drop right;", op));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|error| error.code
+                    == DiagnosticCode::Capability(CapabilityCode::GeneratorBorrow)),
+            "{diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn a_child_kept_in_the_frame_still_suspends_a_yielded_parent() {
+    let source = r#"
+        gen cell() -> &mut i64 {
+            let @n = 1;
+            let parent = &mut n;
+            let child = BORROW;
+            yield move parent;
+            let value = *child;
+        }
+        fn main() -> void {
+            let @g = cell();
+            for (p in &mut g) { *p += 1; }
+        }
+    "#;
+    for borrow in ["&mut *parent", "&*parent"] {
+        let errors = reject("suspended_parent.lang", &source.replace("BORROW", borrow));
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.code
+                    == DiagnosticCode::Capability(CapabilityCode::ConflictingBorrow)),
+            "{errors:?}"
+        );
+    }
+}
+
+fn paired_frames(generator: &str, operation: &str) -> String {
+    let template = r#"
+        GENERATOR
+        gen zip<T, G>(
+            left: &mut G, right: &mut G,
+            @first: fn(&mut G) -> Option<&mut T>,
+            @second: fn(&mut G) -> Option<&mut T>,
+        ) -> (&mut T, &mut T) {
+            while (true) {
+                match ((first(&mut *left), second(&mut *right))) {
+                    (Option::Some(x), Option::Some(y)) => { yield (move x, move y); },
+                    _ => { break; },
+                }
+            }
+        }
+        fn main() -> void {
+            let @left = cells();
+            let @right = cells();
+            let @both = zip(&mut left, &mut right, |g| next(move g), |g| next(move g));
+            match (next(&mut both)) {
+                Option::Some((x, y)) => { OPERATION },
+                Option::None => abort(),
+            }
+        }
+    "#;
+    template
+        .replace("GENERATOR", generator)
+        .replace("OPERATION", operation)
+}
+
+#[test]
+fn two_callbacks_lend_independent_elements_from_the_same_generator_body() {
+    for definition in [
+        "let @n = 1; yield &mut n;",
+        "let @a = [1, 2]; yield &mut a[0];",
+        "let @a: [i64; 2] = [1, 2]; let r = &mut a; yield &mut (*r)[1];",
+        "let @a = [1, 2]; for (i in 0..2) { yield &mut a[i]; }",
+    ] {
+        let generator = format!("gen cells() -> &mut i64 {{ {definition} }}");
+        let valid = paired_frames(&generator, "let r = &mut *x; *y += 1; *r += *y;");
+        run("paired_lenders.lang", &valid);
+        let invalid = paired_frames(&generator, "let v = move *x; *y = v; let n = *x;");
+        reject("paired_wrong_target.lang", &invalid);
+    }
+}
+
+#[test]
+fn a_copied_reference_field_protects_the_original_lender_across_an_adapter() {
+    let generator = r#"
+        gen cells() -> &mut (i64, &i64) {
+            let n = 5;
+            let @pair = (1, &n);
+            yield &mut pair;
+        }
+    "#;
+    let source = paired_frames(
+        generator,
+        r#"
+        (*x).0 += (*y).0;
+        let saved = (*x).1;
+        drop x;
+        drop y;
+        drop both;
+        drop right;
+        let n = *saved;
+    "#,
+    );
+    run("copied_reference.lang", &source);
+    let invalid = source.replace("drop right;", "drop left;");
+    reject("destroy_lender.lang", &invalid);
+    let invalid = source.replace("drop both;", "let _ = next(&mut both); drop both;");
+    reject("resume_with_reference.lang", &invalid);
+}
+
+#[test]
+fn a_yielded_array_must_have_its_moved_element_restored() {
+    let source = r#"
+        gen arrays() -> &mut Array<i64> {
+            let @a = [1, 2];
+            yield &mut a;
+            yield &mut a;
+        }
+        fn main() -> void {
+            let @g = arrays();
+            for (p in &mut g) {
+                let value = move (*p)[0];
+                (*p)[0] = value;
+            }
+        }
+    "#;
+    run("restored_array.lang", source);
+    for replacement in ["", "(*p)[1] = value;"] {
+        let invalid = source.replace("(*p)[0] = value;", replacement);
+        let errors = reject("vacant_array.lang", &invalid);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.code
+                    == DiagnosticCode::Capability(CapabilityCode::VacancyViolation)),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn moving_an_array_handle_keeps_the_lent_element_in_place() {
+    let source = r#"
+        gen cell() -> &mut i64 { let @a = [1, 2]; yield &mut a[0]; }
+        fn main() -> void {
+            let @g = cell();
+            let item = next(&mut g);
+            let other = move g;
+            drop item; drop other;
+        }
+    "#;
+    run("move_array_owner.lang", source);
+    reject(
+        "destroy_array_owner.lang",
+        &source.replace("drop item; drop other;", "drop other; drop item;"),
+    );
+    reject(
+        "move_inline_cell.lang",
+        &source.replace("let @a =", "let @a: [i64; 2] ="),
+    );
 }
 
 #[test]

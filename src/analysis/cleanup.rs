@@ -208,10 +208,10 @@ pub fn root_region(shape: &ContextShape, root: SlotId) -> BTreeSet<SlotId> {
 /// The input root order is declaration order. Independent roots run in reverse
 /// declaration order. A holder root runs before a root it borrows, and a
 /// contained root runs before its container. A cycle is rejected.
-pub fn ordered_cleanup_roots(
+pub fn ordered_cleanup_roots<'a>(
     shape: &ContextShape,
     set: &CleanupSet,
-    may: &BTreeSet<MayFact>,
+    may: impl IntoIterator<Item = &'a MayFact> + Copy,
 ) -> Result<Vec<PlaceId>, CleanupSetError> {
     let mut slots = Vec::with_capacity(set.roots.len());
     let mut regions = Vec::with_capacity(set.roots.len());

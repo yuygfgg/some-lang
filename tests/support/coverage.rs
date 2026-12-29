@@ -29,8 +29,8 @@ pub fn cover_facts(report: &AnalysisReport) -> BTreeSet<CoverFact> {
                 let Some(must) = base.must() else {
                     continue;
                 };
-                for fact in must {
-                    if let MustFact::Covers(port, mask) = *fact {
+                for fact in must.iter() {
+                    if let MustFact::Covers(port, mask) = fact {
                         facts.insert(CoverFact {
                             body: context.key().body,
                             point: *point,

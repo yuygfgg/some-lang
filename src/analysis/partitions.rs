@@ -25,6 +25,7 @@
 //! 4. `FrameState`
 
 use std::fmt;
+use std::sync::Arc;
 
 use crate::ids::{BodyId, FrameStateId, VariantId};
 
@@ -57,7 +58,9 @@ impl fmt::Display for ObservationLabel {
 /// A deterministic key for one reached observation combination.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct PartitionKey {
-    labels: Vec<ObservationLabel>,
+    // Most transfers keep every label intact. A branch changes only its
+    // guard mask, so all of its program points can share the same labels.
+    labels: Arc<[ObservationLabel]>,
     // Local branch outcomes. A call keeps these in the suspended caller.
     pub(super) guards: crate::mir::symbolic::GuardMask,
 }
@@ -76,7 +79,10 @@ impl PartitionKey {
     /// constructor for prepared variant/implementation carriers; using
     /// [`PartitionKey::new`] would lose the position association.
     pub fn positional(labels: Vec<ObservationLabel>) -> Self {
-        Self { labels, guards: 0 }
+        Self {
+            labels: labels.into(),
+            guards: 0,
+        }
     }
 
     /// Build a positional key from any label iterator.
@@ -129,15 +135,15 @@ impl PartitionKey {
 
     /// Forget a consumed enum value. Frame states have their own transfer rules.
     pub(super) fn clear_tag(&mut self, position: usize) {
-        if let Some(tag @ ObservationLabel::Tag(_)) = self.labels.get_mut(position) {
-            *tag = ObservationLabel::Inactive;
+        if matches!(self.label_at(position), ObservationLabel::Tag(_)) {
+            Arc::make_mut(&mut self.labels)[position] = ObservationLabel::Inactive;
         }
     }
 
     /// A consumed value has no remaining enum or frame observation.
     pub(super) fn clear_label(&mut self, position: usize) {
-        if let Some(label) = self.labels.get_mut(position) {
-            *label = ObservationLabel::Inactive;
+        if self.label_at(position) != ObservationLabel::Inactive {
+            Arc::make_mut(&mut self.labels)[position] = ObservationLabel::Inactive;
         }
     }
 
@@ -146,13 +152,16 @@ impl PartitionKey {
     /// Short keys are padded with `Inactive`; the result is positional and is
     /// never sorted. Existing labels stay at their original indices.
     pub fn with_label_at(&self, position: usize, label: ObservationLabel) -> Self {
-        let mut labels = self.labels.clone();
+        if self.labels.get(position) == Some(&label) {
+            return self.clone();
+        }
+        let mut labels = self.labels.to_vec();
         if labels.len() <= position {
             labels.resize(position.saturating_add(1), ObservationLabel::Inactive);
         }
         labels[position] = label;
         Self {
-            labels,
+            labels: labels.into(),
             guards: self.guards,
         }
     }
@@ -168,7 +177,7 @@ impl PartitionKey {
             return self.clone();
         }
         Self {
-            labels: vec![ObservationLabel::Inactive; width],
+            labels: vec![ObservationLabel::Inactive; width].into(),
             guards: self.guards,
         }
     }
@@ -194,6 +203,21 @@ impl fmt::Display for PartitionKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_labels_change_only_on_the_taken_path() {
+        let tag = ObservationLabel::Tag(VariantId::from_u32(3));
+        let frame = ObservationLabel::FrameState(FrameStateId::from_u32(1));
+        let entry = PartitionKey::positional(vec![tag, frame]);
+        let mut branch = entry.clone();
+        branch.clear_tag(1);
+        assert_eq!(branch, entry);
+        branch.clear_tag(0);
+        branch.clear_label(1);
+        branch.clear_label(2);
+        assert_eq!(branch.labels(), &[ObservationLabel::Inactive; 2]);
+        assert_eq!(entry.labels(), &[tag, frame]);
+    }
 
     #[test]
     fn keys_normalize_label_order_and_duplicates() {
