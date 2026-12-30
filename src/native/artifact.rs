@@ -16,7 +16,7 @@ use llvm_sys::transforms::pass_builder::*;
 use llvm_sys::LLVMLinkage;
 
 use super::{debug::DebugInfo, emit, target::runtime_file, BuildOptions, NativeTarget};
-use crate::driver::CheckedProgram;
+use crate::driver::{AssertionSites, CheckedProgram};
 
 struct Module {
     context: LLVMContextRef,
@@ -217,7 +217,14 @@ pub(super) fn write(
             options.debug || !options.emit_llvm,
             options.optimize,
         );
-        emit::emit(checked, m.module, &mut debug)?;
+        // Executables also need line tables for backtraces without -g.
+        // Only an explicit debug build keeps all proof checks.
+        let assumptions = if options.debug {
+            &AssertionSites::new()
+        } else {
+            &checked.proved_assertions
+        };
+        emit::emit(checked, m.module, &mut debug, assumptions)?;
         drop(debug);
         m.verify()?;
         m.run_passes(if options.optimize {

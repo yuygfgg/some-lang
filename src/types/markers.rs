@@ -66,6 +66,8 @@ enum Property {
     LoanCarrier,
     /// Owned data with no reference fields or opaque state.
     ReferenceFree,
+    /// Cleanup cannot follow a loan or run a user hook, even through shared links.
+    IndependentCleanup,
     /// An argument with no path to storage that can retain a loan.
     NonRetainingInput,
 }
@@ -73,7 +75,7 @@ enum Property {
 const COPY: Property = Property::Marker(Marker::Copy);
 const SEND: Property = Property::Marker(Marker::Send);
 const SYNC: Property = Property::Marker(Marker::Sync);
-const PROPERTIES: [Property; 9] = [
+const PROPERTIES: [Property; 10] = [
     COPY,
     SEND,
     SYNC,
@@ -82,6 +84,7 @@ const PROPERTIES: [Property; 9] = [
     Property::PlainData,
     Property::LoanCarrier,
     Property::ReferenceFree,
+    Property::IndependentCleanup,
     Property::NonRetainingInput,
 ];
 
@@ -94,6 +97,7 @@ impl Property {
             | Self::PlainData
             | Self::LoanCarrier
             | Self::ReferenceFree
+            | Self::IndependentCleanup
             | Self::NonRetainingInput => None,
         }
     }
@@ -168,9 +172,9 @@ impl ShapeRules {
         for (_, id) in defs.type_names() {
             pending.push_back(id);
             for prop in PROPERTIES {
-                table
-                    .0
-                    .insert((id, prop), Rule::constant(Some(prop.is_transfer())));
+                // A recursive edge alone introduces no loan or destructor.
+                let initial = prop.is_transfer() || prop == Property::IndependentCleanup;
+                table.0.insert((id, prop), Rule::constant(Some(initial)));
             }
             let mut fields = components(defs.type_def(id).unwrap()).collect::<Vec<_>>();
             let mut seen = BTreeSet::new();
@@ -255,6 +259,12 @@ impl ShapeRules {
                     (Box | Array | Matrix, Property::ReferenceFree) => {
                         Rule::parameter(def.generics[0].id, prop)
                     }
+                    // Native code can share a specialization across different
+                    // Box payloads. Keep that erased boundary conservative.
+                    (Shared | Claim | Array | Matrix, Property::IndependentCleanup) => {
+                        Rule::parameter(def.generics[0].id, prop)
+                    }
+                    (Atomic, Property::IndependentCleanup) => Rule::constant(Some(true)),
                     (Shared, SEND | SYNC) => Rule::parameter(def.generics[0].id, SEND),
                     (Atomic, SEND | SYNC) => Rule::constant(Some(true)),
                     (Task | Claim | Frame, SEND | SYNC) => Rule::constant(None),
@@ -330,7 +340,9 @@ impl ShapeRules {
                     Property::Marker(marker.through_reference(*mode)),
                 ),
                 Property::LoanCarrier => Rule::constant(Some(true)),
-                Property::PlainData | Property::ReferenceFree => Rule::constant(Some(false)),
+                Property::PlainData | Property::ReferenceFree | Property::IndependentCleanup => {
+                    Rule::constant(Some(false))
+                }
                 Property::NonRetainingInput => {
                     let required = if *mode == RefMode::Shared {
                         prop
@@ -358,6 +370,7 @@ impl ShapeRules {
                     Property::TrivialCleanup
                         | Property::NonRetainingInput
                         | Property::ReferenceFree
+                        | Property::IndependentCleanup
                 ) {
                     return Rule::constant(Some(false));
                 }
@@ -448,6 +461,11 @@ pub(crate) fn plain_data(defs: &Definitions, types: &TypeInterner, ty: TypeId) -
 
 pub(crate) fn reference_free(defs: &Definitions, types: &TypeInterner, ty: TypeId) -> bool {
     declared_property(defs, types, ty, Property::ReferenceFree) == Some(true)
+}
+
+#[cfg(feature = "native")]
+pub(crate) fn independent_cleanup(defs: &Definitions, types: &TypeInterner, ty: TypeId) -> bool {
+    declared_property(defs, types, ty, Property::IndependentCleanup) == Some(true)
 }
 
 /// A call with only these inputs cannot store a borrowed address through an

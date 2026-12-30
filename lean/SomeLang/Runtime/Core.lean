@@ -103,10 +103,15 @@ def cleanupOrder (roots : List Nat) (reverse := true) : Eval (List Nat) := do
   let mut edges := []
   for g in s.loans do
     if g.holders.isEmpty then continue
-    let some (owner, _, _) := regions.find? fun r =>
-      intersects r.2.1 g.target || intersects r.2.1 g.addresses | continue
-    for (holder, _, holders) in regions do
-      if owner != holder && intersects holders g.holders then edges := (holder, owner) :: edges
+    -- A reborrow can change targets. A reference to a package payload
+    -- still depends on the claim that granted access to it.
+    let ids := ancestors s.loans [g.id]
+    let grants := s.loans.filter fun parent => ids.contains parent.id
+    let owners := regions.filter fun r => grants.any fun grant =>
+      intersects r.2.1 grant.target || intersects r.2.1 grant.addresses
+    for (owner, _, _) in owners do
+      for (holder, _, holders) in regions do
+        if owner != holder && intersects holders g.holders then edges := (holder, owner) :: edges
   liftFault (topological roots.length priority edges)
 
 def queueRoots (roots : List Nat) (auth : List Nat) (reverse : Bool)

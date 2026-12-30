@@ -413,10 +413,11 @@ restriction depends on line breaks.
 ### Proof assertions
 
 Name a position with `#name;` or a Boolean check with `#name assert expr;`.
-Names must be unique within a function. The latter evaluates the expression
-once and aborts on `false`, even if the entry skips proof checking. A marker
-alone does not request a theorem. Use a module-level `prove` block to select
-the obligations.
+Names must be unique within a function. An assertion evaluates the expression
+once. A false result aborts execution. A [native build](cli.md#native-assertion-code)
+without `-g` can omit the failure branch when Lean proves the condition for this executable.
+A marker alone does not request a theorem. Use a module-level `prove` block
+to select the obligations.
 
 ```text
 fn successor(x: u8) -> u8 requires(x < 255) {

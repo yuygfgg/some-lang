@@ -1,0 +1,112 @@
+import ./list;
+import /sync;
+import /unwrap;
+
+fn absent<T>(v: Option<T>) -> void {
+    match (move v) { Option::None => {}, Option::Some(_) => abort(), }
+}
+
+fn check(xs: &mut List<i64>, expected: &[i64]) -> void {
+    let n = len(expected);
+    #length assert (*xs).len() == n;
+    let @c = cursor(xs);
+    absent(c.current());
+    absent(c.remove_current());
+    for (i in 0..n) {
+        c.move_next();
+        #forward assert c.current().unwrap() == expected[i];
+    }
+    c.move_next();
+    absent(c.current());
+    for (i in 0..n) {
+        c.move_prev();
+        #backward assert c.current().unwrap() == expected[n - i - 1];
+    }
+    c.move_prev();
+    absent(c.current());
+}
+
+struct Item { value: Box<i64>; drops: Shared<i64>; }
+
+drop(item: &mut Item) {
+    (*item).drops.try_with_mut(|n| { *n += 1; }).unwrap();
+}
+
+fn check_drop() -> void {
+    let drops = shared(0);
+    let @xs = list::<Item>();
+    for (i in 0..5) {
+        xs.push_back(Item { value: boxed(i), drops: drops.clone() });
+    }
+    let first = xs.pop_front().unwrap();
+    #owned assert *first.value == 0;
+    #no_drop assert drops.try_with(|n| *n).unwrap() == 0;
+    drop xs;
+    #rest assert drops.try_with(|n| *n).unwrap() == 4;
+    drop first;
+    #all assert drops.try_with(|n| *n).unwrap() == 5;
+}
+
+fn check_early_exit() -> void {
+    let @xs = list::<Box<i64>>();
+    xs.push_back(boxed(1));
+    xs.push_back(boxed(2));
+    {
+        let @items = xs.iter_mut();
+        for (item in &mut items) {
+            **item += 10;
+            break;
+        }
+    }
+    let first = xs.pop_front().unwrap();
+    let second = xs.pop_front().unwrap();
+    #changed assert *first == 11;
+    #untouched assert *second == 2;
+}
+
+fn main() -> void {
+    let @xs = list::<i64>();
+    check(&mut xs, &[]);
+    absent(xs.pop_front());
+    absent(xs.pop_back());
+    xs.push_front(1);
+    check(&mut xs, &[1]);
+    #only assert xs.pop_back().unwrap() == 1;
+    check(&mut xs, &[]);
+    xs.push_back(3);
+    xs.push_front(1);
+    xs.push_back(4);
+    {
+        let @c = xs.cursor();
+        c.move_next();
+        c.move_next();
+        c.insert_before(2);
+        #position assert c.current().unwrap() == 3;
+    }
+    check(&mut xs, &[1, 2, 3, 4]);
+    {
+        let @c = xs.cursor();
+        c.move_prev();
+        c.move_prev();
+        #removed assert c.remove_current().unwrap() == 3;
+        #successor assert c.current().unwrap() == 4;
+    }
+    check(&mut xs, &[1, 2, 4]);
+    #tail assert xs.pop_back().unwrap() == 4;
+    #head assert xs.pop_front().unwrap() == 1;
+    #last assert xs.pop_front().unwrap() == 2;
+    check(&mut xs, &[]);
+
+    // The successor occupies the last physical slot in the indexed list.
+    xs.push_back(1);
+    xs.push_back(2);
+    {
+        let @c = xs.cursor();
+        c.move_next();
+        #first assert c.remove_current().unwrap() == 1;
+        #moved assert c.current().unwrap() == 2;
+    }
+    check(&mut xs, &[2]);
+    check_drop();
+    check_early_exit();
+}

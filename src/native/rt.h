@@ -20,6 +20,7 @@ struct sl_type {
     size_t size;
     uint8_t kind;
     uint8_t trivial; // No loans, owned handles, or hooks in any inline component.
+    uint8_t independent; // No loans or user hooks reachable through owned storage.
     uint32_t count;
     const sl_field *fields;
     void (*hook)(void *);

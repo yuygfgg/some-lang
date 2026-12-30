@@ -16,7 +16,7 @@ impl Function<'_, '_> {
                 return self.call_scalar(*id, arguments, destination, dst);
             }
         }
-        if self.module.task_calls.may_park(self.body.id, site, target) {
+        if self.module.poll_workers && self.module.task_calls.may_park(self.body.id, site, target) {
             self.module.ir.call("sl_poll", Void, &[]);
         }
         let args = arguments

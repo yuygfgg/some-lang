@@ -344,6 +344,27 @@ pub(super) struct InputLayout {
 }
 
 impl PreparedBodyShape {
+    /// Resolve the locals of one generator instantiation. A type argument can
+    /// occur inside a saved value or only behind a borrowed parameter.
+    pub(super) fn frame_local_types<'a>(
+        &'a self,
+        types: &'a TypeInterner,
+        arguments: &[TypeId],
+    ) -> impl Iterator<Item = (SlotId, Option<TypeId>)> + 'a {
+        let bindings = self
+            .generic_params
+            .iter()
+            .copied()
+            .zip(arguments.iter().copied())
+            .collect();
+        self.shape.direct_locals().values().map(move |&slot| {
+            (
+                slot,
+                concrete_capture_type(types, self.local_types[&slot], &bindings),
+            )
+        })
+    }
+
     /// Pair the boundary metadata with an instantiated layout. The generic
     /// layout can be much larger than the metadata and stays in the table.
     pub(super) fn with_shape(&self, shape: ContextShape) -> Self {
@@ -718,19 +739,8 @@ pub(super) fn member_kind(
                     TypeDefKind::Struct { .. } | TypeDefKind::Enum { .. } => {}
                     _ => return MemberKind::Opaque,
                 }
-                let bindings = definition_substitution(def, arguments);
-                let fields = def
-                    .fields()
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|field| field.ty);
-                let payloads = def
-                    .variants()
-                    .unwrap_or_default()
-                    .iter()
-                    .flat_map(|v| v.payload.iter().copied());
-                for field in fields.chain(payloads) {
-                    let Some(concrete) = substitute_shape_type(types, field, &bindings) else {
+                for field in stored_field_types(types, def, arguments) {
+                    let Some(concrete) = field else {
                         return MemberKind::Opaque;
                     };
                     pending.push((concrete, structural));
@@ -3291,6 +3301,25 @@ fn definition_substitution(
         .map(|parameter| parameter.id)
         .zip(arguments.iter().copied())
         .collect()
+}
+
+/// Instantiate the stored fields of a record or enum in declaration order.
+/// A missing type keeps the enclosing layout opaque.
+pub(super) fn stored_field_types<'a>(
+    types: &'a TypeInterner,
+    def: &'a crate::types::TypeDef,
+    arguments: &[TypeId],
+) -> impl Iterator<Item = Option<TypeId>> + 'a {
+    let bindings = definition_substitution(def, arguments);
+    let fields = def.fields().into_iter().flatten().map(|field| field.ty);
+    let payloads = def
+        .variants()
+        .into_iter()
+        .flatten()
+        .flat_map(|v| v.payload.iter().copied());
+    fields
+        .chain(payloads)
+        .map(move |ty| substitute_shape_type(types, ty, &bindings))
 }
 
 /// Resolve a captured type without allocating new types during analysis.

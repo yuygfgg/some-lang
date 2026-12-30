@@ -197,9 +197,7 @@ impl Machine<'_> {
                         self.check_package_full(payload)?;
                         if self.resource_checks {
                             let cells = self.storage.owned_footprint(payload);
-                            let mut internal = self.storage.reference_holders(payload);
-                            internal
-                                .extend(self.storage.region_row_view_dependency_holders(&cells));
+                            let internal = self.storage.region_reference_holders(&cells);
                             if self
                                 .loans
                                 .loans_intersecting(&cells)

@@ -4,8 +4,8 @@
 mod declarations;
 
 use super::{abi, capture, list, modules, nat, prepare_entry, string, Owned};
-use crate::driver::{build_runtime_program, CompiledProgram};
-use crate::ids::{BodyId, FileId, Span};
+use crate::driver::{build_runtime_program, AssertionSites, CompiledProgram};
+use crate::ids::{BodyId, FileId, ProofSiteId, Span};
 use crate::mir::{OperationKind, ProofKind, TypedBody};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,13 +17,13 @@ pub(super) struct Marker {
 
 /// Header checks belong to every concrete call. Named sites become obligations
 /// only when a proof declaration selects them.
-pub(super) type Requirements = BTreeMap<BodyId, BTreeMap<usize, Span>>;
+pub(super) type Requirements = BTreeMap<BodyId, BTreeMap<ProofSiteId, Span>>;
 
-fn markers(body: &TypedBody) -> impl Iterator<Item = (usize, Marker)> + '_ {
+fn markers(body: &TypedBody) -> impl Iterator<Item = (ProofSiteId, Marker)> + '_ {
     body.iter_blocks().flat_map(|(_, block)| {
         block.operations.iter().filter_map(|op| match op.kind {
             OperationKind::ProofStart { site, kind } => Some((
-                site.index(),
+                site,
                 Marker {
                     span: op.source.primary,
                     kind,
@@ -89,6 +89,9 @@ pub(super) fn assertion_files(
 #[derive(Default)]
 pub(super) struct Bindings {
     pub values: Vec<Owned<abi::Binding>>,
+    // Only executable goals cover all concrete instances of a site.
+    // These become facts only after Lean has checked the entire companion.
+    pub program_assertions: AssertionSites,
     // In the same order as the goals emitted by the Lean frontend.
     pub locations: Vec<Span>,
     pub(super) laws: super::laws::Laws,
@@ -183,6 +186,8 @@ impl Bindings {
             let Some(instances) = image.indices.get(body) else {
                 continue;
             };
+            self.program_assertions
+                .extend(checks.keys().map(|&site| (*body, site)));
             let name = program.function_name(*body).map_or("callee", |(_, n)| n);
             for &target in instances.values() {
                 groups.entry(name).or_default().push((target, checks));
@@ -196,7 +201,7 @@ impl Bindings {
             for (index, (target, checks)) in instances.into_iter().enumerate() {
                 let goals = checks
                     .iter()
-                    .map(|(&site, &span)| (span, abi::require_site(nat(target), nat(site))))
+                    .map(|(&site, &span)| (span, abi::require_site(nat(target), nat(site.index()))))
                     .collect();
                 self.push(
                     instance_name(name, index, count),

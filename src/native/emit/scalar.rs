@@ -504,10 +504,15 @@ impl Frame<'_, '_> {
         use OperationKind::*;
         let (dst, value) = match operation.kind {
             ProofStart { .. } => return Ok(()),
-            ProofAssert { condition, .. } => {
+            ProofAssert { site, condition } => {
                 let (_, valid) = self.operand(condition)?;
-                self.module
-                    .proof_assert(function, valid, operation.source.primary);
+                self.module.proof_assert(
+                    function,
+                    self.body.id,
+                    site,
+                    valid,
+                    operation.source.primary,
+                );
                 return Ok(());
             }
             StorageLive(_) | StorageDead(_) | CheckPlace(_) | Drop { .. } | Cleanup { .. } => {

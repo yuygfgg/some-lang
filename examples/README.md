@@ -34,6 +34,7 @@ Use the name with `--entry` to select a program.
 | [`earliest`](earliest.lang) | Use [`given`](#check-a-conditional-proof) to prove that `min_by` selects the earlier departure | Exits successfully without output |
 | [`shards`](shards.lang) | Check two program assertions and [prove the batch size](shards.lean) for every worker index | One job range per online CPU |
 | [`destructors`](destructors/main.lang) | Compare explicit `drop` with scope exit for an imported [guard](destructors/guard.lang) | `1 2` |
+| [`linked-list`](linked_list/README.md) | Insert and remove a node with a cursor, then follow the links in both directions | `1 2 3 4` and `1 3 4`, each in both orders |
 | [`crc`](metaprogramming/main.lang) | Generate a [CRC-32 lookup table](metaprogramming/crc.lang) at compile time | `CRC32 OK` |
 | [`row_pipeline`](row_pipeline.lang) | Partition matrix rows and update two groups in place | [Full output](row_pipeline.stdout) with checksum 798 |
 | [`sql-report`](sql_report.lang) | Join a page of players to their teams with [`/sql`](../std/sql/README.md) | `Kim - West` followed by `Alex - East` |

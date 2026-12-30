@@ -454,6 +454,56 @@ fn targets_can_share_a_source_without_sharing_proof_requirements() {
 }
 
 #[test]
+#[cfg(feature = "native")]
+fn native_assumptions_belong_to_one_entry_body_and_site() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let entries = APP.replace("verify.lang", "main.lang");
+    write(
+        dir,
+        "some.toml",
+        &format!("{entries}\n[proof.entries.verify]\ncheck = true\n"),
+    );
+    // The two bodies use the same label and the same local site number.
+    write(
+        dir,
+        "main.lang",
+        "fn first(x: i64) -> void { #ok assert x == 1; }
+         fn second(x: i64) -> void { #ok assert x == 2; }
+         fn main() -> void { first(1); second(1); }
+         prove { holds first#ok; }",
+    );
+    accept(cli(dir, &["proof", "init", "--entry", "verify"]));
+    for (entry, assumptions) in [("verify", 1), ("release", 0)] {
+        accept(cli(
+            dir,
+            &[
+                "build",
+                "--entry",
+                entry,
+                "-O0",
+                "--emit-llvm",
+                "-o",
+                "out.ll",
+            ],
+        ));
+        let ir = fs::read_to_string(dir.join("out.ll")).unwrap();
+        assert_eq!(
+            ir.matches("call void @llvm.assume(i1 ").count(),
+            assumptions
+        );
+        assert_eq!(
+            ir.matches("proof assertion failed").count(),
+            2 - assumptions
+        );
+        accept(cli(dir, &["build", "--entry", entry, "-O2", "-o", "app"]));
+        let out = Command::new(dir.join("app")).output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("main.lang:2:"));
+    }
+}
+
+#[test]
 fn explicit_imports_can_use_an_ordinary_library_theorem() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

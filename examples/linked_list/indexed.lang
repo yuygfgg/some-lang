@@ -1,0 +1,86 @@
+import /mem;
+
+struct Node<T> { prev: usize; value: Option<T>; next: usize; }
+
+// Slot zero is the sentinel. All other slots hold live nodes.
+export struct List<T> { private nodes: Array<Node<T>>; }
+
+export fn list<T>() -> List<T> {
+    let root: Node<T> = Node { prev: 0, value: Option::None, next: 0 };
+    List { nodes: [move root] }
+}
+
+export fn list_len<T>(xs: &List<T>) -> usize = .len { len(&(*xs).nodes[..]) - 1 }
+
+fn attach<T>(nodes: &mut [Node<T>], i: usize) -> void {
+    let left = nodes[i].prev;
+    let right = nodes[i].next;
+    nodes[left].next = i;
+    nodes[right].prev = i;
+}
+
+export struct Cursor<T> {
+    private nodes: &mut Array<Node<T>>;
+    private at: usize;
+}
+
+// Keep indices inside the cursor. A removal can change a node's index.
+export fn cursor<T>(xs: &mut List<T>) -> Cursor<T> = .cursor {
+    Cursor { nodes: &mut (*xs).nodes, at: 0 }
+}
+
+export fn move_next<T>(c: &mut Cursor<T>) -> void = .move_next {
+    (*c).at = (*c).nodes[(*c).at].next;
+}
+
+export fn move_prev<T>(c: &mut Cursor<T>) -> void = .move_prev {
+    (*c).at = (*c).nodes[(*c).at].prev;
+}
+
+export fn current<T: Copy>(c: &Cursor<T>) -> Option<T> = .current {
+    (*c).nodes[(*c).at].value
+}
+
+export fn insert_before<T>(c: &mut Cursor<T>, value: T) -> void = .insert_before {
+    let nodes = &mut *(*c).nodes;
+    let right = (*c).at;
+    let left = nodes[right].prev;
+    let i = len(&nodes[..]);
+    push(&mut *nodes, Node { prev: left, value: Option::Some(move value), next: right });
+    attach(&mut nodes[..], i);
+}
+
+export fn remove_current<T>(c: &mut Cursor<T>) -> Option<T> = .remove_current {
+    let i = (*c).at;
+    if (i == 0) { return Option::None; }
+    let nodes = &mut *(*c).nodes;
+    let left = nodes[i].prev;
+    let right = nodes[i].next;
+    nodes[left].next = right;
+    nodes[right].prev = left;
+    let value = nodes[i].value.take();
+
+    // Move the last physical node into the hole after unlinking i.
+    let last = len(&nodes[..]) - 1;
+    let last_node = remove(&mut *nodes, last);
+    if (i != last) {
+        nodes[i] = move last_node;
+        attach(&mut nodes[..], i);
+    }
+    // Follow the successor even if it just moved.
+    (*c).at = if (right == last) { i } else { right };
+    move value
+}
+
+// Lend one element until the caller resumes or drops the generator.
+export gen iter_mut<T>(xs: &mut List<T>) -> &mut T = .iter_mut {
+    let nodes = &mut (*xs).nodes[..];
+    let @i = nodes[0].next;
+    while (i != 0) {
+        match (&mut nodes[i].value) {
+            Option::Some(item) => { yield move item; },
+            Option::None => abort(),
+        }
+        i = nodes[i].next;
+    }
+}

@@ -959,19 +959,11 @@ impl<'a> Machine<'a> {
         authorized: &BTreeSet<LoanInstanceId>,
         allow_external_survivor: bool,
     ) -> ExecResult<()> {
-        if !self.resource_checks {
+        if !self.resource_checks || roots.is_empty() {
             return Ok(());
         }
-        let Some((&first, rest)) = roots.split_first() else {
-            return Ok(());
-        };
-        let mut cells = self.storage.cells_in_tree(first);
-        let mut holders = self.storage.reference_holders(first);
-        for &root in rest {
-            cells.extend(self.storage.cells_in_tree(root));
-            holders.extend(self.storage.reference_holders(root));
-        }
-        holders.extend(self.storage.region_row_view_dependency_holders(&cells));
+        let cells = self.storage.cleanup_cells(roots.iter().copied());
+        let holders = self.storage.region_reference_holders(&cells);
         match self
             .loans
             .end_internal_loans_allowing(&cells, &holders, authorized, &mut self.trace)
@@ -1013,7 +1005,7 @@ impl<'a> Machine<'a> {
         }
         let regions: Vec<_> = root_cells
             .iter()
-            .map(|cell| self.storage.cells_in_tree(*cell))
+            .map(|&cell| self.storage.cleanup_cells([cell]))
             .collect();
         let root_by_cell: BTreeMap<_, _> = root_cells
             .iter()
@@ -1023,8 +1015,8 @@ impl<'a> Machine<'a> {
             .collect();
         let mut first_root = BTreeMap::new();
         let mut holder_roots: BTreeMap<ValueOccurrenceId, usize> = BTreeMap::new();
-        for (index, cell) in root_cells.iter().enumerate() {
-            for holder in self.storage.reference_holders(*cell) {
+        for (index, region) in regions.iter().enumerate() {
+            for holder in self.storage.region_reference_holders(region) {
                 holder_roots.entry(holder).or_insert(index);
             }
         }
@@ -1061,19 +1053,23 @@ impl<'a> Machine<'a> {
             if holders.is_empty() {
                 continue;
             }
-            let target_root = loan
-                .target
-                .cells()
-                .iter()
-                .chain(&loan.address_requirements)
-                .filter_map(|cell| first_root.get(cell).copied())
-                .min();
-            let Some(target_root) = target_root else {
-                continue;
-            };
-            for &holder_root in &holders {
-                if holder_root != target_root {
-                    edges[holder_root].insert(target_root);
+            // A reborrow can switch targets. A reference to a shared payload
+            // still depends on the claim that granted access to the payload.
+            let parents = self.loans.ancestor_closure(&loan.parents);
+            for grant in
+                std::iter::once(loan).chain(parents.iter().filter_map(|id| self.loans.get(*id)))
+            {
+                let targets = grant
+                    .target
+                    .cells()
+                    .iter()
+                    .chain(&grant.address_requirements);
+                for &target in targets.filter_map(|cell| first_root.get(cell)) {
+                    for &holder in &holders {
+                        if holder != target {
+                            edges[holder].insert(target);
+                        }
+                    }
                 }
             }
         }

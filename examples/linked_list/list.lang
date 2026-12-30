@@ -1,0 +1,25 @@
+// Both representations use a cursor at the sentinel for the end operations.
+export import ./indexed;
+
+export fn push_front<T>(xs: &mut List<T>, value: T) -> void = .push_front {
+    let @c = cursor(xs);
+    c.move_next();
+    c.insert_before(move value);
+}
+
+export fn push_back<T>(xs: &mut List<T>, value: T) -> void = .push_back {
+    let @c = cursor(xs);
+    c.insert_before(move value);
+}
+
+export fn pop_front<T>(xs: &mut List<T>) -> Option<T> = .pop_front {
+    let @c = cursor(xs);
+    c.move_next();
+    c.remove_current()
+}
+
+export fn pop_back<T>(xs: &mut List<T>) -> Option<T> = .pop_back {
+    let @c = cursor(xs);
+    c.move_prev();
+    c.remove_current()
+}

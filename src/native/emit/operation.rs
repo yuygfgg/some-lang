@@ -192,11 +192,16 @@ impl Function<'_, '_> {
         let op = &operation.kind;
         match op {
             ProofStart { .. } | StorageLive(_) => {}
-            ProofAssert { condition, .. } => {
+            ProofAssert { site, condition } => {
                 let bits = self.bits(*condition)?;
                 let valid = Scalar::Bool.decode_bits(&self.module.ir, bits);
-                self.module
-                    .proof_assert(self.func, valid, operation.source.primary);
+                self.module.proof_assert(
+                    self.func,
+                    self.body.id,
+                    *site,
+                    valid,
+                    operation.source.primary,
+                );
             }
             StorageDead(id) => self.drop_value(self.local(*id))?,
             CheckPlace(id) => {
@@ -317,15 +322,23 @@ impl Function<'_, '_> {
                     .get(*set)
                     .ok_or("missing MIR cleanup set")?;
                 let mut roots = Vec::new();
+                let mut independent = true;
                 for &id in &set.roots {
                     let root = self.place(id)?;
-                    if self.module.layout(root.ty)?.managed {
+                    let layout = self.module.layout(root.ty)?;
+                    if layout.managed {
+                        independent &= layout.independent;
                         roots.push(root);
                     }
                 }
                 match roots.as_slice() {
                     [] => {}
                     [only] => self.drop_value(*only)?,
+                    _ if independent => {
+                        for root in roots.into_iter().rev() {
+                            self.drop_value(root)?;
+                        }
+                    }
                     _ => {
                         let mut types = roots
                             .iter()

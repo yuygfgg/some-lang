@@ -72,7 +72,7 @@ scans a program. It uses `mir_vcg` for separate return and abort contracts.
 ## 15.2 Proof declarations
 
 A source marker and a proof declaration have separate roles. `#done;` marks
-a program point. `#ok assert e;` also checks the result of `e` at runtime.
+a program point. `#ok assert e;` requires `e` to evaluate to `true`.
 The [declaration syntax](../../../docs/syntax.md#proof-assertions) selects the entry and
 the proposition. The compiler checks the declaration in the Lean companion
 of the module that contains `prove`.
@@ -1091,9 +1091,13 @@ interpreter rejects external implementations and expansion services.
    compiler and runtime. Set `SOME_PROOF_NATIVE_DECIDE=0` for
    [kernel-only checking](../../../docs/cli.md#native-proof-decisions).
    Both policies reject `sorry` and unverified solver answers.
-5. A successful check produces a read-only program for the interpreters
-   and LLVM. Both interpreters and generated code retain the assertion
-   check. A false value aborts execution.
+5. A successful check records the assertions and preconditions proved
+   for this executable. Both interpreters retain the runtime checks.
+   With `-g`, the [native backend](../../../docs/cli.md#native-assertion-code)
+   also emits runtime checks. Without `-g`, it emits `llvm.assume` for
+   each proved condition and omits its failure branch. The expression
+   keeps its side effects. An independent proof or a `reach` goal alone
+   cannot remove a check.
 
 The [execution comparisons](../../../src/lean/compare/tests.rs) compare Rust
 and Lean directly before each instruction and at the final outcome.

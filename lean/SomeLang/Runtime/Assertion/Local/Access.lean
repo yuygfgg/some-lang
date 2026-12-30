@@ -37,7 +37,7 @@ variable {s : State} {k : Nat} {roots : List Nat}
 
 private theorem collect_plain (kind : Footprint) (plain : ∀ i ∈ roots, Plain s i)
     {budget : Nat} (fits : roots.length ≤ budget) (acc : List Nat) :
-    collect s kind budget roots acc = .ok (acc.reverse ++ roots) := by
+    collect s kind budget roots acc ∅ = .ok (acc.reverse ++ roots) := by
   induction roots generalizing budget acc with
   | nil => simp [collect]
   | cons k ks ih =>
@@ -45,8 +45,8 @@ private theorem collect_plain (kind : Footprint) (plain : ∀ i ∈ roots, Plain
     | zero => simp at fits
     | succ n =>
       obtain ⟨c, lookup, val⟩ := plain k (by simp)
-      have noChildren : (c.value.map (children s kind)).getD [] = [] := by
-        rcases val with empty | ⟨x, scalar⟩ <;> simp [*, children]
+      have noChildren : collectChildren s kind k ∅ c.value = ([], ∅) := by
+        rcases val with empty | ⟨x, scalar⟩ <;> simp [*, collectChildren, children]
       rw [collect, lookup]
       simp only [noChildren, ite_self, List.nil_append]
       rw [ih (fun j h => plain j (List.mem_cons_of_mem _ h)) (by simpa using fits)]
@@ -120,14 +120,19 @@ theorem order (plain : ∀ i ∈ roots, Plain s i) (free : ∀ i ∈ roots, Free
   simp only [bind_eval, regions plain pos]
   rw [forIn_skip]
   · cases roots <;> rfl
-  intro g mem
-  have missing : ((roots.map fun k => (k, [k], holdersIn s [k])).find? fun r =>
-      intersects r.2.1 g.target || intersects r.2.1 g.addresses) = none := by
-    apply List.find?_eq_none.mpr
+  intro g _
+  let grants := s.loans.filter fun parent => (ancestors s.loans [g.id]).contains parent.id
+  have missing : ((roots.map fun k => (k, [k], holdersIn s [k])).filter fun r =>
+      grants.any fun grant =>
+        intersects r.2.1 grant.target || intersects r.2.1 grant.addresses) = [] := by
+    apply List.filter_eq_nil_iff.mpr
     intro entry present
     obtain ⟨k, inside, rfl⟩ := List.mem_map.mp present
-    simp [intersects, (free k inside g mem).1, (free k inside g mem).2]
-  simp only [missing]
+    intro hit
+    obtain ⟨grant, mem, hit⟩ := List.any_eq_true.mp hit
+    have absent := free k inside grant (List.mem_filter.mp mem).1
+    simp [intersects, absent] at hit
+  rw [missing]
   split <;> rfl
 
 end SomeLang.Runtime.Assertion.Local

@@ -34,7 +34,7 @@ fn root_name(f: &ProofName, block: &ProofBlock) -> String {
     format!("{name}.independent")
 }
 
-fn goal_at(goal: &ProofGoal, target: usize, site: usize, marker: Marker) -> Result<Goal> {
+fn goal_at(goal: &ProofGoal, target: usize, site: ProofSiteId, marker: Marker) -> Result<Goal> {
     let label = &goal.marker.name;
     if !goal.reach && marker.kind != ProofKind::Assert {
         return Err(format!(
@@ -43,7 +43,12 @@ fn goal_at(goal: &ProofGoal, target: usize, site: usize, marker: Marker) -> Resu
     }
     Ok((
         marker.span,
-        abi::marker_goal(nat(target), nat(site), string(label), goal.reach.into()),
+        abi::marker_goal(
+            nat(target),
+            nat(site.index()),
+            string(label),
+            goal.reach.into(),
+        ),
     ))
 }
 
@@ -210,7 +215,7 @@ impl Bindings {
                             || program.entry_modules.contains(&m.span.file)
                             || program.package_inputs.proofs.checks(m.span.file))
                     {
-                        sites.push((m.span, abi::require_site(nat(target), nat(site))));
+                        sites.push((m.span, abi::require_site(nat(target), nat(site.index()))));
                     }
                 }
             }
@@ -255,12 +260,10 @@ impl Bindings {
                 continue;
             };
             for (site, marker) in markers(body) {
-                for &target in indices.values() {
-                    targets
-                        .entry(marker.span)
-                        .or_default()
-                        .push((target, site, marker));
-                }
+                targets
+                    .entry(marker.span)
+                    .or_default()
+                    .push((body.id, indices, site, marker));
             }
         }
         let mut groups = BTreeMap::<String, BTreeMap<usize, Vec<Goal>>>::new();
@@ -288,13 +291,20 @@ impl Bindings {
                     .filter(|m| m.name == goal.marker.name)
                 {
                     declared = true;
-                    for &(target, id, site) in targets.get(&mark.span).into_iter().flatten() {
-                        groups
-                            .entry(symbol(&owner.name))
-                            .or_default()
-                            .entry(target)
-                            .or_default()
-                            .push(goal_at(goal, target, id, site)?);
+                    for &(body, instances, id, site) in
+                        targets.get(&mark.span).into_iter().flatten()
+                    {
+                        for &target in instances.values() {
+                            groups
+                                .entry(symbol(&owner.name))
+                                .or_default()
+                                .entry(target)
+                                .or_default()
+                                .push(goal_at(goal, target, id, site)?);
+                        }
+                        if !goal.reach {
+                            self.program_assertions.insert((body, id));
+                        }
                         found = true;
                     }
                 }

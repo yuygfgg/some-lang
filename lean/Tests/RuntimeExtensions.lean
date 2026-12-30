@@ -152,6 +152,33 @@ private def lending (beforeResume : List Op) (receiver : Nat) : Program where
 #guard checkResult (init (lending [.drop 1 .explicitDrop, .move 0 4] 4) [])
   (.aggregate 1 (some 11) .nil)
 
+private def packages (claimed : Bool) : State :=
+  let handle : Cell := { allocation := 0, ty := .aggregate 0, value := some (.handle .shared 0) }
+  let payload : Cell := { allocation := 1, ty := .int .i64, value := some (.scalar (.int .i64 9)) }
+  let group : Package := { payload := 2, references := if claimed then 3 else 2, claimed }
+  { program := default
+    cells := ((∅ : NatIndex Cell).insert 0 handle |>.insert 1 handle |>.insert 2 payload)
+    extra := { packages := (default : Extra).packages.insert 0 group } }
+
+#guard ((tree [0] (packages false)).toOption.map Prod.fst) == some [0]
+#guard ((tree [0, 0] (packages false)).toOption.map Prod.fst) == some [0, 0]
+#guard ((tree [0, 1] (packages false)).toOption.map Prod.fst) == some [0, 1, 2]
+#guard ((tree [0, 1] (packages true)).toOption.map Prod.fst) == some [0, 1]
+
+-- The child targets the payload. Its parent still pins the claim in cell 0.
+private def reborrow : State :=
+  let claim : Cell := { allocation := 0, ty := .aggregate 1, value := some (.handle .claim 0) }
+  let item : Reference := { cell := 2, allocation := 1, mode := .exclusive, authority := [1], holder := 7 }
+  let slot : Cell := { allocation := 0, ty := .exclusive (.int .i64), value := some (.ref item) }
+  let s := packages true
+  { s with
+    cells := (s.cells.insert 0 claim).insert 1 slot
+    loans := [
+      { id := 1, mode := .exclusive, target := [2], addresses := [2], parents := [0], holders := [7] },
+      { id := 0, mode := .exclusive, target := [0], addresses := [0], parents := [], holders := [] }] }
+
+#guard ((cleanupOrder [0, 1] false reborrow).toOption.map Prod.fst) == some [1, 0]
+
 private def rows (ids : Array Nat) : RowView := {
   source := 7, layout := .indices ids
   dependencies := [{ cell := 1, allocation := 3, mode := .exclusive, authority := [2], holder := 6 }] }

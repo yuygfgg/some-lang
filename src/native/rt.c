@@ -124,9 +124,11 @@ typedef struct {
     unsigned char payload[];
 } box;
 
+// Each Shared owns two units. The exclusive Claim owns the low bit.
+// Acquiring or publishing a claim changes access and lifetime atomically.
+enum { CLAIM_UNIT = 1, SHARED_UNIT = 2 };
 typedef struct {
-    atomic_size_t refs;
-    atomic_bool claimed;
+    atomic_size_t owners;
     const sl_type *type;
     unsigned char payload[];
 } group;
@@ -404,14 +406,17 @@ static void collect_children(void *addr, const sl_type *type, dependencies *d) {
     case SL_SHARED:
     case SL_CLAIM: {
         group *g = handle(addr);
-        if (!g || contains(&d->owned, (uintptr_t)g))
+        // Only a claim can lend the payload. A shared handle with no
+        // outgoing loans or hooks adds no cleanup edges.
+        if (!g || (type->kind == SL_SHARED && g->type->independent)
+            || contains(&d->owned, (uintptr_t)g))
             break;
         bool acquire = type->kind == SL_SHARED && !d->scanning_groups;
         if (acquire) {
             pthread_mutex_lock(&claim_gate);
             d->scanning_groups = true;
         }
-        if (type->kind == SL_CLAIM || !atomic_load(&g->claimed)) {
+        if (type->kind == SL_CLAIM || !(atomic_load(&g->owners) & CLAIM_UNIT)) {
             add_region(&d->owned, g, sizeof(*g));
             collect_dependencies(g->payload, g->type, d);
         }
@@ -450,6 +455,8 @@ static unsigned component_flags(const components *parts) {
 }
 
 static unsigned cleanup_flags(void *addr, const sl_type *type) {
+    if (type->independent)
+        return 0;
     switch (type->kind) {
     case SL_CLOSURE:
     case SL_GENERATOR:
@@ -487,6 +494,16 @@ static unsigned cleanup_flags(void *addr, const sl_type *type) {
 }
 
 static void drop_live(void *addr, const sl_type *type);
+static void destroy_group(group *g);
+
+// Publication releases the payload to the next claim. Only the last
+// owner needs to acquire all prior releases before running cleanup.
+static __attribute__((always_inline)) void release_group(group *g, size_t units) {
+    if (atomic_fetch_sub_explicit(&g->owners, units, memory_order_release) == units) {
+        atomic_thread_fence(memory_order_acquire);
+        destroy_group(g);
+    }
+}
 
 // Keep the vacancy test at the call site. After a move LLVM can remove
 // both the cleanup and its stack gate. A first field write sets the live
@@ -496,14 +513,31 @@ __attribute__((always_inline)) void rt_drop(void *addr, const sl_type *type) {
     case SL_RECORD:
         if (type->hook && !*(uint8_t *)addr) return;
         break;
-    case SL_ENUM:
-        if (!discriminant(addr)) return;
+    case SL_ENUM: {
+        uint32_t tag = discriminant(addr);
+        if (!tag) return;
+        // With one field across all variants, only its tag owns a payload.
+        // A user destructor must still run for a fieldless variant.
+        if (!type->hook && type->count == 1 && type->fields[0].tag != tag) {
+            memset(addr, 0, type->size);
+            return;
+        }
         break;
+    }
     case SL_SCALAR:
     case SL_REF:
     case SL_SLICE:
     case SL_INLINE:
         break;
+    case SL_SHARED:
+    case SL_CLAIM: {
+        group *g = handle(addr);
+        if (g) {
+            release_group(g, type->kind == SL_CLAIM ? CLAIM_UNIT : SHARED_UNIT);
+            set_handle(addr, NULL);
+        }
+        return;
+    }
     default:
         // Arrays start with their allocation pointer. Other handles are
         // one pointer wide. An empty array can still own its capacity.
@@ -571,13 +605,9 @@ void rt_cleanup(size_t count, void **roots, const sl_type **types, int32_t rever
     drop_components(&parts, reverse != 0);
 }
 
-static void release_group(group *g, bool claimed) {
-    if (claimed)
-        atomic_store(&g->claimed, false);
-    if (atomic_fetch_sub(&g->refs, 1) == 1) {
-        rt_drop(g->payload, g->type);
-        free(g);
-    }
+static __attribute__((noinline)) void destroy_group(group *g) {
+    rt_drop(g->payload, g->type);
+    free(g);
 }
 
 static void release_rows(rowview *v) {
@@ -699,10 +729,6 @@ static void drop_live(void *addr, const sl_type *type) {
         break;
     case SL_ATOMIC:
         free(handle(addr));
-        break;
-    case SL_SHARED:
-    case SL_CLAIM:
-        release_group(handle(addr), type->kind == SL_CLAIM);
         break;
     case SL_MATRIX: {
         matrix *m = handle(addr);
@@ -981,8 +1007,7 @@ void prelude_atomic_fetch_sub(void *dst, const sl_type *dst_ty, const sl_type *i
 
 INTRINSIC(shared) {
     group *g = with_payload(sizeof(*g), item_ty->size);
-    atomic_init(&g->refs, 1);
-    atomic_init(&g->claimed, false);
+    atomic_init(&g->owners, SHARED_UNIT);
     g->type = item_ty;
     rt_move(g->payload, args[0], item_ty);
     set_handle(dst, g);
@@ -990,20 +1015,23 @@ INTRINSIC(shared) {
 
 INTRINSIC(retain) {
     group *g = handle(referent(args[0]));
-    atomic_fetch_add(&g->refs, 1);
+    // The incoming handle already keeps the allocation alive.
+    atomic_fetch_add_explicit(&g->owners, SHARED_UNIT, memory_order_relaxed);
     set_handle(dst, g);
 }
 
 INTRINSIC(try_claim) {
     group *g = handle(referent(args[0]));
-    bool expected = false;
-    pthread_mutex_lock(&claim_gate);
-    bool acquired = atomic_compare_exchange_strong(&g->claimed, &expected, true);
-    pthread_mutex_unlock(&claim_gate);
-    if (!acquired) {
+    // Independent payloads never participate in a shared snapshot.
+    bool snapshot = !item_ty->independent;
+    if (snapshot)
+        pthread_mutex_lock(&claim_gate);
+    size_t previous = atomic_fetch_or_explicit(&g->owners, CLAIM_UNIT, memory_order_acquire);
+    if (snapshot)
+        pthread_mutex_unlock(&claim_gate);
+    if (previous & CLAIM_UNIT) {
         rt_opt(dst, dst_ty, NULL);
     } else {
-        atomic_fetch_add(&g->refs, 1);
         set_handle(payload(dst, dst_ty, opt_some), g);
     }
 }
@@ -1014,13 +1042,13 @@ INTRINSIC(claim_mut) {
 }
 
 INTRINSIC(release) {
-    release_group(handle(args[0]), false);
+    release_group(handle(args[0]), SHARED_UNIT);
     set_handle(args[0], NULL);
     *(uint8_t *)dst = 0;
 }
 
 INTRINSIC(publish) {
-    release_group(handle(args[0]), true);
+    release_group(handle(args[0]), CLAIM_UNIT);
     set_handle(args[0], NULL);
     *(uint8_t *)dst = 0;
 }

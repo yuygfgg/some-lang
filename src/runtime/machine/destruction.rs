@@ -179,15 +179,14 @@ impl Machine<'_> {
         if !self.resource_checks {
             return Ok(());
         }
-        let mut cells = BTreeSet::new();
-        let mut holders = BTreeSet::new();
-        let mut authority = BTreeSet::new();
-        for root in roots {
-            cells.extend(self.storage.cells_in_tree(root.cell));
-            holders.extend(self.storage.reference_holders(root.cell));
-            authority.extend(&root.authority);
-        }
-        holders.extend(self.storage.region_row_view_dependency_holders(&cells));
+        let cells = self
+            .storage
+            .cleanup_cells(roots.iter().map(|root| root.cell));
+        let holders = self.storage.region_reference_holders(&cells);
+        let authority = roots
+            .iter()
+            .flat_map(|root| root.authority.iter().copied())
+            .collect();
         self.loans
             .check_cleanup_region(&cells, &holders, &authority)?;
         Ok(())

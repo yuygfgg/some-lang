@@ -84,6 +84,32 @@ prove {
         assert!(file.contains(text), "{file}");
     }
     accept(cli(dir, &["run", "main.lang", "--interpreter", "rust"]));
+    #[cfg(feature = "native")]
+    {
+        // The program proves the precondition and #step. It only reaches
+        // #done, whose independent proof starts from a different entry.
+        for (flags, assumptions) in [(&[][..], 2), (&["-g"][..], 0)] {
+            let mut args = vec!["build", "--emit-llvm", "-O0", "main.lang"];
+            args.extend_from_slice(flags);
+            accept(cli(dir, &args));
+            let ir = fs::read_to_string(dir.join("main.ll")).unwrap();
+            assert_eq!(
+                ir.matches("call void @llvm.assume(i1 ").count(),
+                assumptions
+            );
+            assert_eq!(
+                ir.matches("proof assertion failed").count(),
+                3 - assumptions
+            );
+            assert!(ir.contains("main.lang:8:5"));
+        }
+        accept(cli(dir, &["build", "-O2", "main.lang"]));
+        accept(
+            std::process::Command::new(dir.join("main"))
+                .output()
+                .unwrap(),
+        );
+    }
 }
 
 #[test]

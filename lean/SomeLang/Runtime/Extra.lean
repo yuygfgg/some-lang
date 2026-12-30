@@ -93,16 +93,11 @@ structure Extra where
   outstanding : Std.TreeMap Nat Nat := ∅
   deriving Repr, Inhabited
 
-/-- Follow owned storage during cleanup. A shared package belongs to the
-final handle only. An ordinary borrow never transfers its payload. -/
+/-- Storage owned by one handle. Shared packages require a region-wide count. -/
 def Extra.ownedCells (e : Extra) (kind : HandleKind) (id : Nat) : List Nat :=
   match kind with
   | .generator => (e.generators.get? id).map (·.locals.toList) |>.getD []
   | .matrix => (e.matrices.get? id).map (·.elements.toList) |>.getD []
-  | .shared =>
-    match e.packages.get? id with
-    | some p => if p.references = 1 then [p.payload] else []
-    | none => []
   | _ => []
 
 /-- Split views can share the same source loan. -/

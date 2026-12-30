@@ -299,6 +299,36 @@ fn erasing_a_callback_preserves_possible_writes_by_a_generic_capture() {
 }
 
 #[test]
+fn suspended_cleanup_distinguishes_a_borrowed_input_from_a_guard_field() {
+    let source = r#"
+        struct Guard<T> { value: T; }
+        drop<T>(g: &mut Guard<T>) {}
+        gen lend<T>(xs: &mut Array<i64>, value: T) -> &mut i64 {
+            let guard = Guard { value: move value };
+            yield &mut xs[0];
+            drop guard;
+        }
+        fn main() -> void {
+            let @xs = [1];
+            let @other = [2];
+            let @g = lend(&mut xs, boxed(3));
+            let _ = g.next();
+            drop g;
+        }
+    "#;
+    checked(source).expect("the guard owns only a box");
+    let borrowed = source.replace("boxed(3)", "&mut other");
+    let errors = checked(&borrowed).expect_err("the guard can access an external array");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("destructor effects")
+                && e.primary.start as usize == borrowed.find("drop g;").unwrap() + "drop ".len()),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn dropping_a_suspended_callback_checks_its_own_captures() {
     let source = r#"
         struct Guard { log: &mut Array<i64>; }

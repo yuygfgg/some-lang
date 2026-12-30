@@ -4451,7 +4451,7 @@ pub(super) fn remove_holder_facts(
 /// The slot stops being a holder. A loan ends only when no other holder
 /// remains. A reborrow with a surviving holder remains live. Ending the last loan aimed
 /// at a slot restores that slot's read and write authority.
-fn release_holder_loans(
+pub(super) fn release_holder_loans(
     shape: &ContextShape,
     may: &mut MaySet,
     must: &mut MustSet,

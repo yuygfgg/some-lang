@@ -16,7 +16,7 @@ use crate::analysis::AnalysisLimits;
 use crate::diagnostic::{Diagnostic, DiagnosticCode, ProofCode};
 use crate::driver::{
     analyze_function, analyze_main, build_runtime_program, compile_project, compile_proof_file,
-    normalize_calls, AnalysisReport, CompiledProgram,
+    normalize_calls, AnalysisReport, AssertionSites, CompiledProgram,
 };
 use crate::ids::{BodyId, FileId, Span};
 use crate::package::sdk::Sdk;
@@ -31,9 +31,9 @@ fn failure(code: ProofCode, message: impl Into<String>, span: Span) -> Vec<Diagn
 pub(crate) fn verify(
     program: &mut CompiledProgram,
     report: &AnalysisReport,
-) -> Result<(), Vec<Diagnostic>> {
+) -> Result<AssertionSites, Vec<Diagnostic>> {
     if !program.package_inputs.proofs.enabled {
-        return Ok(());
+        return Ok(AssertionSites::new());
     }
     let entry = proof_entry(program, report)?;
     verify_files(program, entry)
@@ -75,11 +75,15 @@ pub(super) fn verify_companion(
         .remove(&file)
         .unwrap_or_default();
     with_assertions(program, entry, |graph| {
-        Ok(graph.verify(file, path, &sites)?.messages)
+        let (output, _) = graph.verify(file, path, &sites)?;
+        Ok(output.messages)
     })
 }
 
-fn verify_files(program: &mut CompiledProgram, entry: BodyId) -> Result<(), Vec<Diagnostic>> {
+fn verify_files(
+    program: &mut CompiledProgram,
+    entry: BodyId,
+) -> Result<AssertionSites, Vec<Diagnostic>> {
     let plan = &program.package_inputs.proofs;
     let mut sites = assertion_files(program, |id| plan.checks(id));
     let mut files = BTreeMap::new();
@@ -128,16 +132,18 @@ fn verify_files(program: &mut CompiledProgram, entry: BodyId) -> Result<(), Vec<
         ));
     }
     if files.is_empty() && packages.is_empty() {
-        return Ok(());
+        return Ok(AssertionSites::new());
     }
     with_assertions(program, Some(entry), |graph| {
         let program = graph.program;
         modules::require(&program.sdk, &packages)
             .map_err(|e| failure(ProofCode::Invalid, e, Span::empty(program.file, 0)))?;
+        let mut proved = AssertionSites::new();
         for (path, (id, sites)) in files {
-            graph.verify(id, &path, &sites)?;
+            let (_, verified) = graph.verify(id, &path, &sites)?;
+            proved.extend(verified);
         }
-        Ok(())
+        Ok(proved)
     })
 }
 
@@ -162,7 +168,7 @@ impl AssertionGraph<'_> {
         file: FileId,
         path: &Path,
         sites: &Requirements,
-    ) -> Result<Elaboration, Vec<Diagnostic>> {
+    ) -> Result<(Elaboration, AssertionSites), Vec<Diagnostic>> {
         let program = self.program;
         let first = sites.values().flat_map(|markers| markers.values()).next();
         let span = first
@@ -181,7 +187,7 @@ impl AssertionGraph<'_> {
                 .has_file(path)
                 .map_err(|e| invalid(e.to_string()))?
         {
-            return Ok(Elaboration::default());
+            return Ok(Default::default());
         }
         let text = program.sdk.text(path).map_err(|err| {
             let obligation = bindings
@@ -203,7 +209,7 @@ impl AssertionGraph<'_> {
             )
         })?;
         let imports = bindings.imports(program, &text).map_err(invalid)?;
-        elaborate(
+        let output = elaborate(
             path,
             &text,
             "SomeLangProof",
@@ -219,7 +225,8 @@ impl AssertionGraph<'_> {
                 err.message,
                 source.copied().unwrap_or(span),
             )
-        })
+        })?;
+        Ok((output, bindings.program_assertions))
     }
 }
 

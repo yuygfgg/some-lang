@@ -24,20 +24,36 @@ def children (s : State) (kind : Footprint) : Datum → List Nat
     else []
   | _ => []
 
--- The owned edges form a forest. A cycle cannot consume more cells than
--- the store contains without violating the ownership invariant.
+/-- Count distinct handle cells per package. A claim or a handle outside
+the region keeps the payload and its outgoing loans alive. -/
+abbrev PackageOwners := NatIndex (NatIndex Unit)
+
+def collectChildren (s : State) (kind : Footprint) (id : Nat) (owners : PackageOwners) :
+    Option Datum → List Nat × PackageOwners
+  | some (.handle .shared key) => Id.run do
+    unless kind == .owned do return ([], owners)
+    let some p := s.extra.packages.get? key | return ([], owners)
+    let seen := (owners.get? key).getD ∅
+    if seen.contains id then return ([], owners)
+    let seen := seen.insert id ()
+    let more := if seen.size == p.references then [p.payload] else []
+    return (more, owners.insert key seen)
+  | some value => (children s kind value, owners)
+  | none => ([], owners)
+
+-- Each package enters the walk at most once, on its last handle.
 def collect (s : State) (kind : Footprint) :
-    Nat → List Nat → List Nat → Except Fault (List Nat)
-  | _, [], acc => .ok acc.reverse
-  | 0, _ :: _, _ => .error .permissionInvariant
-  | n + 1, id :: rest, acc => do
+    Nat → List Nat → List Nat → PackageOwners → Except Fault (List Nat)
+  | _, [], acc, _ => .ok acc.reverse
+  | 0, _ :: _, _, _ => .error .permissionInvariant
+  | n + 1, id :: rest, acc, owners => do
     let some c := s.cells.get? id | throw .invalidIdentity
-    let more := if c.live then (c.value.map (children s kind)).getD [] else []
-    collect s kind n (more ++ rest) (id :: acc)
+    let (more, owners) := if c.live then collectChildren s kind id owners c.value else ([], owners)
+    collect s kind n (more ++ rest) (id :: acc) owners
 
 def footprint (kind : Footprint) (roots : List Nat) : Eval (List Nat) := do
   let s ← get
-  liftFault (collect s kind s.cells.size roots [])
+  liftFault (collect s kind s.cells.size roots [] ∅)
 
 def tree (roots : List Nat) : Eval (List Nat) := footprint .owned roots
 

@@ -2,19 +2,19 @@
 //! loan set. An element may be absent or shared storage may have other owners.
 
 use super::*;
+use crate::analysis::prepare::{concrete_capture_type, stored_field_types};
 use crate::ids::TypeId;
 use crate::types::{BuiltinType, InternalType, RefMode, TypeDefKind, TypeKind};
 
 impl ProgramSolver<'_> {
-    /// A destructor can reach a lender only through a loan in its own
-    /// value. Do not combine one capture's private cleanup with another
-    /// capture's exclusive borrow. Never descend into a borrowed target.
-    fn may_access_lender_on_drop(&self, mut pending: Vec<TypeId>) -> bool {
+    /// A hook can reach a lender only through a loan in its own receiver.
+    /// Track that path separately for each field, capture and frame local.
+    /// The same type can occur both inside and outside a hook's receiver.
+    fn may_access_lender_on_drop(&self, roots: Vec<TypeId>) -> bool {
+        let mut pending: Vec<_> = roots.into_iter().map(|ty| (ty, false)).collect();
         let mut seen = BTreeSet::new();
-        let mut hook = false;
-        let mut loan = false;
-        while let Some(ty) = pending.pop() {
-            if !seen.insert(ty) {
+        while let Some((ty, in_receiver)) = pending.pop() {
+            if !seen.insert((ty, in_receiver)) {
                 continue;
             }
             match self.types.get(ty) {
@@ -22,61 +22,72 @@ impl ProgramSolver<'_> {
                     definition,
                     arguments,
                 }) => {
-                    hook |= self.definitions.destructor(*definition).is_some();
-                    pending.extend(arguments);
-                    if let Some(def) = self.definitions.type_def(*definition) {
-                        match &def.kind {
-                            TypeDefKind::Struct { fields } => {
-                                pending.extend(fields.iter().map(|field| field.ty))
-                            }
-                            TypeDefKind::Enum { variants } => {
-                                pending.extend(variants.iter().flat_map(|v| &v.payload))
-                            }
-                            TypeDefKind::Builtin(
-                                BuiltinType::RowView
-                                | BuiltinType::Frame
-                                | BuiltinType::Task
-                                | BuiltinType::TaskGroup,
-                            ) => loan = true,
-                            TypeDefKind::Builtin(_) | TypeDefKind::ForeignHandle => {}
-                        }
-                    } else {
+                    let Some(def) = self.definitions.type_def(*definition) else {
                         return true;
+                    };
+                    let receiver =
+                        in_receiver || self.definitions.destructor(*definition).is_some();
+                    match &def.kind {
+                        TypeDefKind::Struct { .. } | TypeDefKind::Enum { .. } => {
+                            for field in stored_field_types(self.types, def, arguments) {
+                                let Some(field) = field else { return true };
+                                pending.push((field, receiver));
+                            }
+                        }
+                        TypeDefKind::Builtin(
+                            BuiltinType::RowView
+                            | BuiltinType::Frame
+                            | BuiltinType::Task
+                            | BuiltinType::TaskGroup,
+                        ) if receiver => return true,
+                        TypeDefKind::Builtin(_) | TypeDefKind::ForeignHandle => {
+                            pending.extend(arguments.iter().map(|&ty| (ty, receiver)));
+                        }
                     }
                 }
-                Some(TypeKind::InlineArray { element, .. }) => pending.push(*element),
-                Some(TypeKind::Tuple(parts)) => pending.extend(parts),
+                Some(TypeKind::InlineArray { element, .. }) => {
+                    pending.push((*element, in_receiver))
+                }
+                Some(TypeKind::Tuple(parts)) => {
+                    pending.extend(parts.iter().map(|&ty| (ty, in_receiver)))
+                }
                 Some(TypeKind::Closure {
                     body, arguments, ..
                 }) => {
-                    pending.extend(arguments);
+                    pending.extend(arguments.iter().map(|&ty| (ty, in_receiver)));
                     for i in 0..self
                         .definitions
                         .closure_capture_count(*body)
                         .unwrap_or_default()
                     {
-                        pending.extend(self.definitions.closure_capture_type(*body, i as u32));
+                        let Some(ty) = self.definitions.closure_capture_type(*body, i as u32)
+                        else {
+                            return true;
+                        };
+                        pending.push((ty, in_receiver));
                     }
                 }
                 Some(TypeKind::GeneratorFrame { body, arguments }) => {
-                    pending.extend(arguments);
+                    pending.extend(arguments.iter().map(|&ty| (ty, in_receiver)));
                     if let Some(frame) = self.bodies.get(body) {
-                        pending.extend(frame.iter_locals().map(|(_, local)| local.ty));
+                        pending.extend(
+                            frame
+                                .iter_locals()
+                                .map(|(_, local)| (local.ty, in_receiver)),
+                        );
                     }
                 }
-                Some(
-                    TypeKind::Reference { .. } | TypeKind::Slice { .. } | TypeKind::Parameter(_),
-                ) => {
-                    loan = true;
+                Some(TypeKind::Reference { .. } | TypeKind::Slice { .. }) => {
+                    if in_receiver {
+                        return true;
+                    }
                 }
                 // A call borrows this handle. The callable owns the captures
                 // and its implementation facts determine their drop effects.
                 Some(TypeKind::Internal(InternalType::CallableEnvironment)) => {}
-                Some(TypeKind::Function(_) | TypeKind::Internal(_)) | None => return true,
+                Some(TypeKind::Function(_) | TypeKind::Internal(_) | TypeKind::Parameter(_))
+                | None => return true,
                 _ => {}
-            }
-            if hook && loan {
-                return true;
             }
         }
         false
@@ -103,9 +114,8 @@ impl ProgramSolver<'_> {
             };
             for index in 0..count {
                 let capture = self.definitions.closure_capture_type(*body, index as u32);
-                let concrete = capture.and_then(|ty| {
-                    crate::analysis::prepare::concrete_capture_type(self.types, ty, bindings)
-                });
+                let concrete =
+                    capture.and_then(|ty| concrete_capture_type(self.types, ty, bindings));
                 let Some(ty) = concrete else { return true };
                 if matches!(self.types.get(ty), Some(TypeKind::Function(_))) {
                     // A wrapper owns the callback stored at this capture
@@ -157,10 +167,11 @@ impl ProgramSolver<'_> {
                 let Some(frame) = self.prepared.get(*body) else {
                     return true;
                 };
-                let mut owned = arguments.clone();
-                for &local in frame.shape.direct_locals().values() {
+                let mut owned = Vec::new();
+                for (local, ty) in frame.frame_local_types(self.types, arguments) {
                     if !frame.shape.callable_locals.contains_key(&local) {
-                        owned.push(frame.local_types[&local]);
+                        let Some(ty) = ty else { return true };
+                        owned.push(ty);
                         continue;
                     }
                     let ids = may.iter().filter_map(|&fact| match fact {

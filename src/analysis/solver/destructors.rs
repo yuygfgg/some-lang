@@ -1,5 +1,7 @@
 use super::*;
 use crate::analysis::facts::DropGuard;
+use crate::analysis::shape::OwnershipConvention;
+use crate::analysis::transfer::release_holder_loans;
 use crate::ids::{LoanRoleId, PlaceId, TypeId};
 use crate::types::{RefMode, TypeKind};
 
@@ -187,6 +189,7 @@ impl ProgramSolver<'_> {
                 }
             }
             if site.is_some() {
+                self.queue_frame_guards(shape, slot, ty, &mut current, &mut pending);
                 for &child in shape.field_children(slot).iter().rev() {
                     if let Some(ty) = shape.field_value_type(child) {
                         pending.push((child, ty));
@@ -195,6 +198,56 @@ impl ProgramSolver<'_> {
             }
         }
         Ok(current)
+    }
+
+    /// A suspended frame keeps the slots of its saved locals. A guard can
+    /// discharge a claim or task in its destructor. Keep each obligation
+    /// until the ordinary destructor transfer proves that it has ended.
+    fn queue_frame_guards(
+        &self,
+        shape: &ContextShape,
+        slot: SlotId,
+        ty: TypeId,
+        state: &mut AbstractState,
+        pending: &mut Vec<(SlotId, TypeId)>,
+    ) {
+        let Some(TypeKind::GeneratorFrame { body, arguments }) = self.types.get(ty) else {
+            return;
+        };
+        let Some(frame) = self.prepared.get(*body) else {
+            return;
+        };
+        let owners: BTreeSet<_> = state
+            .iter()
+            .flat_map(|(_, base)| base.may().into_iter().flatten())
+            .filter_map(|fact| match *fact {
+                MayFact::Outstanding(holder, _) => Some(shape.field_base(holder).unwrap_or(holder)),
+                _ => None,
+            })
+            .filter(|&owner| shape.frame_contains_slot(slot, owner))
+            .collect();
+        if owners.is_empty() {
+            return;
+        }
+        // Plain references in the dying frame release their loans before
+        // their owners run drop. A yielded reference in the caller survives.
+        for base in state.values_mut() {
+            let BaseState::Reachable { may, must } = base else {
+                continue;
+            };
+            for &local in frame.shape.direct_locals().values() {
+                if shape.slot_convention(local) == Some(OwnershipConvention::Reference)
+                    && !release_holder_loans(shape, may, must, local)
+                {
+                    return;
+                }
+            }
+        }
+        pending.extend(
+            frame
+                .frame_local_types(self.types, arguments)
+                .filter_map(|(local, ty)| owners.contains(&local).then_some((local, ty?))),
+        );
     }
 
     fn destructor_effects(

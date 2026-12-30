@@ -1,0 +1,45 @@
+import ./list;
+import /fmt as fmt;
+import /fmt/raw as out;
+import /unwrap;
+
+fn show(xs: &mut List<i64>) -> void {
+    let count = (*xs).len();
+    let @c = cursor(xs);
+    out::write_bytes("forward");
+    for (i in 0..count) {
+        c.move_next();
+        out::write_bytes(" ");
+        out::write_i64(c.current().unwrap());
+    }
+    c.move_next();
+    out::write_bytes("\nbackward");
+    for (i in 0..count) {
+        c.move_prev();
+        out::write_bytes(" ");
+        out::write_i64(c.current().unwrap());
+    }
+    out::write_bytes("\n");
+}
+
+fn main() -> void {
+    let @xs = list::<i64>();
+    xs.push_back(2);
+    xs.push_front(1);
+    xs.push_back(4);
+    {
+        let @c = xs.cursor();
+        c.move_prev();
+        c.insert_before(3);
+    }
+    show(&mut xs);
+
+    {
+        let @c = xs.cursor();
+        c.move_next();
+        c.move_next();
+        let removed = c.remove_current().unwrap();
+        @(fmt::println) { "removed {}, now at {}", removed, c.current().unwrap() };
+    }
+    show(&mut xs);
+}

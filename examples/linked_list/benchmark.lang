@@ -1,0 +1,39 @@
+import ./list;
+import /fmt as fmt;
+import /time as time;
+import /unwrap;
+
+fn exercise(n: i64, start: time::Instant) -> (u64, u64) {
+    let @xs = list::<i64>();
+    for (i in 0..n) { xs.push_back(i); }
+    let appended = time::elapsed_ns(start);
+    {
+        let @c = xs.cursor();
+        for (i in 0..n) {
+            c.move_next();
+            #item assert c.current().unwrap() == i;
+        }
+    }
+    let visited = time::elapsed_ns(start);
+    for (i in 0..n) {
+        let value = xs.pop_back().unwrap();
+        #tail assert value == n - i - 1;
+    }
+    #empty assert xs.len() == 0;
+    (appended, visited)
+}
+
+fn main() -> void {
+    let _ = exercise(50, time::now());
+    @(fmt::println) { "nodes trial elapsed_ns append_ns visit_ns remove_ns" };
+    for (n in [400, 800, 1600, 10000, 100000]) {
+        for (trial in 0..9) {
+            let start = time::now();
+            let (appended, visited) = exercise(n, start);
+            let elapsed = time::elapsed_ns(start);
+            @(fmt::println) {
+                "{} {} {} {} {} {}", n, trial, elapsed, appended, visited - appended, elapsed - visited
+            };
+        }
+    }
+}

@@ -250,6 +250,29 @@ source uses the named entry's settings. An unlisted source has checking
 disabled. If several entries use the same source, select one with
 `--entry` instead of passing the source path.
 
+### Native assertion code
+
+With `-g`, the native backend emits ordinary runtime checks for assertions
+and preconditions, including those proved by Lean. It emits no assumptions
+from proofs. The entry's proof requirements still apply.
+
+Without `-g`, the native backend emits
+[`llvm.assume`](https://llvm.org/docs/LangRef.html#llvm-assume-intrinsic)
+in place of the failure branch for two kinds of proved conditions.
+
+- An assertion with a successful `holds` proof from this executable's entry.
+- A precondition verified for every call in this executable.
+
+The condition keeps its side effects and short-circuit behavior. A
+`reach` goal or an independent proof alone leaves the runtime check in
+place. Both interpreters retain all checks. At `-O2`, LLVM can still
+remove checks it proves redundant, even with `-g`. Use `build -O0 --emit-llvm`
+to inspect the checks before optimization.
+
+The native program must satisfy the [trusted FFI specifications](lean-ffi.md)
+used in these proofs. If execution reaches a false LLVM assumption, the
+behavior is undefined.
+
 ## Proof templates
 
 The `proof` commands generate two kinds of files beside the source.
@@ -416,7 +439,7 @@ arguments. Compiler options and source paths must be valid UTF-8.
 | `-o PATH` | Set the output path. A file build removes the source extension. A project build defaults to `build/<entry>` under the package root. |
 | `--target TRIPLE` | Override `SOME_LANG_TARGET`. The default target is the host. All linked libraries must support the target. |
 | `-O0`, `-O2` | Select the optimization level. The default is `-O0`. |
-| `-g` | Emit function and line information. Linux embeds DWARF. macOS uses `dsymutil` to write a `.dSYM` bundle. |
+| `-g` | Emit function and line information. Keep [runtime checks for proved conditions](#native-assertion-code). Linux embeds DWARF. macOS uses `dsymutil` to write a `.dSYM` bundle. |
 | `--emit-llvm` | Write LLVM IR before the backend prepares task stacks. Omit this flag to build a runnable executable. |
 
 ## Environment variables

@@ -145,7 +145,7 @@ impl<'m, 'a> Function<'m, 'a> {
     }
 
     fn drop_value(&mut self, value: Storage) -> Result<()> {
-        self.module.drop_at(value.addr, value.ty)?;
+        self.module.drop_at(self.func, value.addr, value.ty)?;
         self.mark(value, false);
         Ok(())
     }

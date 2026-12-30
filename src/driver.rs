@@ -30,7 +30,8 @@ use crate::diagnostic::{
 use crate::dump::DumpMode;
 pub use crate::dump::{dump_analysis, dump_analysis_named, dump_program, dump_schema, DumpError};
 use crate::ids::{
-    BodyId, CallSiteId, ContextId, DefId, FileId, IntrinsicId, ProgramPoint, Span, TypeId,
+    BodyId, CallSiteId, ContextId, DefId, FileId, IntrinsicId, ProgramPoint, ProofSiteId, Span,
+    TypeId,
 };
 use crate::mir::finalize::{DiagnosticOrigin, FinalizeOutput, RecoveryReport, VerificationStatus};
 use crate::mir::{
@@ -323,11 +324,16 @@ pub struct AnalysisReport {
 #[derive(Debug)]
 pub struct CheckedProgram(CheckedData);
 
+/// A proof site number is local to its MIR body.
+pub type AssertionSites = BTreeSet<(BodyId, ProofSiteId)>;
+
 /// Read-only access to the exact inputs and results of a completed check.
 #[derive(Debug)]
 pub struct CheckedData {
     pub program: CompiledProgram,
     pub report: AnalysisReport,
+    /// Conditions proved true at every visit from this executable's entry.
+    pub proved_assertions: AssertionSites,
 }
 
 impl std::ops::Deref for CheckedProgram {
@@ -1472,8 +1478,12 @@ fn check_root(
     execution: Root,
 ) -> Result<CheckedProgram, Vec<Diagnostic>> {
     let report = check_in_place(&mut program, limits, execution)?;
-    crate::lean::verify(&mut program, &report)?;
-    Ok(CheckedProgram(CheckedData { program, report }))
+    let proved_assertions = crate::lean::verify(&mut program, &report)?;
+    Ok(CheckedProgram(CheckedData {
+        program,
+        report,
+        proved_assertions,
+    }))
 }
 
 /// Keep the typed program available even when ownership checking fails.

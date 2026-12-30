@@ -9,6 +9,7 @@ use crate::ids::TypeId;
 use crate::types::{
     BuiltinType, FloatType, IntTypeExt, InternalType, TypeDefKind, TypeKind, TypeSubstitution,
 };
+use llvm_sys::LLVMIntPredicate::LLVMIntEQ;
 use std::rc::Rc;
 
 // Keep the discriminants synchronized with sl_kind in rt.h.
@@ -62,6 +63,9 @@ pub(super) struct Layout {
     pub count: u32,
     pub hook: Option<Value>,
     pub managed: bool,
+    pub independent: bool,
+    // A wrapper without a hook can delegate cleanup to its only managed field.
+    sole_drop: Option<Field>,
     // A reference still participates in dependency ordering even when
     // the program needs no dynamic loan accounting.
     trivial: bool,
@@ -78,6 +82,8 @@ impl Layout {
             count: 0,
             hook: None,
             managed,
+            independent: false,
+            sole_drop: None,
             trivial: !managed && !matches!(kind, Kind::Ref | Kind::Slice),
             leaves: 1,
         }
@@ -113,7 +119,7 @@ impl Module<'_> {
         if let Some(found) = self.layouts.get(&ty) {
             return Ok(found.clone());
         }
-        let layout = match self.types.resolve(ty).clone() {
+        let mut layout = match self.types.resolve(ty).clone() {
             TypeKind::Integer(t) => Layout::scalar((t.width() / 8).into()),
             TypeKind::Float(FloatType::F32) => Layout::scalar(4),
             TypeKind::Float(FloatType::F64) => Layout::scalar(8),
@@ -254,6 +260,11 @@ impl Module<'_> {
                 return Err(format!("unresolved native type parameter {id}"))
             }
         };
+        layout.independent = crate::types::markers::independent_cleanup(
+            &self.checked.program.definitions,
+            &self.types,
+            ty,
+        );
         let layout = Rc::new(layout);
         self.layouts.insert(ty, layout.clone());
         Ok(layout)
@@ -293,7 +304,6 @@ impl Module<'_> {
         let mut first_leaf = 0u64;
         for ty in fields {
             let child = self.layout(ty)?;
-            layout.managed |= child.managed;
             layout.trivial &= child.trivial;
             layout.align = layout.align.max(child.align);
             offset = align(offset, child.align)?;
@@ -302,13 +312,18 @@ impl Module<'_> {
             } else {
                 0
             };
-            layout.fields.push(Field {
+            let field = Field {
                 ty,
                 offset,
                 tag,
                 flag,
                 first_leaf,
-            });
+            };
+            if child.managed {
+                layout.sole_drop = (!layout.managed).then_some(field);
+                layout.managed = true;
+            }
+            layout.fields.push(field);
             first_leaf = first_leaf
                 .checked_add(child.leaves)
                 .ok_or("record flag overflow")?;
@@ -349,6 +364,7 @@ impl Module<'_> {
             ir.i64(layout.size),
             ir.byte(layout.kind as u8),
             ir.byte(u8::from(layout.trivial)),
+            ir.byte(u8::from(layout.independent)),
             ir.i32(count as usize),
             table,
             layout.hook.unwrap_or_else(|| ir.null()),
@@ -379,12 +395,36 @@ impl Module<'_> {
         Ok(slot)
     }
 
-    pub(super) fn drop_at(&mut self, addr: Value, ty: TypeId) -> Result<()> {
+    pub(super) fn drop_at(&mut self, function: Value, addr: Value, ty: TypeId) -> Result<()> {
         let layout = self.layout(ty)?;
         if !layout.managed {
             return Ok(());
         }
-        if layout.kind == Kind::Array && !self.layout(layout.fields[0].ty)?.managed {
+        // Expose the vacancy checks of wrapped handles to LLVM. Variant
+        // payloads overlap, so only the active variant can own the field.
+        if let Some(field) = layout.sole_drop {
+            let child = self.ir.offset(addr, field.offset);
+            if field.tag == 0 {
+                self.drop_at(function, child, field.ty)?;
+            } else {
+                let tag = self.ir.load(Abi::I32, addr);
+                let active = self.ir.cmp(LLVMIntEQ, tag, self.ir.i32(field.tag as usize));
+                let drop = self.ir.block(function, "payload.drop");
+                let done = self.ir.block(function, "payload.done");
+                self.ir.branch(active, drop, done);
+                self.ir.position(drop);
+                self.drop_at(function, child, field.ty)?;
+                self.ir.br(done);
+                self.ir.position(done);
+            }
+            self.ir.zero(addr, layout.size);
+        } else if layout.kind == Kind::Record && layout.independent && layout.leaves <= 4 {
+            // Bound code growth when expanding small products in field order.
+            for field in &layout.fields {
+                self.drop_at(function, self.ir.offset(addr, field.offset), field.ty)?;
+            }
+            self.ir.zero(addr, layout.size);
+        } else if layout.kind == Kind::Array && !self.layout(layout.fields[0].ty)?.managed {
             // No element needs cleanup. Exposing the detached data pointer
             // lets LLVM eliminate vacant releases and promote the header.
             let ir = &mut self.ir;

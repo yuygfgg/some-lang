@@ -1,0 +1,155 @@
+import /mem;
+import /unwrap;
+
+// A live link owns a handle to a filled slot. Only the sentinel has no value.
+struct Link<T> { slot: Shared<Option<Node<T>>>; }
+struct Node<T> { prev: Link<T>; value: Option<T>; next: Link<T>; }
+
+impl<T> clone(link: &Link<T>) -> Link<T> {
+    Link { slot: (*link).slot.clone() }
+}
+
+// Only the cursor or the generator can access the nodes.
+fn claim<T>(link: &Link<T>) -> Claim<Option<Node<T>>> = .claim {
+    try_claim(&(*link).slot).unwrap()
+}
+
+fn node<T>(claim: &mut Claim<Option<Node<T>>>) -> &mut Node<T> = .node {
+    match (claim_mut(move claim)) {
+        Option::Some(n) => move n,
+        Option::None => abort(),
+    }
+}
+
+fn prev<T>(at: &Link<T>) -> Link<T> = .prev {
+    let @claim = at.claim();
+    let prev = (*claim.node()).prev.clone();
+    publish(move claim);
+    move prev
+}
+
+fn following<T>(at: &Link<T>) -> Link<T> = .following {
+    let @claim = at.claim();
+    let next = (*claim.node()).next.clone();
+    publish(move claim);
+    move next
+}
+
+fn detach<T>(link: &Link<T>) -> Node<T> = .detach {
+    let @claim = link.claim();
+    let node = claim_mut(&mut claim).take().unwrap();
+    publish(move claim);
+    move node
+}
+
+fn set_next<T>(left: &Link<T>, right: Link<T>) -> void = .set_next {
+    let @claim = left.claim();
+    (*claim.node()).next = move right;
+    publish(move claim);
+}
+
+fn set_prev<T>(right: &Link<T>, left: Link<T>) -> void = .set_prev {
+    let @claim = right.claim();
+    (*claim.node()).prev = move left;
+    publish(move claim);
+}
+
+export struct List<T> {
+    private root: Link<T>;
+    private count: usize;
+}
+
+export fn list<T>() -> List<T> {
+    let root = Link { slot: shared::<Option<Node<T>>>(Option::None) };
+    let @claim = root.claim();
+    let end = Node { prev: root.clone(), value: Option::None, next: root.clone() };
+    *claim_mut(&mut claim) = Option::Some(move end);
+    publish(move claim);
+    List { root: move root, count: 0 }
+}
+
+export fn list_len<T>(xs: &List<T>) -> usize = .len { (*xs).count }
+
+// Break all ownership cycles, including the empty sentinel's self-links.
+drop<T>(xs: &mut List<T>) {
+    let @node = (*xs).root.detach();
+    for (i in 0..(*xs).count) { node = node.next.detach(); }
+}
+
+export struct Cursor<T> {
+    private list: &mut List<T>;
+    private at: Link<T>;
+}
+
+// The cursor starts at the sentinel between the last and first elements.
+export fn cursor<T>(xs: &mut List<T>) -> Cursor<T> = .cursor {
+    let root = (*xs).root.clone();
+    Cursor { list: move xs, at: move root }
+}
+
+export fn move_next<T>(c: &mut Cursor<T>) -> void = .move_next {
+    (*c).at = (*c).at.following();
+}
+
+export fn move_prev<T>(c: &mut Cursor<T>) -> void = .move_prev {
+    (*c).at = (*c).at.prev();
+}
+
+export fn current<T: Copy>(c: &mut Cursor<T>) -> Option<T> = .current {
+    let @claim = (*c).at.claim();
+    let value = (*claim.node()).value;
+    publish(move claim);
+    value
+}
+
+export fn insert_before<T>(c: &mut Cursor<T>, value: T) -> void = .insert_before {
+    let right = &(*c).at;
+    let @claim = right.claim();
+    let prev = &mut (*claim.node()).prev;
+    let node = Node { prev: (*prev).clone(), value: Option::Some(move value), next: right.clone() };
+    let link = Link { slot: shared(Option::Some(move node)) };
+    let left = replace(move prev, link.clone());
+    // In an empty list, both neighbors are the sentinel.
+    publish(move claim);
+    left.set_next(move link);
+    (*(*c).list).count += 1;
+}
+
+// Leave the cursor on the successor. Removing the sentinel has no effect.
+export fn remove_current<T>(c: &mut Cursor<T>) -> Option<T> = .remove_current {
+    let @claim = (*c).at.claim();
+    match (&(*claim.node()).value) {
+        Option::None => { publish(move claim); return Option::None; },
+        Option::Some(_) => {},
+    }
+    let node = claim_mut(&mut claim).take().unwrap();
+    publish(move claim);
+    node.prev.set_next(node.next.clone());
+    node.next.set_prev(move node.prev);
+    (*c).at = move node.next;
+    (*(*c).list).count -= 1;
+    move node.value
+}
+
+// The generator can stop at a yield. Publish even on early exit.
+struct Guard<T> { held: Option<Claim<Option<Node<T>>>>; }
+
+drop<T>(guard: &mut Guard<T>) {
+    publish((*guard).held.take().unwrap());
+}
+
+export gen iter_mut<T>(xs: &mut List<T>) -> &mut T = .iter_mut {
+    let @at = (*xs).root.following();
+    for (i in 0..(*xs).count) {
+        let @guard = Guard { held: Option::Some(at.claim()) };
+        let node = match (&mut guard.held) {
+            Option::Some(claim) => node(move claim),
+            Option::None => abort(),
+        };
+        at = (*node).next.clone();
+        match (&mut (*node).value) {
+            Option::Some(item) => { yield move item; },
+            Option::None => abort(),
+        }
+    }
+}

@@ -1,3 +1,4 @@
+import /mem;
 import /unwrap;
 
 struct Token { drops: &Atomic<i64>; }
@@ -109,6 +110,47 @@ fn publication() -> void {
     publish(move reader);
 }
 
+struct Reader { data: &i64; }
+
+drop(r: &mut Reader) {
+    if (*(*r).data != 9) { abort(); }
+}
+
+struct Guard { held: Option<Claim<Option<i64>>>; }
+
+drop(g: &mut Guard) {
+    publish((*g).held.take().unwrap());
+}
+
+gen lend(handle: &mut Shared<Option<i64>>) -> &mut i64 {
+    let @guard = Guard { held: try_claim(&*handle) };
+    let slot = match (&mut guard.held) {
+        Option::Some(owner) => claim_mut(move owner),
+        Option::None => abort(),
+    };
+    match (move slot) {
+        Option::Some(item) => { yield move item; },
+        Option::None => abort(),
+    }
+}
+
+fn shared_cleanup() -> void {
+    // Both handles and the array they borrow leave the same scope.
+    {
+        let owner = [9];
+        let head = shared(Reader { data: &owner[0] });
+        let other = retain(&head);
+    }
+    let @handle = shared(Option::Some(7));
+    {
+        let @items = lend(&mut handle);
+        for (item in &mut items) { *item += 1; break; }
+    }
+    let @claim = try_claim(&handle).unwrap();
+    if ((*claim_mut(&mut claim)).unwrap() != 8) { abort(); }
+    publish(move claim);
+}
+
 gen cells(v: &mut RowView<i64>) -> &mut i64 {
     let h = row_count(&*v);
     let w = column_count(&*v);
@@ -218,6 +260,7 @@ fn yielded_view() -> void {
 
 fn main() -> void {
     final_owner();
+    shared_cleanup();
     shared_frame();
     yielded_view();
     generators();

@@ -10,8 +10,8 @@ mod signature;
 use super::debug::DebugInfo;
 use crate::analysis::specialization::{summary_from_type, TypeSummary};
 use crate::analysis::{ContextData, PreparedBodyShape};
-use crate::driver::CheckedProgram;
-use crate::ids::{BodyId, GenericParamId, LocalId, ProgramPoint, TypeDefId, TypeId};
+use crate::driver::{AssertionSites, CheckedProgram};
+use crate::ids::{BodyId, GenericParamId, LocalId, ProgramPoint, ProofSiteId, TypeDefId, TypeId};
 use crate::mir::{BodyKind, CallTarget, TerminatorKind, TypedBody};
 use crate::types::prelude::IntrinsicKind;
 use crate::types::TypeInterner;
@@ -35,6 +35,7 @@ struct PendingFunction {
 
 struct Module<'a> {
     checked: &'a CheckedProgram,
+    assumptions: &'a AssertionSites,
     ir: Ir,
     debug: &'a mut DebugInfo,
     types: TypeInterner,
@@ -51,6 +52,7 @@ struct Module<'a> {
     unverified_callbacks: BTreeMap<BodyId, String>,
     scalars: BTreeMap<BodyId, Option<Value>>,
     track_loans: bool,
+    poll_workers: bool,
     task_calls: crate::driver::TaskCalls,
 }
 
@@ -58,6 +60,7 @@ pub(super) fn emit(
     checked: &CheckedProgram,
     raw: LLVMModuleRef,
     debug: &mut DebugInfo,
+    assumptions: &AssertionSites,
 ) -> Result<()> {
     let program = &checked.program;
     let foreign: BTreeSet<_> = program.foreign_functions().map(|(id, _, _)| id).collect();
@@ -131,18 +134,31 @@ pub(super) fn emit(
             unverified_callbacks.insert(body, error);
         }
     }
-    // Only consuming slice recombination can observe the loan graph.
-    let track_loans = bodies.values().any(|body| {
-        body.iter_blocks().any(|(_, block)| {
-            matches!(block.terminator.kind, TerminatorKind::Call {
-                target: CallTarget::Intrinsic(id), ..
-            } if program.definitions.intrinsic(id).is_some_and(|i|
-                i.intrinsic_kind == IntrinsicKind::RecombineSlices))
-        })
-    });
+    let mut track_loans = false;
+    let mut poll_workers = false;
+    for body in bodies.values() {
+        for (_, block) in body.iter_blocks() {
+            let TerminatorKind::Call { target, .. } = &block.terminator.kind else {
+                continue;
+            };
+            match target {
+                // Only consuming slice recombination observes the loan graph.
+                CallTarget::Intrinsic(id) => {
+                    track_loans |= program
+                        .definitions
+                        .intrinsic(*id)
+                        .is_some_and(|i| i.intrinsic_kind == IntrinsicKind::RecombineSlices);
+                }
+                // The root has a dedicated thread and no scheduling budget.
+                CallTarget::Spawn | CallTarget::SpawnIn => poll_workers = true,
+                _ => {}
+            }
+        }
+    }
 
     let mut module = Module {
         checked,
+        assumptions,
         debug,
         ir: Ir::new(raw),
         types: program.types.clone(),
@@ -159,6 +175,7 @@ pub(super) fn emit(
         unverified_callbacks,
         scalars,
         track_loans,
+        poll_workers,
         task_calls: checked.task_calls(),
     };
     let main = program.entry_main().ok_or("missing main")?;
@@ -340,7 +357,19 @@ impl<'a> Module<'a> {
         self.ir.unreachable();
     }
 
-    fn proof_assert(&mut self, function: Value, condition: Value, span: crate::ids::Span) {
+    fn proof_assert(
+        &mut self,
+        function: Value,
+        body: BodyId,
+        site: ProofSiteId,
+        condition: Value,
+        span: crate::ids::Span,
+    ) {
+        // The MIR has already evaluated the condition, including its effects.
+        if self.assumptions.contains(&(body, site)) {
+            self.ir.call("llvm.assume", Void, &[condition]);
+            return;
+        }
         let pass = self.ir.block(function, "proof.pass");
         let fail = self.ir.block(function, "proof.fail");
         self.ir.branch(condition, pass, fail);

@@ -54,38 +54,49 @@ impl Entry {
                 (Return::Indirect, Abi::Void)
             }
         };
-        // Keep typed calls to simple leaf operations visible to LLVM.
-        // In particular, byte append can receive a constant slice length.
-        let direct = body
-            .iter_blocks()
-            .all(|(_, block)| match block.terminator.kind {
-                TerminatorKind::Call {
-                    target: CallTarget::Direct(id),
-                    ..
-                } => module.scalars.contains_key(&id),
-                TerminatorKind::Call {
-                    target: CallTarget::Intrinsic(id),
-                    ..
-                } => module
-                    .checked
-                    .program
-                    .definitions
-                    .intrinsic(id)
-                    .is_some_and(|i| {
-                        matches!(
-                            i.intrinsic_kind,
-                            IntrinsicKind::Len
-                                | IntrinsicKind::BitCast
-                                | IntrinsicKind::AppendBytes
-                        )
-                    }),
-                TerminatorKind::Call { .. } => false,
-                _ => true,
-            });
+        // LLVM can inline typed helpers before we add the stack gates.
+        // Keep erased callbacks and their environments behind the runtime gate.
+        let mut direct = body.iter_locals().all(|(_, local)| {
+            !matches!(
+                module.types.resolve(local.ty),
+                TypeKind::Function(_) | TypeKind::Closure { .. }
+            )
+        });
+        let mut leaf = true;
+        for (_, block) in body.iter_blocks() {
+            let TerminatorKind::Call { target, .. } = &block.terminator.kind else {
+                continue;
+            };
+            match target {
+                CallTarget::Direct(id) if !module.foreign.contains(id) => {
+                    leaf &= module.scalars.contains_key(id);
+                }
+                CallTarget::Intrinsic(id) => {
+                    leaf &= module
+                        .checked
+                        .program
+                        .definitions
+                        .intrinsic(*id)
+                        .is_some_and(|i| {
+                            matches!(
+                                i.intrinsic_kind,
+                                IntrinsicKind::Len
+                                    | IntrinsicKind::BitCast
+                                    | IntrinsicKind::AppendBytes
+                            )
+                        });
+                }
+                _ => {
+                    direct = false;
+                    break;
+                }
+            }
+        }
         let scalar = |ty| Scalar::of(module.types.resolve(ty)).is_some();
         // A numeric leaf cannot observe the backing identity of a view.
         // It only needs the pointer and length.
         let thin = direct
+            && leaf
             && !matches!(result, Return::Indirect)
             && body
                 .iter_locals()

@@ -34,6 +34,14 @@ fn every_backend_requires_a_proof_even_if_run_checks_are_off() {
             "main.lang",
         ],
         &["build", "--emit-llvm", "-o", "rejected.ll", "main.lang"],
+        &[
+            "build",
+            "-g",
+            "--emit-llvm",
+            "-o",
+            "rejected.ll",
+            "main.lang",
+        ],
     ] {
         reject(
             cli(dir, args),
@@ -184,10 +192,14 @@ fn verified_assertions_preserve_side_effects_and_short_circuiting() {
     }
     #[cfg(feature = "native")]
     {
-        accept(cli(dir, &["build", "--emit-llvm", "main.lang"]));
-        assert!(dir.join("main.ll").is_file());
-        accept(cli(dir, &["build", "main.lang"]));
-        accept(Command::new(dir.join("main")).output().unwrap());
+        accept(cli(dir, &["build", "--emit-llvm", "-O0", "main.lang"]));
+        let ir = fs::read_to_string(dir.join("main.ll")).unwrap();
+        assert_eq!(ir.matches("call void @llvm.assume(i1 ").count(), 2);
+        assert!(!ir.contains("proof.fail"));
+        for opt in ["-O0", "-O2"] {
+            accept(cli(dir, &["build", opt, "main.lang"]));
+            accept(Command::new(dir.join("main")).output().unwrap());
+        }
     }
 
     // Changing the assertion must invalidate the existing proof.
@@ -410,6 +422,13 @@ fn interface_implementations_and_specialized_bodies_have_distinct_obligations() 
     );
     fs::write(dir.join("main.lean"), proof).unwrap();
     accept(cli(dir, &["check", "main.lang"]));
+    #[cfg(feature = "native")]
+    {
+        accept(cli(dir, &["build", "--emit-llvm", "-O0", "main.lang"]));
+        let ir = fs::read_to_string(dir.join("main.ll")).unwrap();
+        assert_eq!(ir.matches("call void @llvm.assume(i1 ").count(), 4);
+        assert!(!ir.contains("proof.fail"));
+    }
 }
 
 #[test]

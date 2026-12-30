@@ -133,6 +133,58 @@ fn guard_releases_a_claim_on_error_and_cannot_drop_while_borrowed() {
 }
 
 #[test]
+fn early_exit_releases_a_payload_reborrow_before_publishing_the_guard() {
+    let source = guard_program(
+        r#"
+        gen lend<T>(handle: &mut Shared<Option<T>>) -> &mut T {
+            let @g = Guard { held: try_claim(&*handle) };
+            match (g.value()) {
+                Option::Some(item) => { yield move item; },
+                Option::None => abort(),
+            }
+        }
+        fn main() -> void {
+            let @handle = shared(Option::Some(7));
+            {
+                let @items = lend(&mut handle);
+                for (item in &mut items) { *item += 1; break; }
+            }
+            let @claim = try_claim(&handle).unwrap();
+            out::write_i64((*claim_mut(&mut claim)).unwrap());
+            publish(move claim);
+        }
+        "#,
+    );
+    returns(&source, b"8");
+    let escape = source.replace(
+        "for (item in &mut items) { *item += 1; break; }",
+        "let item = items.next().unwrap(); drop items; *item += 1;",
+    );
+    rejects(&escape, CapabilityCode::ConflictingBorrow);
+}
+
+#[test]
+fn dropping_a_frame_cannot_skip_an_explicit_publish_after_yield() {
+    rejects(
+        r#"
+        import /unwrap;
+        gen pending(h: &Shared<i64>) -> i64 {
+            let claim = try_claim(h).unwrap();
+            yield 1;
+            publish(move claim);
+        }
+        fn main() -> void {
+            let handle = shared(1);
+            let @items = pending(&handle);
+            let _ = items.next();
+            drop items;
+        }
+        "#,
+        CapabilityCode::InvalidClaim,
+    );
+}
+
+#[test]
 fn a_scoped_loan_ends_before_the_guard_releases_its_claim() {
     let source = guard_program(
         r#"

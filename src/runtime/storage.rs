@@ -590,11 +590,33 @@ impl Storage {
         result
     }
 
-    /// The owned footprint used by cleanup. Unlike a borrow footprint this
-    /// descends into Box payload allocations and array backing elements.
+    /// Owned storage includes boxes and array elements. A shared handle
+    /// does not grant access to its payload.
     pub fn owned_footprint(&self, cell: CellId) -> BTreeSet<CellId> {
+        self.owned_cells([cell], |_| false)
+    }
+
+    /// A group releases its payload only when the region contains every
+    /// handle. A surviving handle or a live claim keeps its loans alive.
+    pub(super) fn cleanup_cells(
+        &self,
+        roots: impl IntoIterator<Item = CellId>,
+    ) -> BTreeSet<CellId> {
+        let mut owners = BTreeMap::<CellId, usize>::new();
+        self.owned_cells(roots, |group| {
+            let count = owners.entry(group.storage.payload).or_default();
+            *count += 1;
+            *count == Arc::strong_count(group)
+        })
+    }
+
+    fn owned_cells(
+        &self,
+        roots: impl IntoIterator<Item = CellId>,
+        mut include_shared: impl FnMut(&Arc<super::sync::SharedGroup>) -> bool,
+    ) -> BTreeSet<CellId> {
         let mut result = BTreeSet::new();
-        let mut stack = vec![cell];
+        let mut stack: Vec<_> = roots.into_iter().collect();
         while let Some(current) = stack.pop() {
             if !result.insert(current) {
                 continue;
@@ -608,6 +630,9 @@ impl Storage {
                 }
                 RuntimeValue::Closure { fields, .. } => {
                     stack.extend(fields.iter().copied());
+                }
+                RuntimeValue::Shared(group) if include_shared(group) => {
+                    stack.push(group.storage.payload);
                 }
                 RuntimeValue::Box(handle) => stack.push(handle.payload),
                 RuntimeValue::Array(handle) => {
@@ -778,51 +803,19 @@ impl Storage {
         observed
     }
 
-    /// Collect the reference occurrences stored in a cell tree, including Box
-    /// payloads. The result is used to end loans held inside a cleanup target.
+    /// Collect reference holders in owned storage without crossing shared handles.
     pub fn reference_holders(&self, cell: CellId) -> BTreeSet<super::value::ValueOccurrenceId> {
-        let mut holders = BTreeSet::new();
-        let mut visited = BTreeSet::new();
-        let mut stack = vec![cell];
-        while let Some(current) = stack.pop() {
-            if !visited.insert(current) {
-                continue;
-            }
-            let Ok(value) = self.value(current) else {
-                continue;
-            };
-            match value {
-                RuntimeValue::Reference(reference) => {
-                    holders.insert(reference.holder);
-                }
-                RuntimeValue::Aggregate(aggregate) => {
-                    stack.extend(aggregate.components.iter().copied());
-                }
-                RuntimeValue::Closure { fields, .. } => {
-                    stack.extend(fields.iter().copied());
-                }
-                RuntimeValue::Box(handle) => stack.push(handle.payload),
-                RuntimeValue::Array(handle) => {
-                    stack.extend(handle.elements.iter().copied());
-                }
-                RuntimeValue::Matrix(matrix) => {
-                    stack.extend(matrix.elements.iter().copied());
-                }
-                RuntimeValue::RowView(view) => {
-                    for dependency in &view.dependencies {
-                        // A dependency shared by views outside the cleanup
-                        // region must keep its loan alive. The region-aware
-                        // helper below admits shared dependencies only when
-                        // every owner is part of the same cleanup region.
-                        if std::sync::Arc::strong_count(dependency) == 1 {
-                            holders.insert(dependency.holder);
-                        }
-                    }
-                }
-                RuntimeValue::GeneratorFrame { locals, .. } => {
-                    stack.extend(locals.iter().copied());
-                }
-                _ => {}
+        self.region_reference_holders(&self.owned_footprint(cell))
+    }
+
+    pub(super) fn region_reference_holders(
+        &self,
+        cells: &BTreeSet<CellId>,
+    ) -> BTreeSet<super::value::ValueOccurrenceId> {
+        let mut holders = self.region_row_view_dependency_holders(cells);
+        for &cell in cells {
+            if let Ok(RuntimeValue::Reference(reference)) = self.value(cell) {
+                holders.insert(reference.holder);
             }
         }
         holders
@@ -884,7 +877,37 @@ impl Default for Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::sync::SharedGroup;
     use crate::runtime::value::{ArrayHandle, BoxHandle};
+
+    #[test]
+    fn shared_cleanup_requires_every_handle_and_no_surviving_claim() {
+        let mut storage = Storage::new();
+        let ty = TypeId::from_u32(0);
+        let allocation = storage
+            .allocate_allocation(AllocationKind::SharedPayload, None)
+            .unwrap();
+        let payload = storage.allocate_cell(allocation, ty, true).unwrap();
+        let group = Arc::new(SharedGroup::new(BoxHandle {
+            allocation,
+            payload,
+            payload_ty: ty,
+        }));
+        let a = storage.allocate_root(ty).unwrap();
+        let b = storage.allocate_root(ty).unwrap();
+        for cell in [a, b] {
+            storage.mark_live(cell).unwrap();
+            storage
+                .put(cell, RuntimeValue::Shared(Arc::clone(&group)))
+                .unwrap();
+        }
+        assert!(group.try_claim());
+        assert!(!storage.cleanup_cells([a, b]).contains(&payload));
+        assert!(group.publish());
+        drop(group);
+        assert!(!storage.cleanup_cells([a, a]).contains(&payload));
+        assert!(storage.cleanup_cells([a, b]).contains(&payload));
+    }
 
     #[test]
     fn releasing_storage_frees_only_the_retained_cell_budget() {

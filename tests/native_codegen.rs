@@ -39,6 +39,114 @@ fn llvm(checked: &CheckedProgram, optimize: bool) -> String {
     ir
 }
 
+fn main_body<'a>(checked: &CheckedProgram, ir: &'a str) -> &'a str {
+    let id = checked.program.body_of[&checked.program.entry_value("main").unwrap().def_id];
+    let name = format!("@sl_body_{}_", id.index());
+    let main = ir
+        .split("\ndefine ")
+        .find(|f| f.lines().next().unwrap().contains(&name))
+        .unwrap();
+    main.split_once("\n}").unwrap().0
+}
+
+#[test]
+fn recursive_shared_links_without_loans_or_hooks_drop_in_place() {
+    let checked = check(
+        r#"
+        import /unwrap;
+        struct Node<T> { next: Option<Shared<Node<T>>>; value: T; }
+        fn main() -> void {
+            {
+                let head = shared(Node { next: Option::None, value: 1 });
+                let other = retain(&head);
+                let @claim = try_claim(&head).unwrap();
+                match (try_claim(&other)) {
+                    Option::Some(c) => { publish(move c); abort(); },
+                    Option::None => {},
+                }
+                (*claim_mut(&mut claim)).value = 2;
+                publish(move claim);
+                let @last = try_claim(&other).unwrap();
+                if ((*claim_mut(&mut last)).value != 2) { abort(); }
+                publish(move last);
+            }
+        }
+        "#,
+        b"",
+    );
+    let ir = llvm(&checked, false);
+    let body = main_body(&checked, &ir);
+    assert!(!body.contains("@rt_cleanup("), "{body}");
+    assert!(!body.contains("@sl_poll("), "{body}");
+}
+
+#[test]
+fn recursive_shared_links_keep_cleanup_dependencies_of_their_payload() {
+    let checked = check(
+        r#"
+        import /fmt/raw as out;
+        struct Reader { data: &i64; }
+        drop(r: &mut Reader) { out::write_i64(*(*r).data); }
+        struct Node<T> { next: Option<Shared<Node<T>>>; value: T; }
+        fn main() -> void {
+            {
+                let owner = [9];
+                let head = shared(Node { next: Option::None, value: Reader { data: &owner[0] } });
+            }
+        }
+        "#,
+        b"9",
+    );
+    let ir = llvm(&checked, false);
+    let body = main_body(&checked, &ir);
+    assert!(body.contains("@rt_cleanup("), "{body}");
+}
+
+#[test]
+fn shared_enum_cleanup_keeps_variant_fields_and_user_destructors() {
+    check(
+        r#"
+        import /fmt/raw as out;
+        struct Token { id: i64; }
+        drop(t: &mut Token) { out::write_i64((*t).id); }
+        enum Slot { Empty, Filled(Token) }
+        drop(slot: &mut Slot) { out::write_bytes("D"); }
+        fn main() -> void {
+            let empty = shared(Slot::Empty);
+            drop empty;
+            let filled = shared(Slot::Filled(Token { id: 7 }));
+            drop filled;
+            let owned = shared(Option::Some(Token { id: 8 }));
+            drop owned;
+        }
+        "#,
+        b"DD78",
+    );
+}
+
+#[test]
+fn only_the_active_variant_can_release_the_last_handle() {
+    check(
+        r#"
+        import /fmt/raw as out;
+        import /unwrap;
+        struct Token { value: i64; }
+        drop(t: &mut Token) { out::write_i64((*t).value); }
+        enum Slot { Handle(Shared<Token>), Number(i64) }
+        fn main() -> void {
+            let handle = shared(Token { value: 7 });
+            let claim = try_claim(&handle).unwrap();
+            let @slot = Slot::Handle(move handle);
+            slot = Slot::Number(42);
+            drop slot;
+            out::write_bytes("|");
+            publish(move claim);
+        }
+        "#,
+        b"|7",
+    );
+}
+
 #[test]
 fn recursive_array_element_layout_is_resolved_at_allocation() {
     check(

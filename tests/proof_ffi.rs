@@ -112,6 +112,34 @@ fn list_reports_assumptions_and_execution_calls_the_shim_once() {
     }
 }
 
+#[cfg(feature = "native")]
+#[test]
+fn debug_builds_check_a_proved_assertion_against_the_actual_foreign_result() {
+    let temp = device(MILLIS);
+    let dir = temp.path();
+    // The proof uses 1000. This shim deliberately disagrees with its shadow.
+    fs::write(
+        dir.join("device.c"),
+        r#"#include <stdint.h>
+        int32_t noise(void) { return 0; }
+        uint64_t interval_ms(uint32_t seconds) { return (uint64_t)seconds * 1001; }"#,
+    )
+    .unwrap();
+    for opt in ["-O0", "-O2"] {
+        accept(cli(dir, &["build", "-g", opt, "--emit-llvm", "main.lang"]));
+        let ir = fs::read_to_string(dir.join("main.ll")).unwrap();
+        assert!(!ir.contains("@llvm.assume("));
+        assert!(ir.contains("proof assertion failed"));
+        accept(cli(
+            dir,
+            &["build", "-g", opt, "main.lang", "--c-shim", "device.c"],
+        ));
+        let out = Command::new(dir.join("main")).output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("proof assertion failed"));
+    }
+}
+
 #[test]
 fn refinements_must_select_one_declaration_with_its_exact_abi() {
     for (preamble, message) in [
