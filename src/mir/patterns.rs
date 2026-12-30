@@ -14,8 +14,7 @@ use crate::ids::{BlockId, FieldId, PlaceId, SourceRef, Span, TypeDefId, VariantI
 use crate::mir::body::{BindingMutability, CleanupReason, OperationKind, TerminatorKind};
 use crate::mir::place::Projection;
 use crate::mir::{BinaryOp, Operand};
-use crate::types::FloatType;
-use crate::types::{ExpectedSource, RefMode, TypeKind, TypeTerm};
+use crate::types::{ExpectedSource, FloatLiteralInfo, FloatType, RefMode, TypeKind, TypeTerm};
 
 use super::lower::{LoweringContext, PlaceRef, Value};
 
@@ -128,7 +127,7 @@ enum Ctor {
     Struct(TypeDefId, usize),
     Tuple(usize),
     Int(String),
-    Float(String),
+    Float(u64),
     String(Vec<u8>),
 }
 
@@ -153,30 +152,19 @@ fn canonical_int_pattern(negative: bool, literal: &crate::frontend::token::IntLi
     }
 }
 
-/// Canonical value key for a floating literal pattern.
+/// Signed zeros compare equal. A nonzero f64 can still round to zero in f32.
 fn canonical_float_pattern(
     negative: bool,
     literal: &crate::frontend::token::FloatLiteral,
-    precision: FloatType,
-) -> String {
-    match literal.value {
-        Some(value) => {
-            let value = if negative { -value } else { value };
-            let value = match precision {
-                FloatType::F32 => f64::from(value as f32),
-                FloatType::F64 => value,
-            };
-            // `0.0` and `-0.0` compare equal, so a later arm spelling the
-            // other zero is unreachable just like a repeated `1.0`.
-            if value == 0.0 {
-                "0".to_owned()
-            } else {
-                format!("{:016x}", value.to_bits())
-            }
-        }
-        None if negative => format!("-{}", literal.spelling),
-        None => literal.spelling.clone(),
+) -> Option<FloatLiteralInfo> {
+    let mut value = literal.signed_value(negative)?;
+    if f32::from_bits(value.f32_bits) == 0.0 {
+        value.f32_bits = 0;
     }
+    if f64::from_bits(value.f64_bits) == 0.0 {
+        value.f64_bits = 0;
+    }
+    Some(value)
 }
 
 /// A match whose scrutinee type was not yet concrete during lowering.
@@ -897,9 +885,11 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 let TypeKind::Float(precision) = self.types.get(ty)? else {
                     return None;
                 };
-                Some(Ctor::Float(canonical_float_pattern(
-                    *negative, literal, *precision,
-                )))
+                let value = canonical_float_pattern(*negative, literal)?;
+                Some(Ctor::Float(match precision {
+                    FloatType::F32 => u64::from(value.f32_bits),
+                    FloatType::F64 => value.f64_bits,
+                }))
             }
             PatternKind::Literal(PatternLiteral::String(literal)) => {
                 Some(Ctor::String(literal.value.clone()))
@@ -1144,9 +1134,10 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             PatternKind::Literal(PatternLiteral::Int { negative, literal }) => {
                 Some(PatternKey::Int(canonical_int_pattern(*negative, literal)))
             }
-            PatternKind::Literal(PatternLiteral::Float { negative, literal }) => Some(
-                PatternKey::Float(canonical_float_pattern(*negative, literal, FloatType::F64)),
-            ),
+            PatternKind::Literal(PatternLiteral::Float { negative, literal }) => {
+                // Until inference selects a width, patterns must agree at both widths.
+                canonical_float_pattern(*negative, literal).map(PatternKey::Float)
+            }
             PatternKind::Literal(PatternLiteral::String(literal)) => {
                 Some(PatternKey::String(literal.value.clone()))
             }
@@ -1199,7 +1190,7 @@ enum PatternKey {
     Tuple(Vec<PatternKey>),
     Bool(bool),
     Int(String),
-    Float(String),
+    Float(FloatLiteralInfo),
     String(Vec<u8>),
 }
 

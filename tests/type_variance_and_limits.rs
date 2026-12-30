@@ -90,6 +90,15 @@ fn decimal_f32_literals_may_round_to_the_maximum_finite_value() {
         "infinite_f32.lang",
         "fn main() -> void { let x: f32 = 3.402824e38; }",
     );
+    // The overflow midpoint is 2^128 - 2^103. Both inputs round to it in f64.
+    accepts(
+        "below_f32_overflow.lang",
+        "fn main() -> void { let x: f32 = 340282356779733661637539395458142568447.0; }",
+    );
+    rejects(
+        "at_f32_overflow.lang",
+        "fn main() -> void { let x: f32 = 340282356779733661637539395458142568448.0; }",
+    );
 }
 
 #[test]

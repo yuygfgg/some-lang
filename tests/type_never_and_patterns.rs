@@ -35,6 +35,26 @@ fn float_match_patterns_compare_at_scrutinee_precision() {
 }
 
 #[test]
+fn distinct_f32_patterns_can_round_to_the_same_f64() {
+    let source = r#"
+        fn main() -> void {
+            let x: f32 = 1.00000011920928955078125;
+            match (x) {
+                1.000000059604644775390625 => abort(),
+                1.000000059604644775390626 => {},
+                _ => abort(),
+            }
+        }
+    "#;
+    run("distinct_f32_patterns.lang", source);
+    assert_type_rejection(
+        "rounded_f64_patterns.lang",
+        &source.replace("f32", "f64"),
+        "unreachable match arm",
+    );
+}
+
+#[test]
 fn never_is_bottom_at_value_sinks() {
     compile(
         "never_sinks.lang",

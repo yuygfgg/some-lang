@@ -232,12 +232,16 @@ fn numbers_decode_and_ranges_stay_integer() {
     let TokenKind::Float(fraction) = &kinds[4] else {
         panic!("expected float");
     };
-    assert_eq!(fraction.value, Some(1.5));
+    let fraction = fraction.value.unwrap();
+    assert_eq!(fraction.f32_bits, 1.5f32.to_bits());
+    assert_eq!(fraction.f64_bits, 1.5f64.to_bits());
 
     let TokenKind::Float(exponent) = &kinds[5] else {
         panic!("expected float");
     };
-    assert_eq!(exponent.value, Some(2000.0));
+    let exponent = exponent.value.unwrap();
+    assert_eq!(exponent.f32_bits, 2000.0f32.to_bits());
+    assert_eq!(exponent.f64_bits, 2000.0f64.to_bits());
 
     assert_eq!(
         kinds[6],

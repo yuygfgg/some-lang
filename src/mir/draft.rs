@@ -19,7 +19,7 @@ use crate::ids::{
 };
 use crate::mir::body::{Body, OperationKind, SignatureTable};
 use crate::mir::ConstantPool;
-use crate::types::infer::{InferenceResult, RequestKey, TypeTerm};
+use crate::types::infer::{FloatLiteralInfo, InferenceResult, RequestKey, TypeTerm};
 
 /// One source-located draft operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,8 +156,8 @@ pub enum UnresolvedOp {
     },
     /// Materialize a floating literal whose expected type is still unresolved.
     FloatLiteral {
-        /// The literal value encoded as `f64` bits.
-        value_bits: u64,
+        /// The signed values for both possible widths.
+        literal: FloatLiteralInfo,
         /// The temporary that receives the literal.
         destination: PlaceId,
         /// The literal's floating type.

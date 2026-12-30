@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use crate::diagnostic::{Diagnostic, DiagnosticCode, ResourceLimitCode, TypeCode};
+pub use crate::frontend::token::FloatLiteralInfo;
 use crate::ids::{
     BodyId, CallableSignatureId, FieldId, GenericParamId, Span, SymbolId, TypeDefId, TypeId,
     TypeVarId, VariantId,
@@ -552,23 +553,6 @@ pub struct IntegerLiteralInfo {
     pub radix: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FloatLiteralInfo {
-    pub bits: u64,
-}
-
-impl FloatLiteralInfo {
-    pub fn from_f64(value: f64) -> Self {
-        Self {
-            bits: value.to_bits(),
-        }
-    }
-
-    pub fn value(self) -> f64 {
-        f64::from_bits(self.bits)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiteralInfo {
     pub int: Option<IntegerLiteralInfo>,
@@ -589,10 +573,10 @@ impl LiteralInfo {
         }
     }
 
-    pub fn float(value: f64, span: Span) -> Self {
+    pub fn float(value: FloatLiteralInfo, span: Span) -> Self {
         Self {
             int: None,
-            float: Some(FloatLiteralInfo::from_f64(value)),
+            float: Some(value),
             span,
         }
     }
@@ -4548,7 +4532,7 @@ impl<'d> TypeInference<'d> {
                         detail: format!("floating literal cannot have type {ty}"),
                     });
                 };
-                check_float_literal(*expected, float.value(), span)
+                check_float_literal(*expected, float, span)
             }
             (Some(_), Some(_)) => Err(InferenceError::LiteralOutOfRange {
                 span,
@@ -4942,9 +4926,14 @@ fn integer_fits(kind: IntType, negative: bool, magnitude: u128) -> bool {
     }
 }
 
-fn check_float_literal(kind: FloatType, value: f64, span: Span) -> Result<(), InferenceError> {
+fn check_float_literal(
+    kind: FloatType,
+    literal: FloatLiteralInfo,
+    span: Span,
+) -> Result<(), InferenceError> {
+    let value = f64::from_bits(literal.f64_bits);
     let (name, finite) = match kind {
-        FloatType::F32 => ("f32", (value as f32).is_finite()),
+        FloatType::F32 => ("f32", f32::from_bits(literal.f32_bits).is_finite()),
         FloatType::F64 => ("f64", value.is_finite()),
     };
     if finite {

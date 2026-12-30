@@ -24,6 +24,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::ids::{IdCounter, IdOverflow, Idx, TypeId};
+use crate::types::{FloatLiteralInfo, FloatType};
 
 pub use crate::ids::{CleanupSetId, ConstantId, FieldId, IntrinsicId, VariantId};
 pub use body::*;
@@ -65,7 +66,7 @@ pub enum Constant {
 impl Constant {
     /// The type of a constant in a finalized program.
     pub fn type_id(&self, types: &crate::types::interner::TypeInterner) -> Option<TypeId> {
-        use crate::types::{FloatType, IntType, RefMode, TypeKind};
+        use crate::types::{IntType, RefMode, TypeKind};
         let kind = match self {
             Self::Int { ty, .. } => return Some(*ty),
             Self::Bool(_) => TypeKind::Bool,
@@ -161,6 +162,17 @@ impl ConstantPool {
     /// Intern a binary64 bit pattern.
     pub fn f64_bits(&mut self, bits: u64) -> Result<ConstantId, ConstantPoolError> {
         self.insert_unique(Constant::Float64Bits(bits))
+    }
+
+    fn float_literal(
+        &mut self,
+        kind: FloatType,
+        literal: FloatLiteralInfo,
+    ) -> Result<ConstantId, ConstantPoolError> {
+        match kind {
+            FloatType::F32 => self.f32_bits(literal.f32_bits),
+            FloatType::F64 => self.f64_bits(literal.f64_bits),
+        }
     }
 
     /// Intern the unit constant.

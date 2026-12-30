@@ -35,7 +35,7 @@ use super::draft::{DraftBody, DraftOpKind, DraftProgram, UnresolvedOp};
 use super::frames::{FrameLayout, FrameLayouts, FrameSlot, FrameState};
 use super::place::{Place, Projection};
 use super::verify::VerifyContext;
-use super::{Constant, ConstantPool};
+use super::ConstantPool;
 
 /// Structural classification for each finalization diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -833,7 +833,7 @@ fn resolve_request(
             }
         }
         UnresolvedOp::FloatLiteral {
-            value_bits,
+            literal,
             destination,
             result_ty,
         } => {
@@ -848,13 +848,7 @@ fn resolve_request(
                 }
                 return Ok(());
             };
-            let constant = match kind {
-                crate::types::FloatType::F32 => {
-                    Constant::Float32Bits((f64::from_bits(*value_bits) as f32).to_bits())
-                }
-                crate::types::FloatType::F64 => Constant::Float64Bits(*value_bits),
-            };
-            match constants.alloc(constant) {
+            match constants.float_literal(*kind, *literal) {
                 Ok(value) => operations.push(Operation::new(
                     source,
                     OperationKind::Constant {

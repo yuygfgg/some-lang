@@ -81,8 +81,12 @@ fn check_integer_literal(
     )
 }
 
-fn check_float_literal(kind: FloatType, value: f64) -> Result<(), InferenceError> {
-    literal_against(Expected::Float(kind), LiteralInfo::float(value, span()))
+fn float_literal(decimal: &str) -> LiteralInfo {
+    LiteralInfo::float(decimal.parse().unwrap(), span())
+}
+
+fn check_float_literal(kind: FloatType, decimal: &str) -> Result<(), InferenceError> {
+    literal_against(Expected::Float(kind), float_literal(decimal))
 }
 
 enum NumericCase {
@@ -475,11 +479,7 @@ fn literal_defaults_are_i64_and_f64() {
         TypeTerm::Var(integer),
         span(),
     );
-    infer.literal(
-        LiteralInfo::float(1.5, span()),
-        TypeTerm::Var(float),
-        span(),
-    );
+    infer.literal(float_literal("1.5"), TypeTerm::Var(float), span());
     let result = infer.solve(&mut types);
     assert!(result.is_ok(), "{:?}", result.errors);
     assert_eq!(result.substitution.get(&integer), Some(&i64_id));
@@ -521,15 +521,15 @@ fn integer_literals_respect_contextual_boundaries() {
 
 #[test]
 fn float_literals_use_f32_or_f64_context() {
-    assert!(check_float_literal(FloatType::F32, 1.5).is_ok());
-    assert!(check_float_literal(FloatType::F64, 1.5).is_ok());
-    assert!(check_float_literal(FloatType::F32, f64::from(f32::MAX)).is_ok());
+    assert!(check_float_literal(FloatType::F32, "1.5").is_ok());
+    assert!(check_float_literal(FloatType::F64, "1.5").is_ok());
+    assert!(check_float_literal(FloatType::F32, &f32::MAX.to_string()).is_ok());
     assert!(matches!(
-        check_float_literal(FloatType::F32, 1e39),
+        check_float_literal(FloatType::F32, "1e39"),
         Err(InferenceError::LiteralOutOfRange { .. })
     ));
-    assert!(check_float_literal(FloatType::F32, f64::NAN).is_err());
-    assert!(check_float_literal(FloatType::F32, f64::INFINITY).is_err());
+    assert!(check_float_literal(FloatType::F32, "NaN").is_err());
+    assert!(check_float_literal(FloatType::F32, "inf").is_err());
 }
 
 #[test]
@@ -543,8 +543,7 @@ fn literals_do_not_convert_across_numeric_categories() {
         Err(InferenceError::LiteralOutOfRange { .. })
     ));
 
-    let float_as_integer =
-        literal_against(Expected::Int(IntType::I64), LiteralInfo::float(1.0, span()));
+    let float_as_integer = literal_against(Expected::Int(IntType::I64), float_literal("1.0"));
     assert!(matches!(
         float_as_integer,
         Err(InferenceError::LiteralOutOfRange { .. })

@@ -282,7 +282,7 @@ impl<'a> Lexer<'a> {
         let spelling = self.text[start..self.pos].to_owned();
         if is_float {
             let cleaned = strip_underscores(&spelling);
-            let value = cleaned.parse::<f64>().ok();
+            let value = cleaned.parse().ok();
             if !valid || value.is_none() {
                 self.push_diagnostic(
                     SyntaxCode::MalformedLiteral,

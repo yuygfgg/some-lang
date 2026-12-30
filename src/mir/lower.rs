@@ -29,7 +29,7 @@ use crate::mir::draft::{
     UnresolvedOp,
 };
 use crate::mir::patterns::{is_irrefutable, DeferredMatch, PatternMode};
-use crate::mir::{Constant, ConstantPool, Operand, Place, Projection};
+use crate::mir::{ConstantPool, Operand, Place, Projection};
 use crate::support::Arena;
 use crate::types::definitions::{
     resolve_ast_type, BuiltinType, DeclaredSignature, Definitions, ValueDef, ValueKind,
@@ -5995,12 +5995,10 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         span: Span,
         expected: TypeTerm,
     ) -> Value {
-        let Some(value) = literal.value else {
+        let Some(value) = literal.signed_value(negative) else {
             self.unsupported("malformed floating literals", span);
             return self.poisoned(span);
         };
-        let value = if negative { -value } else { value };
-        let numeric = self.expected_numeric(&expected);
         if let TypeTerm::Var(variable) = &expected {
             self.inference
                 .default_if_unconstrained(*variable, self.types.f64(), span);
@@ -6008,34 +6006,24 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         self.inference
             .literal(LiteralInfo::float(value, span), expected.clone(), span);
         let (local, destination) = self.new_temp(expected.clone(), span);
-        let deferred = matches!(self.inference.resolve_term(&expected), TypeTerm::Var(_));
-        if deferred {
+        if let Some(MirNumericType::Float(kind)) = self.expected_numeric(&expected) {
+            if let Ok(value) = self.constants.float_literal(kind, value) {
+                self.builder
+                    .emit_concrete(span, OperationKind::Constant { value, destination });
+            } else {
+                self.internal(
+                    "constant pool exhausted while lowering a floating literal",
+                    span,
+                );
+            }
+        } else {
             self.builder.emit_unresolved(
                 span,
                 UnresolvedOp::FloatLiteral {
-                    value_bits: value.to_bits(),
+                    literal: value,
                     destination,
                     result_ty: expected.clone(),
                 },
-            );
-            return Value {
-                operand: Operand::Local(local),
-                ty: expected,
-            };
-        }
-        let constant = match numeric {
-            Some(MirNumericType::Float(FloatType::F32)) => {
-                Constant::Float32Bits((value as f32).to_bits())
-            }
-            _ => Constant::Float64Bits(value.to_bits()),
-        };
-        if let Ok(value) = self.constants.alloc(constant) {
-            self.builder
-                .emit_concrete(span, OperationKind::Constant { value, destination });
-        } else {
-            self.internal(
-                "constant pool exhausted while lowering a floating literal",
-                span,
             );
         }
         Value {

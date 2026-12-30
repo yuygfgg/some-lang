@@ -128,8 +128,12 @@ Sequence views initially describe contiguous elements; other layouts can use
 ordinary view types with checked indexing contracts.
 
 Annotations supply expected types. Without context, integer literals default
-to `i64` and floating literals to `f64`. A literal must fit its expected type;
-a directly signed literal is checked after its sign, so `-128` can have type `i8`.
+to `i64` and floating literals to `f64`. The compiler checks the range of an
+integer literal after applying its sign, so `-128` can have type `i8`.
+The compiler rounds a decimal floating literal directly to the nearest value
+of its inferred type. Ties go to the value with an even significand.
+The compiler rejects a literal that rounds to infinity.
+
 There are no implicit numeric conversions. `value as Type` performs an explicit
 numeric conversion under the rules in Section 4. Recoverable conversion failures
 use library operations that return `Result`. Integer arithmetic aborts on overflow

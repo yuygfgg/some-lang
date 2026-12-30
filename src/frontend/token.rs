@@ -49,11 +49,44 @@ impl IntLiteral {
     }
 }
 
-/// A decimal floating literal with its source spelling and decoded value.
-#[derive(Debug, Clone, PartialEq)]
+/// An unsigned decimal floating literal with its source spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FloatLiteral {
     pub spelling: String,
-    pub value: Option<f64>,
+    pub value: Option<FloatLiteralInfo>,
+}
+
+impl FloatLiteral {
+    pub(crate) fn signed_value(&self, negative: bool) -> Option<FloatLiteralInfo> {
+        let value = self.value?;
+        if negative {
+            Some(FloatLiteralInfo {
+                f32_bits: (-f32::from_bits(value.f32_bits)).to_bits(),
+                f64_bits: (-f64::from_bits(value.f64_bits)).to_bits(),
+            })
+        } else {
+            Some(value)
+        }
+    }
+}
+
+/// Type inference selects one of these independently rounded values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FloatLiteralInfo {
+    pub f32_bits: u32,
+    pub f64_bits: u64,
+}
+
+impl std::str::FromStr for FloatLiteralInfo {
+    type Err = std::num::ParseFloatError;
+
+    fn from_str(decimal: &str) -> Result<Self, Self::Err> {
+        // Rounding to f64 first can turn a nearby decimal into an exact f32 midpoint.
+        Ok(Self {
+            f32_bits: decimal.parse::<f32>()?.to_bits(),
+            f64_bits: decimal.parse::<f64>()?.to_bits(),
+        })
+    }
 }
 
 /// A string literal with its source spelling and decoded UTF-8 bytes.

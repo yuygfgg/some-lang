@@ -194,6 +194,33 @@ fn nan_is_unordered_at_both_float_widths() {
 }
 
 #[test]
+fn decimal_literals_round_once_at_the_inferred_width() {
+    // The first two magnitudes lie just above and below consecutive f32
+    // midpoints. Parsing them as f64 loses that distinction.
+    expect(
+        r#"
+        fn main() -> void {
+            let above: f32 = 1.000_000_059_604_644_775_390_626;
+            let below = -1.000000178813934326171874;
+            if (bit_cast::<f32, u32>(above) != 0x3f800001) { abort(); }
+            if (bit_cast::<f32, u32>(below) != 0xbf800001) { abort(); }
+
+            let tiny: f32 = 7.0064923216240854e-46;
+            if (bit_cast::<f32, u32>(tiny) != 1) { abort(); }
+            let underflow: f32 = -7.0064923216240853e-46;
+            if (bit_cast::<f32, u32>(underflow) != 0x80000000) { abort(); }
+
+            let wide = 1.000000059604644775390626;
+            if (bit_cast::<f64, u64>(wide) != 0x3ff0000010000000) { abort(); }
+            if ((wide as f32) != 1.0) { abort(); }
+        }
+        "#,
+        0,
+        b"",
+    );
+}
+
+#[test]
 fn unsigned_64_bit_float_conversions_round_once_at_the_target_width() {
     expect(
         r#"
