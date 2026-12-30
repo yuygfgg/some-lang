@@ -1,0 +1,60 @@
+import /unwrap;
+
+fn compact(v: RowView<i64>, first: usize, step: usize) -> RowView<i64> {
+    let layout = RowLayout { first: first, count: row_count(&v), step: step };
+    try_row_layout(move v, layout).unwrap()
+}
+
+fn reject(v: RowView<i64>, first: usize, step: usize) -> RowView<i64> {
+    let layout = RowLayout { first: first, count: row_count(&v), step: step };
+    match (try_row_layout(move v, layout)) {
+        Result::Err((original, LayoutError::LayoutMismatch)) => move original,
+        _ => abort(),
+    }
+}
+
+fn expect_rows(v: &mut RowView<i64>, expected: &[i64]) -> void {
+    if (row_count(&*v) != len(expected)) { abort(); }
+    for (r in 0..len(expected)) {
+        if (*element_mut(&mut *v, r, 0) != expected[r]) { abort(); }
+    }
+}
+
+fn main() -> void {
+    let @m = matrix_from_values(9, 1, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    let (@a, rest) = split_rows(matrix_rows(&mut m), 0);
+    let (@b, @pending) = split_rows(move rest, 0);
+    let @i: usize = 0;
+    while (true) {
+        match (take_row(&mut pending)) {
+            Option::Some(row) => {
+                if (i == 0 || i % 2 == 1) { append_rows(&mut a, move row); }
+                else { append_rows(&mut b, move row); }
+                i += 1;
+            },
+            Option::None => { break; },
+        }
+    }
+    drop pending;
+
+    // Removing row 0 leaves the strided suffix [1, 3, 5, 7].
+    a = reject(move a, 0, 2);
+    let zero = take_row(&mut a).unwrap();
+    a = compact(move a, 1, 2);
+    a = reject(move a, 1, 18446744073709551615);
+    let (head, @tail) = split_rows(move a, 2);
+    *element_mut(&mut tail, 1, 0) += 10;
+    let @five = take_row(&mut tail).unwrap();
+    *element_mut(&mut five, 0, 0) += 20;
+
+    // Append in view order, then restore source order on recombination.
+    append_rows(&mut tail, move head);
+    append_rows(&mut tail, move five);
+    tail = reject(move tail, 1, 2);
+    append_rows(&mut tail, move zero);
+    let order = [17, 1, 3, 25, 0];
+    expect_rows(&mut tail, &order[..]);
+    let @all = recombine_rows(move tail, move b);
+    let expected = [0, 1, 2, 3, 4, 25, 6, 17, 8];
+    expect_rows(&mut all, &expected[..]);
+}

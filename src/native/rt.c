@@ -139,10 +139,25 @@ typedef struct {
 } matrix;
 
 typedef struct {
+    size_t capacity;
+    // Ordered tables prove separation from their endpoints. An unordered
+    // table builds its membership bitmap on the first merge.
+    uint8_t *members;
+    bool ordered;
+    size_t rows[];
+} row_table;
+
+// Without a table, start and step describe physical rows. With a table,
+// start is the first live entry and step is one.
+typedef struct {
+    size_t start, len, step;
+    row_table *table;
+} row_layout;
+
+typedef struct {
     matrix *owner;
-    size_t *indices;
-    size_t start, len;
     loan *source;
+    row_layout layout;
 } rowview;
 
 _Static_assert(offsetof(box, payload) % 8 == 0 && offsetof(group, payload) % 8 == 0,
@@ -610,9 +625,16 @@ static __attribute__((noinline)) void destroy_group(group *g) {
     free(g);
 }
 
+static void free_row_table(row_table *table) {
+    if (table) {
+        free(table->members);
+        free(table);
+    }
+}
+
 static void release_rows(rowview *v) {
     release_loan(v->source);
-    free(v->indices);
+    free_row_table(v->layout.table);
     free(v);
 }
 
@@ -1053,48 +1075,96 @@ INTRINSIC(publish) {
     *(uint8_t *)dst = 0;
 }
 
-// Contiguous row ranges need no index buffer. The start cursor is an offset
-// into the permutation for a reordered view, so taking its first row is O(1).
-static size_t physical_row(const rowview *v, size_t i) {
-    return v->indices ? v->indices[v->start + i] : v->start + i;
+static size_t physical_row(const row_layout *rows, size_t i) {
+    return rows->table ? rows->table->rows[rows->start + i] : rows->start + i * rows->step;
 }
 
-static rowview *make_rows(matrix *m, size_t start, size_t len, loan *source) {
+static rowview *make_rows(matrix *m, row_layout layout, loan *source) {
     rowview *v = allocate(1, sizeof(*v));
-    v->owner = m;
-    v->start = start;
-    v->len = len;
-    v->source = source;
+    *v = (rowview){m, source, layout};
     return v;
 }
 
-static rowview *subrows(const rowview *v, size_t offset, size_t len) {
-    rowview *part = make_rows(v->owner, v->start + offset, len, retain_loan(v->source));
-    if (len && v->indices) {
-        if (len == 1) {
-            part->start = physical_row(v, offset);
-        } else {
-            part->indices = allocate(len, sizeof(size_t));
-            memcpy(part->indices, v->indices + part->start, len * sizeof(size_t));
-            part->start = 0;
+static row_table *new_row_table(size_t capacity, bool ordered) {
+    size_t bytes;
+    if (__builtin_mul_overflow(capacity, sizeof(size_t), &bytes))
+        rt_abort("row table capacity overflow");
+    row_table *table = with_payload(sizeof(*table), bytes);
+    table->capacity = capacity;
+    table->ordered = ordered;
+    return table;
+}
+
+static void record_members(uint8_t *members, size_t domain, const row_layout *rows) {
+    for (size_t i = 0; i < rows->len; i++) {
+        size_t row = physical_row(rows, i);
+        uint8_t bit = 1u << (row % 8);
+        if (row >= domain || (members[row / 8] & bit))
+            rt_abort("overlapping row views");
+        members[row / 8] |= bit;
+    }
+}
+
+// Detach the smaller end. The larger end keeps the original allocation.
+static row_layout detach_rows(row_layout *rows, size_t offset, size_t len) {
+    if (!len)
+        return (row_layout){.step = 1};
+    row_layout part = {.len = len, .step = rows->step};
+    row_table *table = rows->table;
+    if (table && len > 1) {
+        part.table = new_row_table(len, table->ordered);
+        memcpy(part.table->rows, table->rows + rows->start + offset, len * sizeof(size_t));
+    } else {
+        part.start = physical_row(rows, offset);
+    }
+    if (table && table->members) {
+        for (size_t i = 0; i < len; i++) {
+            size_t row = physical_row(&part, i);
+            table->members[row / 8] &= ~(1u << (row % 8));
         }
+    }
+    // At least one row remains, so the new start never runs past the stride.
+    if (!offset)
+        rows->start += len * rows->step;
+    rows->len -= len;
+    if (table && rows->len == 1) {
+        *rows = (row_layout){.start = physical_row(rows, 0), .len = 1, .step = 1};
+        free_row_table(table);
     }
     return part;
 }
 
-static uint32_t stride_error(const rowview *v, const size_t *layout) {
+static rowview *take_prefix(rowview *v, size_t len) {
+    size_t remaining = v->layout.len - len;
+    row_layout part;
+    if (len <= remaining) {
+        part = detach_rows(&v->layout, 0, len);
+    } else {
+        part = v->layout;
+        v->layout = detach_rows(&part, len, remaining);
+    }
+    return make_rows(v->owner, part, retain_loan(v->source));
+}
+
+static uint32_t try_stride(rowview *v, const size_t *layout) {
     size_t first = layout[0], count = layout[1], step = layout[2];
     size_t last, offset;
     if (!step ||
         (count && (__builtin_mul_overflow(count - 1, step, &offset) ||
                    __builtin_add_overflow(first, offset, &last) || last >= v->owner->rows)))
         return layout_error;
-    if (count != v->len)
-        return count < v->len ? layout_incomplete : layout_error;
-    for (size_t i = 0; i < count; i++) {
-        if (first + i * step != physical_row(v, i))
-            return layout_error;
+    row_layout *held = &v->layout;
+    if (count != held->len)
+        return count < held->len ? layout_incomplete : layout_error;
+    if (held->table) {
+        for (size_t i = 0; i < count; i++)
+            if (first + i * step != physical_row(held, i))
+                return layout_error;
+        free_row_table(held->table);
+    } else if ((count && first != held->start) || (count > 1 && step != held->step)) {
+        return layout_error;
     }
+    *held = (row_layout){first, count, step, NULL};
     return 0;
 }
 
@@ -1112,12 +1182,13 @@ INTRINSIC(matrix_from_values) {
 INTRINSIC(matrix_rows) {
     sl_ref *r = args[0];
     matrix *m = handle(r->data);
-    set_handle(dst, make_rows(m, 0, m->rows, retain_loan(r->loan)));
+    row_layout all = {.len = m->rows, .step = 1};
+    set_handle(dst, make_rows(m, all, retain_loan(r->loan)));
 }
 
 INTRINSIC(row_count) {
     rowview *v = handle(referent(args[0]));
-    *(size_t *)dst = v->len;
+    *(size_t *)dst = v->layout.len;
 }
 
 INTRINSIC(column_count) {
@@ -1128,72 +1199,150 @@ INTRINSIC(column_count) {
 INTRINSIC(split_rows) {
     rowview *v = handle(args[0]);
     size_t i = *(size_t *)args[1];
-    if (i > v->len)
+    if (i > v->layout.len)
         rt_abort("row split out of bounds");
-    set_handle(at(dst, dst_ty->fields[0].offset), subrows(v, 0, i));
-    set_handle(at(dst, dst_ty->fields[1].offset), subrows(v, i, v->len - i));
+    set_handle(at(dst, dst_ty->fields[0].offset), take_prefix(v, i));
+    rt_move(at(dst, dst_ty->fields[1].offset), args[0], dst_ty->fields[1].type);
 }
 
 INTRINSIC(take_row) {
     rowview *v = handle(referent(args[0]));
-    if (!v->len) {
+    if (!v->layout.len) {
         rt_opt(dst, dst_ty, NULL);
         return;
     }
-    set_handle(payload(dst, dst_ty, opt_some), subrows(v, 0, 1));
-    v->start++;
-    v->len--;
+    set_handle(payload(dst, dst_ty, opt_some), take_prefix(v, 1));
 }
 
-static size_t *combine_indices(const rowview *v, const rowview *w, size_t n) {
-    if (!v->indices && !w->indices && v->start + v->len == w->start)
-        return NULL;
-    bool *seen = allocate(v->owner->rows, sizeof(bool));
-    size_t *indices = allocate(n, sizeof(size_t));
-    for (size_t i = 0; i < n; i++) {
-        size_t row = i < v->len ? physical_row(v, i) : physical_row(w, i - v->len);
-        if (row >= v->owner->rows || seen[row])
-            rt_abort("overlapping row views");
-        seen[row] = true;
-        indices[i] = row;
-    }
-    free(seen);
-    return indices;
-}
-
-static void merge_rows(void *dst, rowview *v, const rowview *w, bool append) {
+static size_t combined_count(const rowview *v, const rowview *w) {
     size_t n;
-    if (w->owner != v->owner || __builtin_add_overflow(v->len, w->len, &n) || n > v->owner->rows)
+    if (w->owner != v->owner || __builtin_add_overflow(v->layout.len, w->layout.len, &n) ||
+        n > v->owner->rows)
         rt_abort("incompatible row views");
-    size_t *indices = combine_indices(v, w, n);
-    loan *source = merge_loans(v->source, w->source);
-    if (append) {
-        release_loan(v->source);
-        v->source = source;
-        free(v->indices);
-        v->indices = indices;
-        if (indices)
-            v->start = 0;
-        v->len = n;
-        *(uint8_t *)dst = 0;
-    } else {
-        free(indices);
-        if (n != v->owner->rows)
-            rt_abort("incomplete row coverage");
-        set_handle(dst, make_rows(v->owner, 0, n, source));
+    return n;
+}
+
+static bool ordered_rows(const row_layout *rows) {
+    return !rows->table || rows->table->ordered;
+}
+
+static bool rows_before(const row_layout *a, const row_layout *b) {
+    return physical_row(a, a->len - 1) < physical_row(b, 0);
+}
+
+// A split can leave an unordered table without a bitmap. Build it on the
+// first append and retain it across growth so each row is recorded once.
+static void extend_membership(row_layout *a, const row_layout *b, size_t domain) {
+    row_table *table = a->table;
+    if (!table->members) {
+        table->members = allocate(domain / 8 + (domain % 8 != 0), 1);
+        record_members(table->members, domain, a);
     }
+    record_members(table->members, domain, b);
+    table->ordered = false;
+}
+
+// Both views are consumed. Check the union without building a third row table.
+static void check_disjoint(row_layout *a, row_layout *b, size_t domain) {
+    if (!a->len || !b->len)
+        return;
+    if (!ordered_rows(a)) {
+        extend_membership(a, b, domain);
+        return;
+    }
+    if (!ordered_rows(b)) {
+        extend_membership(b, a, domain);
+        return;
+    }
+    if (rows_before(a, b) || rows_before(b, a))
+        return;
+    // Walk interleaved groups in source order.
+    size_t i = 0, j = 0;
+    while (i < a->len && j < b->len) {
+        size_t x = physical_row(a, i), y = physical_row(b, j);
+        if (x == y)
+            rt_abort("overlapping row views");
+        if (x < y)
+            i++;
+        else
+            j++;
+    }
+}
+
+static void copy_indices(size_t *dst, const row_layout *rows) {
+    if (rows->table) {
+        memcpy(dst, rows->table->rows + rows->start, rows->len * sizeof(size_t));
+    } else {
+        for (size_t i = 0; i < rows->len; i++)
+            dst[i] = physical_row(rows, i);
+    }
+}
+
+// Grow geometrically and discard the prefix consumed by take_row.
+static void reserve_indices(row_layout *rows, size_t n) {
+    row_table *old = rows->table;
+    if (old && n <= old->capacity - rows->start)
+        return;
+    size_t capacity = n <= SIZE_MAX / 2 ? 2 * n : n;
+    row_table *table = new_row_table(capacity, ordered_rows(rows));
+    copy_indices(table->rows, rows);
+    if (old) {
+        table->members = old->members;
+        free(old);
+    }
+    *rows = (row_layout){.len = rows->len, .step = 1, .table = table};
+}
+
+static void append_layout(rowview *target, rowview *incoming) {
+    size_t n = combined_count(target, incoming);
+    row_layout *a = &target->layout, *b = &incoming->layout;
+    if (!b->len)
+        return;
+    if (!a->len) {
+        *a = *b;
+        *b = (row_layout){.step = 1};
+        return;
+    }
+    // Routing visits source rows in order. Two endpoints prove separation.
+    bool ordered = ordered_rows(a) && ordered_rows(b) && rows_before(a, b);
+    if (ordered && !a->table && !b->table) {
+        size_t gap = b->start - physical_row(a, a->len - 1);
+        if ((a->len == 1 || a->step == gap) && (b->len == 1 || b->step == gap)) {
+            a->step = gap;
+            a->len = n;
+            return;
+        }
+    }
+    reserve_indices(a, n);
+    if (!ordered)
+        extend_membership(a, b, target->owner->rows);
+    copy_indices(a->table->rows + a->start + a->len, b);
+    a->len = n;
 }
 
 INTRINSIC(append_rows) {
-    merge_rows(dst, handle(referent(args[0])), handle(args[1]), true);
+    rowview *v = handle(referent(args[0])), *w = handle(args[1]);
+    append_layout(v, w);
+    if (v->source != w->source) {
+        loan *source = merge_loans(v->source, w->source);
+        release_loan(v->source);
+        v->source = source;
+    }
+    *(uint8_t *)dst = 0;
 }
 
 INTRINSIC(recombine_rows) {
-    merge_rows(dst, handle(args[0]), handle(args[1]), false);
+    rowview *v = handle(args[0]), *w = handle(args[1]);
+    size_t n = combined_count(v, w);
+    if (n != v->owner->rows)
+        rt_abort("incomplete row coverage");
+    check_disjoint(&v->layout, &w->layout, n);
+    row_layout all = {.len = n, .step = 1};
+    set_handle(dst, make_rows(v->owner, all, merge_loans(v->source, w->source)));
 }
 
 INTRINSIC(try_row_layout) {
-    uint32_t code = stride_error(handle(args[0]), args[1]);
+    uint32_t code = try_stride(handle(args[0]), args[1]);
     if (!code) {
         void *rows = payload(dst, dst_ty, result_ok);
         rt_move(rows, args[0], variant_field(dst_ty, result_ok)->type);
@@ -1209,9 +1358,9 @@ INTRINSIC(element_mut) {
     sl_ref *rows = args[0];
     rowview *v = handle(rows->data);
     size_t row = *(size_t *)args[1], col = *(size_t *)args[2];
-    if (row >= v->len || col >= v->owner->cols)
+    if (row >= v->layout.len || col >= v->owner->cols)
         rt_abort("matrix index out of bounds");
-    size_t index = physical_row(v, row) * v->owner->cols + col;
+    size_t index = physical_row(&v->layout, row) * v->owner->cols + col;
     void *element = at(v->owner->values.data, index * item_ty->size);
     *(sl_ref *)dst = (sl_ref){element, merge_loans(rows->loan, v->source)};
 }
