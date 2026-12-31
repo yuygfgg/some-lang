@@ -493,6 +493,18 @@ pub fn builtin(kind: IntrinsicKind) -> Result<Tag<IntrinsicKind>, String> {
         Abort,
         SplitAt,
         RecombineSlices,
+        Strided,
+        StridedMut,
+        StridedLen,
+        StridedStride,
+        StridedSelect,
+        StridedSelectMut,
+        StridedSlice,
+        StridedSliceMut,
+        SplitStrided,
+        LanesMut,
+        LaneCount,
+        SplitLane,
         AtomicNew,
         AtomicLoad,
         AtomicStore,
@@ -606,7 +618,7 @@ constructors! {
     array_cell(element: Owned<Ty>, capacity: Owned<Nat>, fields: List<Nat>) -> Cell;
     box_cell(element: Owned<Ty>, payload: Owned<Nat>) -> Cell;
     reference_cell(mode: Tag<RefMode>, target: Owned<Nat>) -> Cell;
-    slice_cell(mode: Tag<RefMode>, element: Owned<Ty>, start: Owned<Nat>, fields: List<Nat>) -> Cell;
+    slice_cell(mode: Tag<RefMode>, element: Owned<Ty>, start: Owned<Nat>, stride: Owned<Nat>, lanes: Owned<Option<Nat>>, fields: List<Nat>) -> Cell;
     buffer_cell(element: Owned<Ty>, fields: List<Nat>) -> Cell;
     pointer_cell(bits: u64) -> Cell;
     frame(body: Owned<Nat>, block: Owned<Nat>, op: Owned<Nat>, locals: List<Nat>) -> Frame;

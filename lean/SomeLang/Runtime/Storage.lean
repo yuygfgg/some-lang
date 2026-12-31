@@ -52,7 +52,7 @@ def slice (s : Sequence) (authority : List Nat := []) : Location :=
   { cell := s.target, sequence := some s, authority }
 
 def whole (allocation source descriptor : Nat) (elements : Array Nat) (ty : Ty) : Sequence :=
-  ⟨allocation, source, elements, 0, elements.size, ty, descriptor⟩
+  { allocation, source, elements, start := 0, length := elements.size, element := ty, descriptor }
 
 mutual
   /-- Allocate a host value or a literal. References in host inputs always

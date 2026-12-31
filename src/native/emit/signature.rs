@@ -118,7 +118,7 @@ impl Entry {
                 signature.push(s.abi());
                 Param::Scalar(s)
             } else if let TypeKind::Reference { target, .. } = kind {
-                if module.track_loans {
+                if module.track_loans || module.opaque_view_size(*target).is_some() {
                     signature.push(Abi::Ptr);
                     Param::Indirect
                 } else if matches!(module.types.resolve(*target), TypeKind::Slice { .. }) {

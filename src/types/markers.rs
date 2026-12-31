@@ -253,7 +253,8 @@ impl ShapeRules {
             TypeDefKind::Builtin(builtin) => {
                 use BuiltinType::*;
                 match (builtin, prop) {
-                    (Range, _) | (Box | Array | Matrix | RowView, SEND | SYNC) => {
+                    (Range, _)
+                    | (Box | Array | Matrix | RowView | Strided | Lanes, SEND | SYNC) => {
                         Rule::parameter(def.generics[0].id, prop)
                     }
                     (Box | Array | Matrix, Property::ReferenceFree) => {

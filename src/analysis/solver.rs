@@ -4924,14 +4924,11 @@ fn frame_state_must(
                     Some(MustFact::CanWrite(slot))
                 }
                 MustFact::Separate(left, right)
+                | MustFact::SameSource(left, right)
+                | MustFact::ViewRoot(left, right)
                     if local_slots.contains(&left) && local_slots.contains(&right) =>
                 {
-                    Some(MustFact::Separate(left, right))
-                }
-                MustFact::SameSource(left, right)
-                    if local_slots.contains(&left) && local_slots.contains(&right) =>
-                {
-                    Some(MustFact::SameSource(left, right))
+                    Some(fact)
                 }
                 MustFact::BelongsTo(slot, port) if local_slots.contains(&slot) => {
                     Some(MustFact::BelongsTo(slot, port))
@@ -4975,7 +4972,9 @@ fn strip_frame_must(
         | MustFact::CanRead(slot)
         | MustFact::CanWrite(slot)
         | MustFact::BelongsTo(slot, _) => slot == frame_slot || !child_slots.contains(&slot),
-        MustFact::Separate(left, right) | MustFact::SameSource(left, right) => {
+        MustFact::Separate(left, right)
+        | MustFact::SameSource(left, right)
+        | MustFact::ViewRoot(left, right) => {
             (left == frame_slot || !child_slots.contains(&left))
                 && (right == frame_slot || !child_slots.contains(&right))
         }
@@ -5524,7 +5523,19 @@ fn intrinsic_call_for_kind(kind: Option<IntrinsicKind>) -> Option<IntrinsicCall>
         IntrinsicKind::SharedPublish => Some(IntrinsicCall::SharedPublish),
         IntrinsicKind::SharedRelease => Some(IntrinsicCall::SharedRelease),
         IntrinsicKind::Array => Some(IntrinsicCall::Array),
-        IntrinsicKind::Len => Some(IntrinsicCall::Len),
+        IntrinsicKind::Len
+        | IntrinsicKind::StridedLen
+        | IntrinsicKind::StridedStride
+        | IntrinsicKind::LaneCount => Some(IntrinsicCall::Len),
+        IntrinsicKind::Strided | IntrinsicKind::StridedSelect | IntrinsicKind::StridedSlice => {
+            Some(IntrinsicCall::SelectView(crate::types::RefMode::Shared))
+        }
+        IntrinsicKind::StridedMut
+        | IntrinsicKind::StridedSelectMut
+        | IntrinsicKind::StridedSliceMut
+        | IntrinsicKind::LanesMut => {
+            Some(IntrinsicCall::SelectView(crate::types::RefMode::Exclusive))
+        }
         IntrinsicKind::Push => Some(IntrinsicCall::Push),
         IntrinsicKind::AppendBytes => Some(IntrinsicCall::AppendBytes),
         IntrinsicKind::Remove => Some(IntrinsicCall::Remove),
@@ -5546,7 +5557,9 @@ fn intrinsic_call_for_kind(kind: Option<IntrinsicKind>) -> Option<IntrinsicCall>
         IntrinsicKind::TryRowLayout => Some(IntrinsicCall::TryRowLayout),
         IntrinsicKind::ElementMut => Some(IntrinsicCall::ElementMut),
         IntrinsicKind::RecombineRows => Some(IntrinsicCall::RecombineRows),
-        IntrinsicKind::SplitAt => Some(IntrinsicCall::SplitAt),
+        IntrinsicKind::SplitAt | IntrinsicKind::SplitStrided | IntrinsicKind::SplitLane => {
+            Some(IntrinsicCall::SplitAt)
+        }
         IntrinsicKind::RecombineSlices => Some(IntrinsicCall::RecombineSlices),
         _ => None,
     }

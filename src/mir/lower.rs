@@ -2475,6 +2475,18 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     }
 
     fn reject_slice_value(&mut self, place: &PlaceRef, span: Span) -> bool {
+        if self
+            .direct_concrete_nominal(&place.ty)
+            .and_then(|id| self.definitions.type_def(id)?.builtin())
+            .is_some_and(BuiltinType::is_view_target)
+        {
+            self.diagnostics.push(Diagnostic::new(
+                DiagnosticCode::Type(TypeCode::Mismatch),
+                "a sequence view target can only be reborrowed",
+                span,
+            ));
+            return true;
+        }
         let is_slice = match &place.ty {
             TypeTerm::Slice { .. } => true,
             TypeTerm::Resolved(id) => matches!(self.types.get(*id), Some(TypeKind::Slice { .. })),

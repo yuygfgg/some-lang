@@ -63,13 +63,12 @@ impl Function<'_, '_> {
                     self.field(value, v.index() as u32 + 1, *i as usize)?
                 }
                 (Projection::Dereference, TypeKind::Reference { target, .. }) => {
-                    // A slice reference is the view itself.
-                    let addr =
-                        if matches!(self.module.types.resolve(target), TypeKind::Slice { .. }) {
-                            value.addr
-                        } else {
-                            self.module.ir.load(Ptr, value.addr)
-                        };
+                    // A sequence reference carries its own descriptor.
+                    let addr = if self.module.layout(value.ty)?.kind == Kind::Slice {
+                        value.addr
+                    } else {
+                        self.module.ir.load(Ptr, value.addr)
+                    };
                     Storage::new(addr, target)
                 }
                 (Projection::Dereference, TypeKind::Nominal { arguments, .. })
@@ -231,7 +230,13 @@ impl Function<'_, '_> {
         };
         let element = match self.module.types.resolve(value.ty) {
             TypeKind::InlineArray { element, .. } => *element,
-            _ => layout.fields[0].ty,
+            _ => {
+                layout
+                    .fields
+                    .first()
+                    .ok_or("expected contiguous storage")?
+                    .ty
+            }
         };
         Ok(View {
             data,

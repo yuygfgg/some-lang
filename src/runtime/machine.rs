@@ -9,6 +9,7 @@ mod destruction;
 #[cfg(unix)]
 mod foreign;
 mod inputs;
+mod sequences;
 mod services;
 mod tasks;
 pub use inputs::EntryValue;
@@ -153,7 +154,7 @@ impl PlaceRef {
     }
 }
 
-/// An ordered contiguous sequence range resolved from an array or slice.
+/// A view of element cells in logical order, with their physical coordinates.
 #[derive(Debug, Clone)]
 struct SequenceRef {
     /// The backing allocation that holds the element cells.
@@ -248,14 +249,10 @@ struct SliceRecombinePlan {
 /// A reference argument unpacked for an intrinsic.
 struct TakenReference {
     target_cell: CellId,
-    target_allocation: AllocationId,
     authority: BTreeSet<LoanInstanceId>,
     loans: Vec<LoanInstanceId>,
     holder: ValueOccurrenceId,
-    elements: Option<Vec<CellId>>,
-    source: Option<super::value::SliceSource>,
-    length: Option<u64>,
-    element_ty: Option<TypeId>,
+    is_sequence: bool,
     mode: RefMode,
 }
 
@@ -2218,7 +2215,7 @@ impl<'a> Machine<'a> {
         access: &BTreeSet<CellId>,
         address: &BTreeSet<CellId>,
     ) {
-        if authority.is_empty() {
+        if authority.is_empty() || (access.is_empty() && address.is_empty()) {
             return;
         }
         for loan in self.loans.ancestor_closure(authority) {
@@ -2237,6 +2234,9 @@ impl<'a> Machine<'a> {
         access.remove(&cell);
         let mut address = self.storage.inline_footprint(cell);
         address.remove(&cell);
+        if access.is_empty() && address.is_empty() {
+            return;
+        }
         for loan in self.loans.ancestor_closure(authority) {
             self.loans.add_target_cells(loan, &access);
             // The inline components require a stable address only if their
@@ -3769,8 +3769,20 @@ impl<'a> Machine<'a> {
             IntrinsicKind::SplitRows => {
                 self.split_rows_intrinsic(caller_index, arguments, &destination, span)?;
             }
-            IntrinsicKind::SplitAt => {
-                self.split_at_intrinsic(caller_index, arguments, &destination, span)?;
+            IntrinsicKind::SplitAt
+            | IntrinsicKind::Strided
+            | IntrinsicKind::StridedMut
+            | IntrinsicKind::StridedLen
+            | IntrinsicKind::StridedStride
+            | IntrinsicKind::StridedSelect
+            | IntrinsicKind::StridedSelectMut
+            | IntrinsicKind::StridedSlice
+            | IntrinsicKind::StridedSliceMut
+            | IntrinsicKind::SplitStrided
+            | IntrinsicKind::LanesMut
+            | IntrinsicKind::LaneCount
+            | IntrinsicKind::SplitLane => {
+                self.execute_sequence(kind, caller_index, arguments, &destination, span)?;
             }
             IntrinsicKind::RecombineSlices => {
                 self.recombine_slices_intrinsic(caller_index, arguments, &destination, span)?;
@@ -3889,28 +3901,34 @@ impl<'a> Machine<'a> {
         argument: &crate::mir::CallArgument,
         span: Span,
     ) -> ExecResult<TakenReference> {
-        let value = self.take_intrinsic_argument(index, argument, span)?;
-        match value {
-            RuntimeValue::Reference(reference) => {
-                self.validate_reference(&reference)?;
-                Ok(TakenReference {
-                    target_cell: reference.target.cell,
-                    target_allocation: reference.target.allocation,
-                    authority: reference.loans.iter().copied().collect(),
-                    loans: reference.loans.clone(),
-                    holder: reference.holder,
-                    elements: reference.elements.clone(),
-                    source: reference.source.clone(),
-                    length: reference.length,
-                    element_ty: reference.element_ty,
-                    mode: reference.mode,
-                })
-            }
-            _ => Err(InterpreterError::Runtime(RuntimeError::new(
+        let reference = self.take_reference_value(index, argument, span)?;
+        Ok(TakenReference {
+            target_cell: reference.target.cell,
+            authority: reference.loans.iter().copied().collect(),
+            loans: reference.loans,
+            holder: reference.holder,
+            is_sequence: reference.elements.is_some(),
+            mode: reference.mode,
+        })
+    }
+
+    fn take_reference_value(
+        &mut self,
+        index: usize,
+        argument: &crate::mir::CallArgument,
+        span: Span,
+    ) -> ExecResult<ReferenceValue> {
+        let RuntimeValue::Reference(reference) =
+            self.take_intrinsic_argument(index, argument, span)?
+        else {
+            return Err(RuntimeError::new(
                 RuntimeErrorKind::TypeMismatch,
                 "intrinsic expects a reference argument",
-            ))),
-        }
+            )
+            .into());
+        };
+        self.validate_reference(&reference)?;
+        Ok(reference)
     }
 
     fn array_snapshot_at(&self, cell: CellId) -> ExecResult<ArraySnapshot> {
@@ -4050,7 +4068,7 @@ impl<'a> Machine<'a> {
             None
         };
         let taken = self.take_reference_argument(index, array, span)?;
-        if taken.mode != RefMode::Exclusive || taken.elements.is_some() {
+        if taken.mode != RefMode::Exclusive || taken.is_sequence {
             self.end_reference(taken.holder, &taken.loans);
             return Err(invalid().into());
         }
@@ -4212,7 +4230,7 @@ impl<'a> Machine<'a> {
             ))
         })?;
         let taken = self.take_reference_argument(index, array_argument, span)?;
-        if taken.elements.is_some() {
+        if taken.is_sequence {
             self.end_reference(taken.holder, &taken.loans);
             return Err(InterpreterError::Runtime(RuntimeError::new(
                 RuntimeErrorKind::TypeMismatch,
@@ -4325,7 +4343,7 @@ impl<'a> Machine<'a> {
             ))
         })?;
         let taken = self.take_reference_argument(index, array_argument, span)?;
-        if taken.elements.is_some() {
+        if taken.is_sequence {
             self.end_reference(taken.holder, &taken.loans);
             return Err(InterpreterError::Runtime(RuntimeError::new(
                 RuntimeErrorKind::TypeMismatch,
@@ -5241,8 +5259,8 @@ impl<'a> Machine<'a> {
         }
         let view_ty = result_arguments[0];
         let error_ty = result_arguments[1];
-        let left = self.take_recombine_reference(index, &arguments[0], span)?;
-        let right = self.take_recombine_reference(index, &arguments[1], span)?;
+        let left = self.take_reference_value(index, &arguments[0], span)?;
+        let right = self.take_reference_value(index, &arguments[1], span)?;
 
         let plan = if left.mode == RefMode::Exclusive && right.mode == RefMode::Exclusive {
             self.slice_recombine_plan(&left, &right)
@@ -5286,25 +5304,6 @@ impl<'a> Machine<'a> {
         self.install_slice_recombine_ok(destination, result_layout, reference, view_ty, span)
     }
 
-    fn take_recombine_reference(
-        &mut self,
-        index: usize,
-        argument: &crate::mir::CallArgument,
-        span: Span,
-    ) -> ExecResult<ReferenceValue> {
-        let value = self.take_intrinsic_argument(index, argument, span)?;
-        match value {
-            RuntimeValue::Reference(reference) => {
-                self.validate_reference(&reference)?;
-                Ok(reference)
-            }
-            _ => Err(InterpreterError::Runtime(RuntimeError::new(
-                RuntimeErrorKind::TypeMismatch,
-                "recombine_slices expects slice references",
-            ))),
-        }
-    }
-
     fn slice_recombine_plan(
         &self,
         left: &ReferenceValue,
@@ -5320,7 +5319,11 @@ impl<'a> Machine<'a> {
         }
         let left_source = left.source.as_ref()?;
         let right_source = right.source.as_ref()?;
-        if left_source.slot != right_source.slot || left_source.cells != right_source.cells {
+        if !left_source.contiguous()
+            || !right_source.contiguous()
+            || left_source.slot != right_source.slot
+            || left_source.cells != right_source.cells
+        {
             return None;
         }
         if left_source.start.checked_add(left_elements.len())? != right_source.start {
@@ -5465,154 +5468,6 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    fn split_at_intrinsic(
-        &mut self,
-        index: usize,
-        arguments: &[crate::mir::CallArgument],
-        destination: &PlaceRef,
-        span: Span,
-    ) -> ExecResult<()> {
-        let whole_argument = arguments.first().ok_or_else(|| {
-            InterpreterError::Runtime(RuntimeError::new(
-                RuntimeErrorKind::TypeMismatch,
-                "split_at expects a slice and a boundary",
-            ))
-        })?;
-        let index_argument = arguments.get(1).ok_or_else(|| {
-            InterpreterError::Runtime(RuntimeError::new(
-                RuntimeErrorKind::TypeMismatch,
-                "split_at expects a boundary",
-            ))
-        })?;
-        let boundary = self.intrinsic_usize(index, index_argument, span)?;
-        let taken = self.take_reference_argument(index, whole_argument, span)?;
-        if taken.mode != RefMode::Exclusive {
-            self.end_reference(taken.holder, &taken.loans);
-            return Err(InterpreterError::Resource(ResourceError::new(
-                ResourceErrorKind::SharedConflict,
-                "split_at requires exclusive slice authority",
-            )));
-        }
-        let Some(elements) = taken.elements.clone() else {
-            self.end_reference(taken.holder, &taken.loans);
-            return Err(InterpreterError::Runtime(RuntimeError::new(
-                RuntimeErrorKind::TypeMismatch,
-                "split_at expects a slice view",
-            )));
-        };
-        let length = match taken.length {
-            Some(length) => usize::try_from(length).map_err(|_| InterpreterError::Abort {
-                reason: AbortReason::new(
-                    AbortReasonKind::BoundsFailure,
-                    "slice length exceeds the host index size",
-                ),
-                span,
-            })?,
-            None => elements.len(),
-        };
-        let at = usize::try_from(boundary).map_err(|_| InterpreterError::Abort {
-            reason: AbortReason::new(
-                AbortReasonKind::BoundsFailure,
-                "split index exceeds the target size",
-            ),
-            span,
-        })?;
-        if at > length {
-            return Err(InterpreterError::Abort {
-                reason: AbortReason::new(
-                    AbortReasonKind::BoundsFailure,
-                    format!("split index {at} is outside length {length}"),
-                ),
-                span,
-            });
-        }
-        let prefix_cells = elements[..at].to_vec();
-        let suffix_cells = elements[at..].to_vec();
-        let element_ty = match taken
-            .element_ty
-            .or_else(|| self.storage.cell(taken.target_cell).map(|entry| entry.ty))
-        {
-            Some(element_ty) => element_ty,
-            None => {
-                self.end_reference(taken.holder, &taken.loans);
-                return Err(InterpreterError::Runtime(RuntimeError::new(
-                    RuntimeErrorKind::InvalidLayout,
-                    "split_at reference has no element type",
-                )));
-            }
-        };
-        let source = taken
-            .source
-            .clone()
-            .unwrap_or_else(|| SliceSource::whole(taken.target_cell, &elements));
-        let suffix_source = SliceSource {
-            start: source.start + at,
-            ..source.clone()
-        };
-        let prefix = self.split_slice_reference(
-            &taken,
-            source,
-            &prefix_cells,
-            element_ty,
-            LoanOutput::SplitPrefix,
-        )?;
-        let suffix = match self.split_slice_reference(
-            &taken,
-            suffix_source,
-            &suffix_cells,
-            element_ty,
-            LoanOutput::SplitSuffix,
-        ) {
-            Ok(suffix) => suffix,
-            Err(error) => {
-                self.end_reference(taken.holder, &taken.loans);
-                return Err(error);
-            }
-        };
-        self.end_reference(taken.holder, &taken.loans);
-        let (first_ty, second_ty) = self.tuple2_types(destination.ty).ok_or_else(|| {
-            InterpreterError::Runtime(RuntimeError::new(
-                RuntimeErrorKind::TypeMismatch,
-                "split_at destination is not a pair",
-            ))
-        })?;
-
-        self.install_tuple2(
-            destination,
-            RuntimeValue::Reference(prefix),
-            RuntimeValue::Reference(suffix),
-            first_ty,
-            second_ty,
-            span,
-        )
-    }
-
-    fn split_slice_reference(
-        &mut self,
-        taken: &TakenReference,
-        source: SliceSource,
-        cells: &[CellId],
-        element_ty: TypeId,
-        output: LoanOutput,
-    ) -> ExecResult<ReferenceValue> {
-        let handle_cell = if cells.is_empty() {
-            self.empty_slice_handle(&source, taken.target_allocation, element_ty)?
-        } else {
-            taken.target_cell
-        };
-        self.slice_reference(
-            SequenceRef {
-                allocation: taken.target_allocation,
-                cells: cells.to_vec(),
-                source,
-                element_ty,
-                handle_cell,
-            },
-            taken.authority.clone(),
-            Some(output),
-        )
-    }
-
     /// Split and recombination retain the parent authority links.
     fn slice_reference(
         &mut self,
@@ -5620,14 +5475,14 @@ impl<'a> Machine<'a> {
         parents: BTreeSet<LoanInstanceId>,
         split: Option<LoanOutput>,
     ) -> ExecResult<ReferenceValue> {
+        let target_cell = self.sequence_anchor(&sequence)?;
         let SequenceRef {
             allocation,
             cells,
             source,
             element_ty,
-            handle_cell,
+            ..
         } = sequence;
-        let target_cell = cells.first().copied().unwrap_or(handle_cell);
         let holder = self.next_occurrence.alloc().map_err(|error| {
             InterpreterError::Resource(ResourceError::new(
                 ResourceErrorKind::ResourceLimit,
@@ -5635,7 +5490,7 @@ impl<'a> Machine<'a> {
             ))
         })?;
         let (target_cells, loan) = if self.resource_checks {
-            let (target_cells, address_requirements) = self.slice_footprints(&cells, handle_cell);
+            let (target_cells, address_requirements) = self.slice_footprints(&cells, target_cell);
             if split.is_none() {
                 self.loans
                     .check_borrow(&target_cells, RefMode::Exclusive, &parents)?;

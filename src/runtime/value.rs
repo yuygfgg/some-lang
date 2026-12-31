@@ -111,6 +111,11 @@ pub struct SliceSource {
     pub cells: Vec<CellId>,
     /// This view's zero-based offset in `cells`.
     pub start: usize,
+    /// Physical distance between samples, or the original lane count.
+    pub stride: u64,
+    /// Remaining columns of an interleaved lane set, including empty lanes.
+    /// Ordinary and strided views each have one element per logical row.
+    pub lanes: Option<u64>,
 }
 
 impl SliceSource {
@@ -119,7 +124,51 @@ impl SliceSource {
             slot,
             cells: cells.to_vec(),
             start: 0,
+            stride: 1,
+            lanes: None,
         }
+    }
+
+    pub(crate) fn contiguous(&self) -> bool {
+        self.stride == 1 && self.lanes.is_none()
+    }
+
+    /// Index in the original sequence. A partially consumed set of lanes
+    /// still visits the remaining columns of each frame in physical order.
+    fn position(&self, index: usize) -> Option<usize> {
+        let columns = self.lanes.unwrap_or(1);
+        let index = u64::try_from(index).ok()?;
+        let row = index.checked_div(columns)?;
+        let offset = row.checked_mul(self.stride)?.checked_add(index % columns)?;
+        self.start.checked_add(usize::try_from(offset).ok()?)
+    }
+
+    /// An empty suffix starts just past the last physical sample. Advancing
+    /// by another full stride could leave the allocation or overflow.
+    pub(crate) fn boundary(&self, index: usize, length: usize) -> Option<usize> {
+        match index.cmp(&length) {
+            std::cmp::Ordering::Less => self.position(index),
+            std::cmp::Ordering::Equal if length == 0 => Some(self.start),
+            std::cmp::Ordering::Equal => self.position(length - 1)?.checked_add(1),
+            std::cmp::Ordering::Greater => None,
+        }
+    }
+
+    /// Check a concrete element list against its physical coordinates.
+    pub(crate) fn matches(&self, cells: &[CellId]) -> bool {
+        if self.contiguous() {
+            return self
+                .cells
+                .get(self.start..)
+                .is_some_and(|rest| rest.starts_with(cells));
+        }
+        self.stride > 0
+            && self.start <= self.cells.len()
+            && self.lanes.is_none_or(|count| count <= self.stride)
+            && cells
+                .iter()
+                .enumerate()
+                .all(|(i, cell)| self.position(i).and_then(|p| self.cells.get(p)) == Some(cell))
     }
 }
 

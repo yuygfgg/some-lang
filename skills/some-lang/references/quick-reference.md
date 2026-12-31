@@ -47,6 +47,7 @@ fn main() -> void {
 
 ## Common Forms
 
+- **[Strided views](../../../std/slice/README.md)** With `import /slice;`, use `data[..].strided(channel, width)` to read one interleaved channel. Use `strided_mut(&mut data[..], channel, width)` to write one channel. For independent write access, call `split_lanes_mut(&mut data[..], width)` once and take one view per `.take_lane()` call. Each view starts a fresh cursor with `.items()` or `.items_mut()`.
 - **[Proof declarations](15-proofs.md#152-proof-declarations)** Name an assertion with `#ok assert condition;`. Use `prove f { reach #ok; holds #ok; }` to start at `f` or `prove { holds f#ok; }` to start at the executable. Use `import law` to load [Lean predicates](15-proofs.md#law-bindings-and-composition), `law` to combine them, and `given` for an independent block's premises.
 - **[Proof inputs](15-proofs.md#input-storage-and-aliasing)** Each reference in an independent input gets separate storage. Construct shared views inside a wrapper or prove the calling program. Write [`requires(condition)`](../../../docs/syntax.md#function-preconditions) before the body to restrict initial inputs. A false assertion or precondition aborts at runtime.
 - **[Comparison laws](../../../std/algorithm/README.md#comparison-laws)** Use `import /algorithm/laws as rules;` and `given rules::StrictWeakOrder(T, less);` for a conditional comparator proof.

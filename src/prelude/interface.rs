@@ -28,6 +28,7 @@ builtin_files! {
     "prelude/builtins/concurrency.lang",
     "prelude/builtins/ffi.lang",
     "prelude/builtins/memory.lang",
+    "prelude/builtins/strided.lang",
 }
 
 /// Built-in declarations with byte ranges into [`SOURCE`].
@@ -82,7 +83,8 @@ fn type_header(
 fn opaque_type(name: &str) -> BuiltinType {
     use BuiltinType::*;
     [
-        Array, Box, Matrix, RowView, Range, Frame, Atomic, Task, Shared, Claim, TaskGroup,
+        Array, Box, Matrix, RowView, Range, Frame, Atomic, Task, Shared, Claim, TaskGroup, Strided,
+        Lanes,
     ]
     .into_iter()
     .find(|kind| kind.name() == name)
@@ -227,6 +229,8 @@ pub(super) fn resolve(types: &mut TypeInterner) -> Prelude {
             task_group: id("TaskGroup"),
             shared: id("Shared"),
             claim: id("Claim"),
+            strided: id("__Strided"),
+            lanes: id("__Lanes"),
         },
         next_type_def: type_headers.len() as u64,
         next_generic: generic_names.len() as u64,

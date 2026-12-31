@@ -30,12 +30,15 @@ impl LayoutPath {
     }
 }
 
-// Neither a range nor an external handle contains ordinary source fields.
-// Only an external call can introduce an opaque pointer into a proof.
+// View targets supply type identities for references. The reference carries
+// the layout, so a proof input cannot construct a target as an aggregate.
 fn has_no_constructor(defs: &Definitions, definition: TypeDefId) -> bool {
     matches!(
         defs.type_def(definition).map(|d| &d.kind),
-        Some(TypeDefKind::Builtin(BuiltinType::Range) | TypeDefKind::ForeignHandle)
+        Some(
+            TypeDefKind::Builtin(BuiltinType::Range | BuiltinType::Strided | BuiltinType::Lanes)
+                | TypeDefKind::ForeignHandle
+        )
     )
 }
 

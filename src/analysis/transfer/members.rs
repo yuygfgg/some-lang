@@ -536,7 +536,7 @@ pub(super) fn unresolved_reference_update(
             };
             loan_paths(may, loan).next().is_some() && shape.is_in_storage_subtree(slot, base)
         }),
-        Some(ReferenceOrigin::Holder { slot, .. }) => intrinsic_reference_targets(may, slot)
+        Some(ReferenceOrigin::Holder { slot, .. }) => intrinsic_reference_targets(may, must, slot)
             .into_iter()
             .any(|root| match recorded_path(shape, may, slot, root) {
                 RecordedPath::Unrecorded => false,

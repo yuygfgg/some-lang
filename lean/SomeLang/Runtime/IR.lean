@@ -40,6 +40,8 @@ inductive Intrinsic where
   | matrixFromValues | matrixRows | rowCount | columnCount | splitRows | takeRow
   | appendRows | tryRowLayout | elementMut | recombineRows
   | bitCast | parseI64 | abort | splitAt | recombineSlices
+  | strided | stridedMut | stridedLen | stridedStride | stridedSelect | stridedSelectMut
+  | stridedSlice | stridedSliceMut | splitStrided | lanesMut | laneCount | splitLane
   | atomicNew | atomicLoad | atomicStore | atomicExchange | atomicCompareExchange
   | atomicFetchAdd | atomicFetchSub
   | taskGroupNew | taskGroupWait | requestCancel | cancelRequested

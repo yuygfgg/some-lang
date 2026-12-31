@@ -26,6 +26,8 @@ pub struct PreludeTypeIds {
     pub task_group: TypeDefId,
     pub shared: TypeDefId,
     pub claim: TypeDefId,
+    pub strided: TypeDefId,
+    pub lanes: TypeDefId,
 }
 
 /// One prelude generic parameter.
@@ -129,6 +131,19 @@ pub enum IntrinsicKind {
     SplitAt,
     /// Recombine two compatible exclusive slice views.
     RecombineSlices,
+    /// Sequence views keep the element type and the input borrow mode.
+    Strided,
+    StridedMut,
+    StridedLen,
+    StridedStride,
+    StridedSelect,
+    StridedSelectMut,
+    StridedSlice,
+    StridedSliceMut,
+    SplitStrided,
+    LanesMut,
+    LaneCount,
+    SplitLane,
     AtomicNew,
     AtomicLoad,
     AtomicStore,
@@ -213,6 +228,18 @@ pub(super) const INTRINSIC_REGISTRY: &[(&str, IntrinsicKind)] = &[
     ("__meta_exchange", IntrinsicKind::HostExchange),
     ("__mem_replace", IntrinsicKind::MemReplace),
     ("__append_bytes", IntrinsicKind::AppendBytes),
+    ("__strided", IntrinsicKind::Strided),
+    ("__strided_mut", IntrinsicKind::StridedMut),
+    ("__strided_len", IntrinsicKind::StridedLen),
+    ("__strided_stride", IntrinsicKind::StridedStride),
+    ("__strided_select", IntrinsicKind::StridedSelect),
+    ("__strided_select_mut", IntrinsicKind::StridedSelectMut),
+    ("__strided_slice", IntrinsicKind::StridedSlice),
+    ("__strided_slice_mut", IntrinsicKind::StridedSliceMut),
+    ("__split_strided", IntrinsicKind::SplitStrided),
+    ("__lanes_mut", IntrinsicKind::LanesMut),
+    ("__lane_count", IntrinsicKind::LaneCount),
+    ("__split_lane", IntrinsicKind::SplitLane),
 ];
 
 impl IntrinsicKind {

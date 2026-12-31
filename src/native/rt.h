@@ -45,6 +45,18 @@ typedef struct {
     void *loan;
 } sl_slice;
 
+// The runtime visits the common prefix for loan tracking and cleanup.
+// Only a checked contiguous projection can expose an ordinary sl_slice.
+typedef struct {
+    sl_slice view;
+    size_t stride;
+} sl_strided;
+
+typedef struct {
+    sl_slice source;
+    size_t width, next;
+} sl_lanes;
+
 typedef struct {
     void *data;
     size_t len, capacity;
@@ -78,12 +90,18 @@ void *rt_array_append(sl_array *array, const sl_type *element);
 void rt_append_bytes(sl_array *array, const sl_type *element, const uint8_t *src, size_t count);
 void *rt_box_data(void *slot);
 void *rt_borrow_loan(void *parent, int32_t is_slice);
+void rt_split_loans(const sl_slice *source, void *dst, const sl_type *pair);
 
 // Each argument points to storage with its source type's concrete layout.
 // The caller drops the arguments after the call, including temporary borrows.
 typedef void sl_intrinsic(void *dst, const sl_type *dst_ty, const sl_type *item_ty, void **args);
 sl_intrinsic prelude_remove, prelude_clear, prelude_boxed, prelude_unbox;
 sl_intrinsic prelude_split_at, prelude_recombine_slices, prelude_parse_i64;
+sl_intrinsic prelude___strided, prelude___strided_mut;
+sl_intrinsic prelude___strided_len, prelude___strided_stride;
+sl_intrinsic prelude___strided_select, prelude___strided_select_mut;
+sl_intrinsic prelude___strided_slice, prelude___strided_slice_mut;
+sl_intrinsic prelude___split_strided, prelude___lanes_mut, prelude___lane_count, prelude___split_lane;
 sl_intrinsic prelude_matrix_from_values, prelude_matrix_rows;
 sl_intrinsic prelude_row_count, prelude_column_count, prelude_split_rows;
 sl_intrinsic prelude_take_row, prelude_append_rows, prelude_recombine_rows;

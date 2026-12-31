@@ -84,12 +84,14 @@ private def project (src : Location) (proj : Projection) : Eval Location := do
     | _ => throw .invalidProjection
   | .index slot | .indexCursor slot =>
     let (base, view) ← sequenceAt src
+    unless view.contiguous do throw .invalidProjection
     let i ← indexValue (.local slot)
     unless i < view.length do throw (.abort .boundsFailure)
     let some target := view.elements[view.start + i]? | throw .invalidLayout
     return { base with cell := target, sequence := none }
   | .subslice first last =>
     let (base, view) ← sequenceAt src
+    unless view.contiguous do throw .invalidProjection
     let lo ← bound first 0
     let hi ← bound last view.length
     unless lo ≤ hi ∧ hi ≤ view.length do throw (.abort .boundsFailure)

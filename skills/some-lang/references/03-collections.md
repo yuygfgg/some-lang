@@ -207,6 +207,36 @@ fn main() -> void {
 
 The example uses `match` to handle the two outcomes of recombination separately. On success, `all` refers to the entire range. On failure, the function returns the original two parts, and the caller can still use them separately. The next chapter explains how to define and handle such return values.
 
+### Interleaved readings
+
+Two sensors can share a buffer. The first sensor writes indices 0, 2 and 4.
+The second sensor writes indices 1, 3 and 5. Use [`/slice`](../../../std/slice/README.md)
+to borrow the readings of one sensor without moving them.
+
+```some-lang
+import /fmt as fmt;
+import /slice;
+
+fn main() -> void {
+    let @data = [1, 10, 2, 20, 3, 30];
+    {
+        let @second = data[..].strided_mut(1, 2);
+        *second.at_mut(1) += 5;
+    }
+    let first = data[..].strided(0, 2);
+    @(fmt::println) { "{} {}", *first.at(1), data[3] };
+}
+```
+
+```output
+2 25
+```
+
+The first argument is the starting index. The second is the distance
+between readings in elements. Logical index 1 of `second` selects source
+index `1 + 1 * 2`. Use [`split_lanes_mut`](../../../std/slice/README.md#split_lanes_mut)
+to write both sensors through independent views of the same array.
+
 ## 3.4 Byte Representation of Text
 
 `"café"` is a `&[u8]` pointing to static UTF-8 data with length 5. Slicing by bytes may split a character, such as the two bytes of `é`. Ordinary strings support `\n`, `\r`, `\t`, `\0`, `\"`, and `\\`. Raw literals such as `r#"a"b"#` preserve internal quotes and backslashes and may span lines. There are no character literals. To compare against a delimiter, use `"\n"[0]` or the decimal byte 10.

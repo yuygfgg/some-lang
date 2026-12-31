@@ -219,14 +219,23 @@ impl Function<'_, '_> {
             } => {
                 let (src, parent) = self.project(*source)?;
                 let dst = self.place(*destination)?;
-                let slice = self.module.layout(dst.ty)?.kind == Kind::Slice;
+                let layout = self.module.layout(dst.ty)?;
+                let slice = layout.kind == Kind::Slice;
+                let opaque_size = self.module.opaque_view_size(src.ty);
                 let ir = &mut self.module.ir;
                 let loan = if self.module.track_loans {
                     ir.call("rt_borrow_loan", Ptr, &[parent, ir.i32(slice.into())])
                 } else {
                     ir.null()
                 };
-                if slice {
+                if let Some(size) = opaque_size {
+                    // Reborrow the same logical positions with a new loan.
+                    if !slice || size != layout.size {
+                        return Err("incompatible sequence reborrow".into());
+                    }
+                    ir.copy(dst.addr, src.addr, size);
+                    ir.store(ir.offset(dst.addr, 24), loan);
+                } else if slice {
                     let view = self.view(src)?;
                     self.write_view(dst, view, loan);
                 } else {

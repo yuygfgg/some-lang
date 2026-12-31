@@ -1,0 +1,39 @@
+import /slice;
+import /unwrap;
+
+extern "C" fn sample_address(sample: &f32) -> usize no_park;
+
+fn verify(xs: &mut [f32], width: usize, frames: usize) -> void {
+    let base = unsafe { sample_address(&xs[0]) };
+    for (c in 0..width) {
+        let v = strided(&*xs, c, width);
+        let part = v.subview(1, frames).step_by(2);
+        #stride assert part.stride() == 2 * width;
+        let addr = unsafe { sample_address(part.at(1)) };
+        #offset assert addr == base + (3 * width + c) * 4;
+    }
+    let @lanes = split_lanes_mut(move xs, width);
+    for (c in 0..width) {
+        let @v = lanes.take_lane().unwrap();
+        let @items = v.items_mut();
+        let @f: usize = 0;
+        for (sample in &mut items) {
+            let addr = unsafe { sample_address(&*sample) };
+            #original assert addr == base + (f * width + c) * 4;
+            *sample += (c + 1) as f32;
+            f += 1;
+        }
+        #count assert f == frames;
+    }
+    #exhausted assert lanes.len() == 0;
+}
+
+fn main() -> void {
+    let @pcm = array::<f32>();
+    for (i in 0..6146) { push(&mut pcm, i as f32); }
+    verify(&mut pcm[1..6145], 6, 1024);
+    for (i in 0..6144) {
+        #write assert pcm[i + 1] == (i + 2 + i % 6) as f32;
+    }
+    #guards assert pcm[0] == 0.0 && pcm[6145] == 6145.0;
+}

@@ -203,19 +203,22 @@ impl Numbering {
                 }
                 match (&r.elements, &r.source, r.element_ty) {
                     (Some(cells), Some(source), Some(element)) => {
-                        if r.length != Some(cells.len() as u64)
-                            || source
-                                .cells
-                                .get(source.start..)
-                                .and_then(|rest| rest.get(..cells.len()))
-                                != Some(cells)
-                        {
+                        if r.length != Some(cells.len() as u64) || !source.matches(cells) {
                             return Err("invalid slice coordinates".into());
                         }
+                        let stride =
+                            usize::try_from(source.stride).map_err(|_| "invalid stride")?;
+                        let lanes = source
+                            .lanes
+                            .map(usize::try_from)
+                            .transpose()
+                            .map_err(|_| "invalid lane count")?;
                         lean::slice_cell(
                             r.mode.into(),
                             ids.ty(m, element, self.frame)?,
                             nat(source.start),
+                            nat(stride),
+                            lanes.map_or_else(lean::no_tag, |n| lean::tag(nat(n))),
                             self.fields(cells),
                         )
                     }

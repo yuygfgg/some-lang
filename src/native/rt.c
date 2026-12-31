@@ -11,6 +11,7 @@ _Static_assert(sizeof(void *) == 8 && sizeof(size_t) == 8, "unsupported native w
 _Static_assert(sizeof(sl_type) == 32 && sizeof(sl_field) == 24, "invalid type descriptor");
 _Static_assert(sizeof(sl_ref) == 16 && sizeof(sl_slice) == 32 && sizeof(sl_array) == 24,
                "invalid native view layout");
+_Static_assert(sizeof(sl_strided) == 40 && sizeof(sl_lanes) == 48, "invalid strided view layout");
 
 static uint32_t opt_some, opt_none, result_ok, result_err, parse_invalid, layout_error,
     layout_incomplete;
@@ -882,26 +883,151 @@ INTRINSIC(unbox) {
     free(b);
 }
 
+// The emitter calls this for tracked splits before releasing the source.
+// Slices, strided views and lane sets share the sl_slice prefix.
+void rt_split_loans(const sl_slice *source, void *dst, const sl_type *pair) {
+    loan *parent = source->loan;
+    if (!parent)
+        return;
+    sl_slice *left = at(dst, pair->fields[0].offset);
+    sl_slice *right = at(dst, pair->fields[1].offset);
+    loan *other = NULL;
+    // Consuming the last holder makes this intermediate loan unobservable.
+    if (atomic_load(&parent->refs) == 1) {
+        other = parent->parents[1];
+        parent = parent->parents[0];
+    }
+    left->loan = new_loan(parent, other);
+    right->loan = new_loan(parent, other);
+}
+
 INTRINSIC(split_at) {
     sl_slice *s = args[0];
     size_t i = *(size_t *)args[1];
     if (i > s->len)
         rt_abort("slice split out of bounds");
-    loan *left = NULL, *right = NULL;
-    if (s->loan) {
-        loan *parent = s->loan, *other = NULL;
-        // Consuming the last holder makes this intermediate loan unobservable.
-        if (atomic_load(&parent->refs) == 1) {
-            other = parent->parents[1];
-            parent = parent->parents[0];
-        }
-        left = new_loan(parent, other);
-        right = new_loan(parent, other);
-    }
     sl_slice *head = at(dst, dst_ty->fields[0].offset);
     sl_slice *tail = at(dst, dst_ty->fields[1].offset);
-    *head = (sl_slice){s->data, i, s->origin, left};
-    *tail = (sl_slice){at(s->data, i * item_ty->size), s->len - i, s->origin, right};
+    *head = (sl_slice){s->data, i, s->origin, NULL};
+    *tail = (sl_slice){at(s->data, i * item_ty->size), s->len - i, s->origin, NULL};
+}
+
+// A projection transfers the loan. Clear it before the caller drops the input.
+static sl_slice take_slice(sl_slice *source) {
+    sl_slice result = *source;
+    source->loan = NULL;
+    return result;
+}
+
+static size_t strided_count(size_t length, size_t step) {
+    return length ? 1 + (length - 1) / step : 0;
+}
+
+// A valid logical element always lies in the original allocation. For an
+// empty suffix use one past the last physical element. Multiplying the
+// logical length by the stride could overflow or pass the allocation end.
+static void *strided_at(const sl_strided *s, size_t index, size_t elem_size) {
+    size_t offset = index && index == s->view.len ? (index - 1) * s->stride + 1
+                                                   : index * s->stride;
+    return at(s->view.data, offset * elem_size);
+}
+
+INTRINSIC(__strided) {
+    size_t offset = *(size_t *)args[1], step = *(size_t *)args[2];
+    sl_slice view = take_slice(args[0]);
+    if (!step || offset > view.len)
+        rt_abort("invalid strided view offset or step");
+    view.data = at(view.data, offset * item_ty->size);
+    view.len = strided_count(view.len - offset, step);
+    *(sl_strided *)dst = (sl_strided){view, step};
+}
+
+INTRINSIC(__strided_mut) {
+    prelude___strided(dst, dst_ty, item_ty, args);
+}
+
+INTRINSIC(__strided_len) {
+    *(size_t *)dst = ((sl_strided *)args[0])->view.len;
+}
+
+INTRINSIC(__strided_stride) {
+    *(size_t *)dst = ((sl_strided *)args[0])->stride;
+}
+
+INTRINSIC(__strided_select) {
+    sl_strided *s = args[0];
+    size_t start = *(size_t *)args[1], end = *(size_t *)args[2], step = *(size_t *)args[3];
+    if (!step || start > end || end > s->view.len)
+        rt_abort("invalid strided selection");
+    size_t stride;
+    if (__builtin_mul_overflow(s->stride, step, &stride))
+        rt_abort("strided view stride overflow");
+    sl_slice view = take_slice(&s->view);
+    view.data = strided_at(s, start, item_ty->size);
+    view.len = strided_count(end - start, step);
+    *(sl_strided *)dst = (sl_strided){view, stride};
+}
+
+INTRINSIC(__strided_select_mut) {
+    prelude___strided_select(dst, dst_ty, item_ty, args);
+}
+
+INTRINSIC(__strided_slice) {
+    sl_strided *s = args[0];
+    size_t start = *(size_t *)args[1], count = *(size_t *)args[2];
+    if (start > s->view.len || count > s->view.len - start || (count > 1 && s->stride != 1))
+        rt_abort("invalid contiguous projection of strided view");
+    sl_slice view = take_slice(&s->view);
+    view.data = strided_at(s, start, item_ty->size);
+    view.len = count;
+    *(sl_slice *)dst = view;
+}
+
+INTRINSIC(__strided_slice_mut) {
+    prelude___strided_slice(dst, dst_ty, item_ty, args);
+}
+
+INTRINSIC(__split_strided) {
+    sl_strided *s = args[0];
+    size_t i = *(size_t *)args[1];
+    if (i > s->view.len)
+        rt_abort("strided split out of bounds");
+    sl_strided *head = at(dst, dst_ty->fields[0].offset);
+    sl_strided *tail = at(dst, dst_ty->fields[1].offset);
+    *head = *tail = *s;
+    head->view.loan = tail->view.loan = NULL;
+    head->view.len = i;
+    tail->view.data = strided_at(s, i, item_ty->size);
+    tail->view.len -= i;
+}
+
+INTRINSIC(__lanes_mut) {
+    size_t width = *(size_t *)args[1];
+    if (!width)
+        rt_abort("lane count must be positive");
+    *(sl_lanes *)dst = (sl_lanes){take_slice(args[0]), width, 0};
+}
+
+INTRINSIC(__lane_count) {
+    sl_lanes *lanes = args[0];
+    *(size_t *)dst = lanes->width - lanes->next;
+}
+
+INTRINSIC(__split_lane) {
+    sl_lanes *lanes = args[0];
+    if (lanes->next >= lanes->width)
+        rt_abort("no remaining lanes");
+    sl_strided *head = at(dst, dst_ty->fields[0].offset);
+    sl_lanes *tail = at(dst, dst_ty->fields[1].offset);
+    // A partial final frame can leave trailing lanes empty.
+    sl_slice view = lanes->source;
+    size_t start = lanes->next < view.len ? lanes->next : view.len;
+    view.data = at(view.data, start * item_ty->size);
+    view.len = strided_count(view.len - start, lanes->width);
+    *head = (sl_strided){view, lanes->width};
+    *tail = *lanes;
+    head->view.loan = tail->source.loan = NULL;
+    tail->next++;
 }
 
 INTRINSIC(recombine_slices) {
@@ -1085,9 +1211,10 @@ static size_t physical_row(const row_layout *rows, size_t i) {
     return rows->table ? rows->table->rows[rows->start + i] : rows->start + i * rows->step;
 }
 
-static rowview *make_rows(matrix *m, row_layout layout, loan *source) {
+// A pointer keeps the layout argument in a register across stacklet gates.
+static rowview *make_rows(matrix *m, const row_layout *layout, loan *source) {
     rowview *v = allocate(1, sizeof(*v));
-    *v = (rowview){m, source, layout};
+    *v = (rowview){m, source, *layout};
     return v;
 }
 
@@ -1149,7 +1276,7 @@ static rowview *take_prefix(rowview *v, size_t len) {
         part = v->layout;
         v->layout = detach_rows(&part, len, remaining);
     }
-    return make_rows(v->owner, part, retain_loan(v->source));
+    return make_rows(v->owner, &part, retain_loan(v->source));
 }
 
 static uint32_t try_stride(rowview *v, const size_t *layout) {
@@ -1189,7 +1316,7 @@ INTRINSIC(matrix_rows) {
     sl_ref *r = args[0];
     matrix *m = handle(r->data);
     row_layout all = {.len = m->rows, .step = 1};
-    set_handle(dst, make_rows(m, all, retain_loan(r->loan)));
+    set_handle(dst, make_rows(m, &all, retain_loan(r->loan)));
 }
 
 INTRINSIC(row_count) {
@@ -1344,7 +1471,7 @@ INTRINSIC(recombine_rows) {
         rt_abort("incomplete row coverage");
     check_disjoint(&v->layout, &w->layout, n);
     row_layout all = {.len = n, .step = 1};
-    set_handle(dst, make_rows(v->owner, all, merge_loans(v->source, w->source)));
+    set_handle(dst, make_rows(v->owner, &all, merge_loans(v->source, w->source)));
 }
 
 INTRINSIC(try_row_layout) {

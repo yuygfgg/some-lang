@@ -274,6 +274,10 @@ fn main() -> void {
 
 ## Exclusive slices
 
+Use `split_at` for consecutive regions. For regularly spaced elements,
+use [`/slice`](../../slice/README.md). Its [lane partition](../../slice/README.md#split_lanes_mut)
+gives each lane independent write access to its elements.
+
 ### `split_at`
 
 Partition a writable slice into two disjoint slices.
@@ -1009,6 +1013,7 @@ represents a separate choice for analysis. Use only inside an extern model.
 | [matrix.lang](matrix.lang) | Matrix construction, row access, layout and recombination |
 | [scalars.lang](scalars.lang) | Bit casts, signed integer parsing and program termination |
 | [slices.lang](slices.lang) | Splitting and recombining exclusive slices |
+| [strided.lang](strided.lang) | Internal sequence references and checked projections for [`/slice`](../../slice/README.md) |
 | [concurrency.lang](concurrency.lang) | Atomics, tasks, cancellation, shared storage and claims |
 | [ffi.lang](ffi.lang) | C handles and external models |
 

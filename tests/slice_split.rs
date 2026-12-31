@@ -104,6 +104,36 @@ fn main() -> void {\n\
 }\n";
 
 #[test]
+fn repeated_calls_can_lend_distinct_prefixes_of_the_same_remainder() {
+    program::run(
+        "split_helper.lang",
+        r#"
+        struct Cursor { rest: &mut [i64]; }
+
+        fn take(c: &mut Cursor) -> &mut [i64] {
+            let (head, tail) = split_at(move (*c).rest, 1);
+            (*c).rest = move tail;
+            move head
+        }
+
+        fn main() -> void {
+            let @xs = [1, 10, 100];
+            {
+                let @c = Cursor { rest: &mut xs[..] };
+                let left = take(&mut c);
+                let right = take(&mut c);
+                let a = &mut left[0];
+                let b = &mut right[0];
+                *a += *b;
+                *b = 0;
+            }
+            #written assert xs[0] == 11 && xs[1] == 0 && xs[2] == 100;
+        }
+        "#,
+    );
+}
+
+#[test]
 fn split_at_prefix_and_suffix_have_exact_lengths_contents_and_independent_use() {
     let (outcome, _) = run_checked("slice_split_uses.lang", SPLIT_USES);
     assert_eq!(returned_output(&outcome), b"121020302");

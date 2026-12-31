@@ -777,6 +777,9 @@ pub enum MustFact {
     BelongsTo(SlotId, DomainPortId),
     /// Two slots have the same source. Canonicalized ascending.
     SameSource(SlotId, SlotId),
+    /// The descriptor in this slot selects elements of one known array.
+    /// Different live instances of the same loan role can have different roots.
+    ViewRoot(SlotId, SlotId),
     /// A domain port exactly covers a fixed group mask.
     Covers(DomainPortId, GroupMask),
 }
@@ -894,6 +897,7 @@ impl fmt::Display for MustFact {
             MustFact::Separate(left, right) => write!(f, "Separate({left}, {right})"),
             MustFact::BelongsTo(slot, port) => write!(f, "BelongsTo({slot}, {port})"),
             MustFact::SameSource(left, right) => write!(f, "SameSource({left}, {right})"),
+            MustFact::ViewRoot(view, root) => write!(f, "ViewRoot({view}, {root})"),
             MustFact::Covers(port, groups) => write!(f, "Covers({port}, {groups})"),
         }
     }

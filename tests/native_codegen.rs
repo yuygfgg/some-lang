@@ -447,6 +447,167 @@ fn nested_borrowed_generators_need_no_heap_frame() {
 }
 
 #[test]
+fn zip_keeps_its_for_loop_cursor_in_an_inline_frame() {
+    let checked = check(
+        r#"
+        import /iter;
+        import /unwrap;
+        fn main() -> void {
+            let it: Frame<zip<&u8, &u8, Items<u8>, Items<u8>>> = zip("ab".items(), "xy".items());
+            let @moved = move it;
+            let (a, b) = moved.next().unwrap();
+            #first assert *a == 97 && *b == 120;
+            let (c, d) = moved.next().unwrap();
+            #second assert *c == 98 && *d == 121;
+        }
+        "#,
+        b"",
+    );
+    let ir = llvm(&checked, false);
+    assert!(!main_body(&checked, &ir).contains("@sl_generator("));
+}
+
+#[test]
+fn each_saved_reference_uses_its_own_parameter_on_every_resume() {
+    let checked = check(
+        r#"
+        import /unwrap;
+        gen values(@x: i64, @y: i64) -> i64 {
+            let a = &mut x;
+            let b = &mut y;
+            for (i in 0..3) {
+                *a += *b;
+                *b += 1;
+                yield *a;
+            }
+        }
+        fn main() -> void {
+            let @v = values(1, 2);
+            #first assert v.next().unwrap() == 3;
+            #second assert v.next().unwrap() == 6;
+            #third assert v.next().unwrap() == 10;
+        }
+        "#,
+        b"",
+    );
+    let ir = llvm(&checked, false);
+    assert!(!main_body(&checked, &ir).contains("@sl_generator("));
+}
+
+#[test]
+fn ambiguous_or_exported_parameter_borrows_keep_a_stable_frame() {
+    for source in [
+        r#"
+        gen select(@x: i64, @y: i64, side: bool) -> i64 {
+            let saved = if (side) { &mut x } else { &mut y };
+            for (i in 0..3) {
+                *saved += 1;
+                yield *saved;
+            }
+        }
+        fn main() -> void {
+            let @v = select(1, 2, true);
+            let @u = select(1, 2, false);
+            #first assert v.next().unwrap() == 2 && u.next().unwrap() == 3;
+            #second assert v.next().unwrap() == 3 && u.next().unwrap() == 4;
+        }
+        "#,
+        r#"
+        gen outgoing(@x: i64) -> &mut i64 {
+            let saved = &mut x;
+            yield &mut *saved;
+            *saved += 1;
+            yield &mut *saved;
+        }
+        fn main() -> void {
+            let @v = outgoing(4);
+            *v.next().unwrap() = 20;
+            #step assert *v.next().unwrap() == 21;
+        }
+        "#,
+    ] {
+        let checked = check(&format!("import /unwrap;\n{source}"), b"");
+        assert!(main_body(&checked, &llvm(&checked, false)).contains("@sl_generator("));
+    }
+}
+
+#[test]
+fn a_spent_cursor_borrow_cannot_reorder_cleanup_after_a_frame_move() {
+    let checked = check(
+        r#"
+        import /fmt/raw as out;
+        import /unwrap;
+        fn inc(n: &mut i64) -> i64 { *n += 1; *n }
+        gen values(@n: i64) -> i64 { yield inc(&mut n); }
+        struct Guard { id: i64; frame: Frame<values>; }
+        drop(g: &mut Guard) { out::write_i64((*g).id); }
+        fn main() -> void {
+            let @pair = (Guard { id: 1, frame: values(4) }, Guard { id: 0, frame: values(4) });
+            #first assert next(&mut pair.0.frame).unwrap() == 5;
+            pair.1 = move pair.0;
+            pair.0 = Guard { id: 2, frame: values(9) };
+        }
+        "#,
+        // Assignment drops 0. The moved frame has no loan on the new first
+        // field, so cleanup visits the two fields in their original order.
+        b"021",
+    );
+    let ir = llvm(&checked, false);
+    assert!(!main_body(&checked, &ir).contains("@sl_generator("));
+}
+
+#[test]
+fn references_into_cursor_fields_keep_the_frame_address_stable() {
+    for source in [
+        // The yielded value is the only holder of the field reference.
+        r#"
+        gen values(@c: Counter) -> &mut i64 {
+            yield lend(&mut c);
+            yield lend(&mut c);
+        }
+        fn main() -> void {
+            let @it = values(Counter { value: 4 });
+            let p = it.next().unwrap();
+            *p = 6;
+            drop p;
+            #second assert *it.next().unwrap() == 6;
+        }
+        "#,
+        // A later suspension saves a reference, even though the first does not.
+        r#"
+        gen values(@c: Counter) -> i64 {
+            yield c.value;
+            let saved = lend(&mut c);
+            yield *saved;
+            *saved += 1;
+            yield *saved;
+        }
+        fn main() -> void {
+            let @it = values(Counter { value: 4 });
+            #first assert it.next().unwrap() == 4;
+            #second assert it.next().unwrap() == 4;
+            #third assert it.next().unwrap() == 5;
+        }
+        "#,
+    ] {
+        let source = format!(
+            r#"
+            import /unwrap;
+            struct Counter {{ value: i64; }}
+            fn lend(c: &mut Counter) -> &mut i64 {{ &mut (*c).value }}
+            {source}
+            "#
+        );
+        let checked = check(&source, b"");
+        let ir = llvm(&checked, false);
+        assert!(
+            main_body(&checked, &ir).contains("@sl_generator("),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn returned_frame_survives_moves_and_stays_exhausted() {
     check(
         r#"

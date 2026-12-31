@@ -28,6 +28,9 @@ pub enum BuiltinType {
     Box,
     Matrix,
     RowView,
+    /// Opaque sequence targets. Only references carry their descriptors.
+    Strided,
+    Lanes,
     /// Compiler representation of `a..b`. Source syntax does not name it.
     Range,
     Frame,
@@ -39,12 +42,19 @@ pub enum BuiltinType {
 }
 
 impl BuiltinType {
+    /// A sequence descriptor is carried by the reference, never by its target.
+    pub const fn is_view_target(self) -> bool {
+        matches!(self, Self::Strided | Self::Lanes)
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             BuiltinType::Array => "Array",
             BuiltinType::Box => "Box",
             BuiltinType::Matrix => "Matrix",
             BuiltinType::RowView => "RowView",
+            BuiltinType::Strided => "__Strided",
+            BuiltinType::Lanes => "__Lanes",
             BuiltinType::Range => "Range",
             BuiltinType::Frame => "Frame",
             BuiltinType::Atomic => "Atomic",
@@ -1406,6 +1416,9 @@ impl Definitions {
         let message = match properties::well_formed(self, types, ty) {
             Err(PropertyError::StandaloneSlice { .. }) => {
                 "a slice type must appear behind a reference"
+            }
+            Err(PropertyError::StandaloneView { .. }) => {
+                "a sequence view target must appear directly behind a reference"
             }
             Err(PropertyError::InvalidAtomicScalar) => "Atomic requires an integer or bool",
             _ => return None,

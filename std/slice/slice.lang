@@ -1,0 +1,124 @@
+// Views describe logical elements. Only a contiguous region can become a slice.
+export struct StridedView<T> { private data: &__Strided<T>; }
+export struct StridedViewMut<T> { private data: &mut __Strided<T>; }
+export struct LanesMut<T> { private remaining: &mut __Lanes<T>; }
+
+export fn strided<T>(xs: &[T], offset: usize, stride: usize) -> StridedView<T> = .strided {
+    StridedView { data: __strided(xs, offset, stride) }
+}
+
+export fn strided_mut<T>(xs: &mut [T], offset: usize, stride: usize) -> StridedViewMut<T> = .strided_mut {
+    StridedViewMut { data: __strided_mut(move xs, offset, stride) }
+}
+
+export fn view_len<T>(v: StridedView<T>) -> usize = .len { __strided_len(v.data) }
+export fn view_stride<T>(v: StridedView<T>) -> usize = .stride { __strided_stride(v.data) }
+
+export fn at<T>(v: StridedView<T>, i: usize) -> &T = .at {
+    &__strided_slice(v.data, i, 1)[0]
+}
+
+export fn view_get<T>(v: StridedView<T>, i: usize) -> Option<&T> = .get {
+    if (i >= v.len()) { return Option::None; }
+    Option::Some(v.at(i))
+}
+
+export fn subview<T>(v: StridedView<T>, start: usize, end: usize) -> StridedView<T> = .subview {
+    StridedView { data: __strided_select(v.data, start, end, 1) }
+}
+
+export fn step_by<T>(v: StridedView<T>, step: usize) -> StridedView<T> = .step_by {
+    StridedView { data: __strided_select(v.data, 0, v.len(), step) }
+}
+
+export fn as_slice<T>(v: StridedView<T>) -> Option<&[T]> = .as_slice {
+    let n = v.len();
+    if (n > 1 && v.stride() != 1) { return Option::None; }
+    Option::Some(__strided_slice(v.data, 0, n))
+}
+
+// A read-only view borrows the writable view for the lifetime of the result.
+export fn as_view<T>(v: &StridedViewMut<T>) -> StridedView<T> = .as_view {
+    StridedView { data: &*(*v).data }
+}
+
+export fn mut_len<T>(v: &StridedViewMut<T>) -> usize = .len { __strided_len(&*(*v).data) }
+export fn mut_stride<T>(v: &StridedViewMut<T>) -> usize = .stride { __strided_stride(&*(*v).data) }
+
+export fn at_mut<T>(v: &mut StridedViewMut<T>, i: usize) -> &mut T = .at_mut {
+    &mut __strided_slice_mut(&mut *(*v).data, i, 1)[0]
+}
+
+export fn view_get_mut<T>(v: &mut StridedViewMut<T>, i: usize) -> Option<&mut T> = .get_mut {
+    if (i >= mut_len(&*v)) { return Option::None; }
+    Option::Some(at_mut(move v, i))
+}
+
+export fn subview_mut<T>(
+    v: &mut StridedViewMut<T>, start: usize, end: usize,
+) -> StridedViewMut<T> = .subview_mut {
+    StridedViewMut { data: __strided_select_mut(&mut *(*v).data, start, end, 1) }
+}
+
+export fn step_by_mut<T>(v: &mut StridedViewMut<T>, step: usize) -> StridedViewMut<T> = .step_by_mut {
+    let n = mut_len(&*v);
+    StridedViewMut { data: __strided_select_mut(&mut *(*v).data, 0, n, step) }
+}
+
+export fn as_mut_slice<T>(v: &mut StridedViewMut<T>) -> Option<&mut [T]> = .as_mut_slice {
+    let n = mut_len(&*v);
+    if (n > 1 && mut_stride(&*v) != 1) { return Option::None; }
+    Option::Some(__strided_slice_mut(&mut *(*v).data, 0, n))
+}
+
+export fn split_at_mut<T>(
+    v: StridedViewMut<T>, mid: usize,
+) -> (StridedViewMut<T>, StridedViewMut<T>) = .split_at {
+    let (a, b) = __split_strided(move v.data, mid);
+    (StridedViewMut { data: move a }, StridedViewMut { data: move b })
+}
+
+// Each split transfers one lane and leaves all later lanes in the cursor.
+export fn split_lanes_mut<T>(xs: &mut [T], width: usize) -> LanesMut<T> = .split_lanes_mut {
+    LanesMut { remaining: __lanes_mut(move xs, width) }
+}
+
+export fn lanes_len<T>(lanes: &LanesMut<T>) -> usize = .len {
+    __lane_count(&*(*lanes).remaining)
+}
+
+export fn take_lane<T>(lanes: &mut LanesMut<T>) -> Option<StridedViewMut<T>> = .take_lane {
+    if (lanes_len(&*lanes) == 0) { return Option::None; }
+    let (lane, rest) = __split_lane(move (*lanes).remaining);
+    (*lanes).remaining = move rest;
+    Option::Some(StridedViewMut { data: move lane })
+}
+
+impl<T> next<StridedViewMut<T>>(lanes: &mut LanesMut<T>) {
+    take_lane(move lanes)
+}
+
+export struct StridedItems<T> { private view: StridedView<T>; private index: usize; }
+export struct StridedItemsMut<T> { private view: &mut StridedViewMut<T>; private index: usize; }
+
+export fn view_items<T>(v: StridedView<T>) -> StridedItems<T> = .items {
+    StridedItems { view: v, index: 0 }
+}
+
+export fn items_mut<T>(v: &mut StridedViewMut<T>) -> StridedItemsMut<T> = .items_mut {
+    StridedItemsMut { view: move v, index: 0 }
+}
+
+impl<T> next<&T>(it: &mut StridedItems<T>) {
+    let i = (*it).index;
+    if (i == (*it).view.len()) { return Option::None; }
+    (*it).index += 1;
+    Option::Some((*it).view.at(i))
+}
+
+impl<T> next<&mut T>(it: &mut StridedItemsMut<T>) {
+    let i = (*it).index;
+    if (i == mut_len(&*(*it).view)) { return Option::None; }
+    (*it).index += 1;
+    Option::Some(at_mut(&mut *(*it).view, i))
+}

@@ -181,6 +181,18 @@ fn intrinsic_kind_registry_covers_every_registered_name() {
         ("__meta_exchange", IntrinsicKind::HostExchange),
         ("__mem_replace", IntrinsicKind::MemReplace),
         ("__append_bytes", IntrinsicKind::AppendBytes),
+        ("__strided", IntrinsicKind::Strided),
+        ("__strided_mut", IntrinsicKind::StridedMut),
+        ("__strided_len", IntrinsicKind::StridedLen),
+        ("__strided_stride", IntrinsicKind::StridedStride),
+        ("__strided_select", IntrinsicKind::StridedSelect),
+        ("__strided_select_mut", IntrinsicKind::StridedSelectMut),
+        ("__strided_slice", IntrinsicKind::StridedSlice),
+        ("__strided_slice_mut", IntrinsicKind::StridedSliceMut),
+        ("__split_strided", IntrinsicKind::SplitStrided),
+        ("__lanes_mut", IntrinsicKind::LanesMut),
+        ("__lane_count", IntrinsicKind::LaneCount),
+        ("__split_lane", IntrinsicKind::SplitLane),
         ("ffi_is_null", IntrinsicKind::FfiIsNull),
     ];
     assert_eq!(prelude.intrinsics.len(), expected.len());

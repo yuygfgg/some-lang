@@ -33,7 +33,11 @@ pub(super) fn vacancy_grant(
     }
     let grant = *grants.first()?;
     include_parent_loans(may, &mut grants);
-    if !loans_targeting(may, root).is_subset(&grants)
+    // A split leaves other exclusive grants on the same sequence root.
+    // Each grant outside this chain must select a disjoint region.
+    if loans_targeting(may, root)
+        .difference(&grants)
+        .any(|&other| !regions::separate_from(may, must, holder, other))
         || !reference_target_full(shape, must, root)
         || subtree_has_hole_except(shape, must, may, root, |key| {
             sibling(body, grant, source, key)

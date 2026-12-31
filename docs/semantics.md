@@ -1250,6 +1250,23 @@ promise automatic proofs or a constant-size representation for every classifier.
 Runtime validation is explicit in the checked operations. Representation changes
 must preserve the same capability contract and acceptance result.
 
+#### Strided slice views
+
+For a slice of length `n`, [`strided`](../std/slice/README.md#strided) and
+`strided_mut` select indices `offset + i * stride < n` for integers `i >= 0`.
+The offset must be at most `n`. The stride must be positive. A subview
+restricts the logical index range. Stepping multiplies the old stride by
+a positive factor. The product must fit in `usize`, even for an empty
+view. The view can expose a contiguous slice only for a unit stride or
+a selection of at most one element.
+
+[`split_lanes_mut`](../std/slice/README.md#split_lanes_mut) transfers an
+exclusive slice into a cursor with `width > 0` lanes. Lane `c` contains
+exactly the source indices `j` for which `j % width == c`. Taking a lane
+transfers those elements and leaves only the later lanes in the cursor.
+Empty lanes count toward the width. Taking another lane cannot invalidate
+an earlier view. All views retain the lifetime of the original storage.
+
 ### 6.7 In-Place Package Handoff
 
 A shared slot can hold control of a capability package while no execution frame

@@ -1,0 +1,97 @@
+import /iter;
+import /slice;
+import /unwrap;
+
+fn read_sample(xs: &[i64], offset: usize, stride: usize, i: usize) -> i64 {
+    let view = xs.strided(offset, stride);
+    *view.at(i)
+}
+
+fn select(xs: &[i64], stride: usize, start: usize, end: usize, step: usize) -> usize {
+    let all = __strided(xs, 0, stride);
+    let selection = __strided_select(all, start, end, step);
+    __strided_stride(selection)
+}
+
+fn run_length(xs: &[i64], stride: usize, start: usize, count: usize) -> usize {
+    let all = __strided(xs, 0, stride);
+    len(__strided_slice(all, start, count))
+}
+
+fn reborrow(xs: &mut [i64], stride: usize, step: usize) -> void {
+    let all = __strided_mut(move xs, 0, stride);
+    let n = __strided_len(&*all);
+    {
+        let sub = __strided_select_mut(&mut *all, 0, n, step);
+        let size = __strided_len(&*sub);
+        let inner = __strided_select_mut(&mut *sub, 0, size, 1);
+        if (size > 0) {
+            let item = __strided_slice_mut(&mut *inner, size - 1, 1);
+            item[0] += 1;
+        }
+        let empty = __strided_slice(&*inner, size, 0);
+        if (len(empty) != 0) { abort(); }
+    }
+    if (n > 0) {
+        let first = __strided_slice_mut(&mut *all, 0, 1);
+        first[0] *= 2;
+    }
+}
+
+fn first_two(xs: &mut [i64], width: usize) -> usize {
+    let lanes = __lanes_mut(move xs, width);
+    let (first, rest) = __split_lane(move lanes);
+    let (second, tail) = __split_lane(move rest);
+    let n = __strided_len(&*first);
+    let m = __strided_len(&*second);
+    if (n > 0 && m > 0) {
+        let a = __strided_slice_mut(move first, n - 1, 1);
+        let b = __strided_slice_mut(move second, m - 1, 1);
+        a[0] += b[0];
+        b[0] = 0;
+    }
+    __lane_count(&*tail)
+}
+
+fn partition(xs: &mut [i64], at: usize) -> void {
+    let all = __strided_mut(move xs, 0, 2);
+    let n = __strided_len(&*all);
+    let selection = __strided_select_mut(move all, 0, n, 2);
+    let (a, b) = __split_strided(move selection, at);
+    if (__strided_len(&*a) > 0) {
+        let first = __strided_slice_mut(move a, 0, 1);
+        first[0] = 7;
+    }
+    if (__strided_len(&*b) > 0) {
+        let last = __strided_slice_mut(move b, 0, 1);
+        last[0] = 9;
+    }
+}
+
+fn mix_stereo() -> void {
+    let @samples = [1, 10, 2, 20, 3];
+    {
+        let @lanes = split_lanes_mut(&mut samples[..], 2);
+        let @left = lanes.take_lane().unwrap();
+        let @right = lanes.take_lane().unwrap();
+        let @pairs = zip(left.items_mut(), right.items_mut());
+        for ((a, b) in &mut pairs) {
+            *a += *b;
+            *b = 0;
+        }
+    }
+    #mixed assert samples[0] == 11 && samples[1] == 0
+        && samples[2] == 22 && samples[3] == 0 && samples[4] == 3;
+}
+
+fn main() -> void {
+    mix_stereo();
+    let @pcm = [0, 1, 10, 100, 2, 20, 200, 3, 30, 0];
+    if (read_sample(&pcm[1..9], 1, 3, 2) != 30) { abort(); }
+    if (first_two(&mut pcm[1..9], 3) != 1) { abort(); }
+    if (pcm[7] != 33 || pcm[8] != 0 || pcm[6] != 200) { abort(); }
+    partition(&mut pcm[1..9], 1);
+    if (pcm[1] != 7 || pcm[5] != 9 || pcm[2] != 10) { abort(); }
+    if (select(&pcm[..], 2, 1, 5, 3) != 6) { abort(); }
+    if (run_length(&pcm[..], 3, 4, 0) != 0) { abort(); }
+}

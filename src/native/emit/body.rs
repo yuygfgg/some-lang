@@ -167,7 +167,22 @@ impl<'m, 'a> Function<'m, 'a> {
         for (id, decl) in self.body.iter_locals() {
             let ty = self.concrete(decl.ty);
             if let Some(step) = &self.generator {
-                let addr = step.frame.local(&mut self.module.ir, id);
+                let input = match &step.frame {
+                    generator::Frame::Inline { .. } => self.module.inline_frames[&self.body.id]
+                        .aliases
+                        .get(&id)
+                        .copied(),
+                    generator::Frame::Heap(_) => None,
+                };
+                let addr = if let Some(input) = input {
+                    // Recreate a saved reference in step-local storage. The
+                    // parameter's offset is stable even if the frame moved.
+                    let addr = self.module.storage(ty)?;
+                    self.module.ir.store(addr, self.local(input).addr);
+                    addr
+                } else {
+                    step.frame.local(&mut self.module.ir, id)
+                };
                 self.locals.push(Storage::new(addr, ty));
                 continue;
             }

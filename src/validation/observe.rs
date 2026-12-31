@@ -1795,8 +1795,27 @@ pub fn observe_parts(
             continue;
         }
         observation.may.insert(MayFact::live_loan(role));
+        let view_root = target_slots.first().filter(|&&slot| {
+            if target_slots.len() != 1 {
+                return false;
+            }
+            match interpretation
+                .slot_root(slot)
+                .and_then(|cell| storage.value(cell).ok())
+            {
+                Some(RuntimeValue::Array(_)) => true,
+                Some(RuntimeValue::Aggregate(value)) => matches!(
+                    value.shape,
+                    crate::runtime::value::AggregateShape::InlineArray { .. }
+                ),
+                _ => false,
+            }
+        });
         for holder in holder_slots {
             observation.may.insert(MayFact::held_by(role, holder));
+            if let Some(&target) = view_root {
+                observation.must.insert(MustFact::ViewRoot(holder, target));
+            }
         }
         for target in target_slots {
             observation.may.insert(MayFact::targets(role, target));

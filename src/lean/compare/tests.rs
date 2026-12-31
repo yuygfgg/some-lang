@@ -164,6 +164,50 @@ fn complete_programs() {
 }
 
 #[test]
+fn strided_views_preserve_physical_coordinates_and_lane_authority() {
+    let program = source("programs/strided.lang", "").unwrap();
+    let entry = |name| Entry::compile(&program, name).unwrap();
+    entry("main").text(&[], Unit);
+    let bounds = Aborts(BoundsFailure, None);
+    let overflow = Aborts(ArithmeticOverflow, None);
+    let max = "18446744073709551615";
+    let mut read = entry("read_sample");
+    read.text(&["[1,2,3,4]", "1", "2", "1"], Returns);
+    read.text(&["[1,2]", "1", max, "0"], Returns);
+    read.text(&["[1,2]", "2", "1", "0"], bounds);
+    read.text(&["[1,2]", max, "1", "0"], bounds);
+    let mut lanes = entry("first_two");
+    for xs in ["[]", "[8]", "[4,5]", "[4,5,6]", "[4,5,6,7,8]"] {
+        lanes.text(&[xs, "2"], Returns);
+        lanes.text(&[xs, "5"], Returns);
+    }
+    lanes.text(&["[1]", "0"], bounds);
+    lanes.text(&["[1]", "1"], bounds);
+    lanes.text(&["[1]", max], Returns);
+    let mut reborrow = entry("reborrow");
+    reborrow.text(&["[2,4,6,8,10]", "2", "2"], Unit);
+    reborrow.text(&["[1]", max, "1"], Unit);
+    reborrow.text(&["[]", max, "1"], Unit);
+    reborrow.text(&["[1]", max, "2"], overflow);
+    reborrow.text(&["[1]", max, "0"], bounds);
+    let mut partition = entry("partition");
+    partition.text(&["[]", "0"], Returns);
+    partition.text(&["[1,2,3,4,5]", "2"], Returns);
+    partition.text(&["[1,2,3,4,5]", "3"], bounds);
+    let mut slice = entry("run_length");
+    slice.text(&["[1,2,3]", "2", "1", "1"], Returns);
+    slice.text(&["[1,2,3]", "2", "0", "2"], bounds);
+    slice.text(&["[1,2,3]", "2", "2", "1"], bounds);
+    slice.text(&["[1]", max, "1", max], bounds);
+    let mut select = entry("select");
+    select.text(&["[]", "0", "0", "0", "1"], bounds);
+    select.text(&["[1]", "1", "0", "1", "0"], bounds);
+    select.text(&["[1]", "1", "1", "0", "1"], bounds);
+    select.text(&["[1]", max, "1", "1", "1"], Returns);
+    select.text(&["[]", max, "0", "0", "2"], overflow);
+}
+
+#[test]
 fn assertion_visits_use_the_executing_machine() {
     for name in [
         "atomic",

@@ -34,7 +34,7 @@ inductive Cell where
   | array (element : Ty) (capacity : Nat) (fields : List Nat)
   | boxed (element : Ty) (payload : Nat)
   | ref (mode : RefMode) (target : Nat)
-  | slice (mode : RefMode) (element : Ty) (start : Nat) (fields : List Nat)
+  | slice (mode : RefMode) (element : Ty) (start stride : Nat) (lanes : Option Nat) (fields : List Nat)
   | buffer (element : Ty) (fields : List Nat)
   | handle (kind : Runtime.HandleKind)
   | pointer (bits : Nat)
@@ -74,7 +74,7 @@ private def datum (s : Runtime.State) (ty : Ty) (value : Runtime.Datum) : Readba
   | .ref r, _ =>
     let _ ← liftM (Runtime.validateReference r s)
     if let some view := r.sequence then
-      return .slice r.mode view.element view.start (← view.cells.mapM number)
+      return .slice r.mode view.element view.start view.stride view.lanes (← view.cells.mapM number)
     return .ref r.mode (← number r.cell)
   | .handle kind _, _ => return .handle kind
   | .pointer bits, _ => return .pointer bits

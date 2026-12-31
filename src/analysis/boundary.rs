@@ -579,9 +579,9 @@ fn must_roles(fact: &MustFact) -> impl Iterator<Item = Role> {
         | MustFact::CanRead(slot)
         | MustFact::CanWrite(slot)
         | MustFact::BelongsTo(slot, _) => [Some(Slot(slot)), None],
-        MustFact::Separate(left, right) | MustFact::SameSource(left, right) => {
-            [Some(Slot(left)), Some(Slot(right))]
-        }
+        MustFact::Separate(left, right)
+        | MustFact::SameSource(left, right)
+        | MustFact::ViewRoot(left, right) => [Some(Slot(left)), Some(Slot(right))],
         MustFact::Covers(_, _) => [None, None],
     };
     roles.into_iter().flatten()
@@ -838,11 +838,12 @@ fn collect_boundary(
                 }
             }
         }
-        // Only two-slot relations can add a role to the component. A capture
-        // can carry a relation only if both endpoints are already selected.
+        // Follow membership in the same ownership domain. Separation is
+        // evidence about two reachable values, not an ownership edge.
+        // Following it could import a sibling task from a suspended caller.
         if !captured {
             for &fact in must.details() {
-                if let MustFact::Separate(a, b) | MustFact::SameSource(a, b) = fact {
+                if let MustFact::SameSource(a, b) = fact {
                     if roles.slots.contains(&a) || roles.slots.contains(&b) {
                         roles.include(Role::Slot(a), &mut pending);
                         roles.include(Role::Slot(b), &mut pending);
@@ -858,8 +859,7 @@ fn collect_boundary(
     // Every role can now be projected once, including the fields of slots
     // discovered through a chain of loans.
     let must = must.project(&roles.slots, &roles.storage, |fact| {
-        must_roles(fact).any(|r| roles.contains(r))
-            && (!captured || must_roles(fact).all(|r| roles.contains(r)))
+        !matches!(fact, MustFact::Covers(..)) && must_roles(fact).all(|r| roles.contains(r))
     });
     (
         Component {
@@ -1193,6 +1193,9 @@ impl ValueMap {
             MustFact::BelongsTo(slot, port) => MustFact::belongs_to(rename_slot(slot), port),
             MustFact::SameSource(left, right) => {
                 MustFact::same_source(rename_slot(left), rename_slot(right))
+            }
+            MustFact::ViewRoot(view, root) => {
+                MustFact::ViewRoot(rename_slot(view), rename_slot(root))
             }
             other => other,
         }

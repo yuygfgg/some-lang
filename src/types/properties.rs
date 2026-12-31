@@ -126,6 +126,9 @@ pub enum PropertyError {
     StandaloneSlice {
         found: TypeId,
     },
+    StandaloneView {
+        found: TypeId,
+    },
     InvalidAtomicScalar,
     UnknownCallable(CallableSignatureId),
 }
@@ -174,6 +177,9 @@ impl fmt::Display for PropertyError {
             ),
             PropertyError::StandaloneSlice { found } => {
                 write!(f, "type {found} is a standalone slice")
+            }
+            PropertyError::StandaloneView { found } => {
+                write!(f, "type {found} is a standalone sequence view target")
             }
             PropertyError::InvalidAtomicScalar => f.write_str("Atomic requires an integer or bool"),
             PropertyError::UnknownCallable(signature) => {
@@ -538,7 +544,7 @@ pub fn is_standalone_slice(types: &TypeInterner, ty: TypeId) -> bool {
 
 /// Validate declaration-shape invariants that do not require a body.
 ///
-/// A slice is well formed only while it is behind a reference. Nominal
+/// A sequence target must appear directly behind a reference. Nominal
 /// references must name a collected definition and use its exact arity.
 pub fn well_formed(
     definitions: &Definitions,
@@ -582,18 +588,18 @@ fn well_formed_inner(
         }
         TypeKind::Tuple(elements) => {
             for element in elements {
-                well_formed_inner(definitions, types, *element, behind_reference)?;
+                well_formed_inner(definitions, types, *element, false)?;
             }
             Ok(())
         }
         TypeKind::InlineArray { element, .. } => {
-            well_formed_inner(definitions, types, *element, behind_reference)
+            well_formed_inner(definitions, types, *element, false)
         }
         TypeKind::Slice { element } => {
             if !behind_reference {
                 return Err(PropertyError::StandaloneSlice { found: ty });
             }
-            well_formed_inner(definitions, types, *element, true)
+            well_formed_inner(definitions, types, *element, false)
         }
         TypeKind::Reference { target, .. } => well_formed_inner(definitions, types, *target, true),
         TypeKind::Nominal {
@@ -610,6 +616,13 @@ fn well_formed_inner(
                     actual: arguments.len(),
                 });
             }
+            if !behind_reference
+                && definition
+                    .builtin()
+                    .is_some_and(BuiltinType::is_view_target)
+            {
+                return Err(PropertyError::StandaloneView { found: ty });
+            }
             if definition.builtin() == Some(BuiltinType::Atomic)
                 && !matches!(
                     types.get(arguments[0]),
@@ -619,7 +632,7 @@ fn well_formed_inner(
                 return Err(PropertyError::InvalidAtomicScalar);
             }
             for argument in arguments {
-                well_formed_inner(definitions, types, *argument, behind_reference)?;
+                well_formed_inner(definitions, types, *argument, false)?;
             }
             Ok(())
         }

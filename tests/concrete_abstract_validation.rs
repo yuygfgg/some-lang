@@ -183,6 +183,50 @@ fn split_slice_children_retain_the_source_and_distinct_loan_roles() {
 }
 
 #[test]
+fn split_lanes_and_their_subviews_keep_distinct_loan_roles() {
+    coverage(
+        "lane_roles.lang",
+        r#"
+        fn main() -> void {
+            let @data = [0, 1, 2, 3, 4];
+            let (left, rest) = __split_lane(__lanes_mut(&mut data[..], 2));
+            let (right, _) = __split_lane(move rest);
+            let (_, tail) = __split_strided(move left, 1);
+            let x = __strided_slice_mut(move tail, 0, 1);
+            let y = __strided_slice_mut(move right, 1, 1);
+            #positions assert x[0] == 2 && y[0] == 3;
+        }
+        "#,
+    );
+}
+
+#[test]
+fn views_from_a_shared_split_site_keep_their_own_arrays() {
+    coverage(
+        "two_sources.lang",
+        r#"
+        import /slice;
+        import /unwrap;
+
+        fn main() -> void {
+            let @a = [1, 2, 3];
+            let @x = split_lanes_mut(&mut a[..], 2);
+            let @first = x.take_lane().unwrap();
+            {
+                let @b = [4, 5, 6];
+                let @y = split_lanes_mut(&mut b[..], 2);
+                let @second = y.take_lane().unwrap();
+                let p = first.at_mut(0);
+                let q = second.at_mut(0);
+                #both assert *p == 1 && *q == 4;
+            }
+            #remaining assert *first.at_mut(1) == 3;
+        }
+        "#,
+    );
+}
+
+#[test]
 fn returned_slice_reborrows_name_the_sequence_even_after_the_callee_exits() {
     for array in ["Array<i64>", "[i64; 3]"] {
         coverage(

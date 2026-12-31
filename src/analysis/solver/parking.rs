@@ -470,6 +470,18 @@ fn intrinsic_no_park(kind: IntrinsicKind) -> bool {
             | Abort
             | SplitAt
             | RecombineSlices
+            | Strided
+            | StridedMut
+            | StridedLen
+            | StridedStride
+            | StridedSelect
+            | StridedSelectMut
+            | StridedSlice
+            | StridedSliceMut
+            | SplitStrided
+            | LanesMut
+            | LaneCount
+            | SplitLane
             | AtomicNew
             | AtomicLoad
             | AtomicStore

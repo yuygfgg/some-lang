@@ -86,7 +86,9 @@ private def mode : Force RefMode β
 private def sequence (s : Sequence) (k : Sequence → β) : β :=
   number s.allocation fun a => number s.source fun src =>
   array number s.elements fun xs => number s.start fun i => number s.length fun n =>
-  ty s.element fun t => number s.descriptor fun d => k ⟨a, src, xs, i, n, t, d⟩
+  ty s.element fun t => number s.descriptor fun d =>
+  number s.stride fun step => optional number s.lanes fun lanes =>
+  k ⟨a, src, xs, i, n, t, d, step, lanes⟩
 
 private def reference (r : Reference) (k : Reference → β) : β :=
   number r.cell fun id => number r.allocation fun a => mode r.mode fun m =>

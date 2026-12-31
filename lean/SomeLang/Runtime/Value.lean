@@ -13,8 +13,10 @@ inductive HandleKind where
   | generator | task | taskGroup | atomic | shared | claim | matrix | rowView
   deriving Repr, BEq, DecidableEq, Inhabited
 
-/-- A slice retains the identity and original order of the complete sequence.
-An empty slice still needs its source allocation to remain live. -/
+/-- A view retains the identity and physical order of the complete sequence.
+`start` is a physical offset. `length` counts the accessible elements.
+For a lane set, `stride` is the original row width and `lanes` counts the
+remaining columns. An empty view still needs a live source allocation. -/
 structure Sequence where
   allocation : Nat
   source : Nat
@@ -23,10 +25,21 @@ structure Sequence where
   length : Nat
   element : Ty
   descriptor : Nat
+  stride : Nat := 1
+  lanes : Option Nat := none
   deriving Repr, BEq, Inhabited
 
+def Sequence.contiguous (s : Sequence) : Bool :=
+  s.stride == 1 && s.lanes.isNone
+
+def Sequence.position (s : Sequence) (i : Nat) : Nat :=
+  match s.lanes with
+  | none => s.start + i * s.stride
+  | some n => s.start + (i / n) * s.stride + (i % n)
+
 def Sequence.cells (s : Sequence) : List Nat :=
-  (s.elements.extract s.start (s.start + s.length)).toList
+  if s.contiguous then (s.elements.extract s.start (s.start + s.length)).toList
+  else (List.range s.length).filterMap fun i => s.elements[s.position i]?
 
 def Sequence.target (s : Sequence) : Nat :=
   if s.length == 0 then s.descriptor else s.elements[s.start]?.getD s.descriptor

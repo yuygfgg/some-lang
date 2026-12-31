@@ -91,7 +91,8 @@ impl Function<'_, '_> {
                     .definitions
                     .intrinsic(*id)
                     .ok_or("unregistered intrinsic")?;
-                match intrinsic.intrinsic_kind {
+                let kind = intrinsic.intrinsic_kind;
+                match kind {
                     IntrinsicKind::TaskGroupNew => {
                         let group = self.module.ir.call("sl_scope_new", Ptr, &[]);
                         self.module.ir.store(dst.addr, group);
@@ -135,6 +136,21 @@ impl Function<'_, '_> {
                         );
                     }
                     _ => self.prelude(intrinsic.name, dst, types.first().copied(), &args)?,
+                }
+                // A descriptor split only needs fresh loan identities in a
+                // program that can observe them through recombine_slices.
+                if self.module.track_loans
+                    && matches!(
+                        kind,
+                        IntrinsicKind::SplitAt
+                            | IntrinsicKind::SplitStrided
+                            | IntrinsicKind::SplitLane
+                    )
+                {
+                    let pair = self.module.descriptor(dst.ty)?;
+                    self.module
+                        .ir
+                        .call("rt_split_loans", Void, &[args[0].addr, dst.addr, pair]);
                 }
                 self.end_args(&args)?;
             }

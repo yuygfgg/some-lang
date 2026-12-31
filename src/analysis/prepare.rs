@@ -3277,9 +3277,11 @@ fn sequence_element_type(
         } => {
             let definition = definitions.type_def(*definition)?;
             match definition.builtin()? {
-                BuiltinType::Array | BuiltinType::Matrix | BuiltinType::RowView => {
-                    arguments.first().copied()
-                }
+                BuiltinType::Array
+                | BuiltinType::Matrix
+                | BuiltinType::RowView
+                | BuiltinType::Strided
+                | BuiltinType::Lanes => arguments.first().copied(),
                 BuiltinType::Box => {
                     let payload = arguments.first().copied()?;
                     sequence_element_type(types, definitions, payload)
@@ -4545,25 +4547,32 @@ pub(crate) fn prepare_body_layout(
             block,
             u32::try_from(basic_block.operations.len()).unwrap_or(u32::MAX),
         );
-        if matches!(kind, Some(IntrinsicKind::SplitAt)) {
+        if matches!(
+            kind,
+            Some(IntrinsicKind::SplitAt | IntrinsicKind::SplitStrided | IntrinsicKind::SplitLane)
+        ) {
             let roles = SplitAtRoles::new(
                 roles.alloc_loan_role()?,
                 roles.alloc_loan_role()?,
                 roles.alloc_allocation_role()?,
             );
-            let boundary = arguments
-                .get(1)
-                .and_then(|arg| arg.operand.as_local())
-                .and_then(|local| constant_indices.get(&local))
-                .map_or(ViewStart::Unknown, |&n| ViewStart::Relative(n));
-            builder
-                .shape
-                .view_starts
-                .insert(roles.prefix_loan, ViewStart::Relative(0));
-            builder
-                .shape
-                .view_starts
-                .insert(roles.suffix_loan, boundary);
+            // Only a contiguous split expresses its boundary in physical elements.
+            // Strided halves and lanes still have the same disjoint loan roles.
+            if kind == Some(IntrinsicKind::SplitAt) {
+                let boundary = arguments
+                    .get(1)
+                    .and_then(|arg| arg.operand.as_local())
+                    .and_then(|local| constant_indices.get(&local))
+                    .map_or(ViewStart::Unknown, |&n| ViewStart::Relative(n));
+                builder
+                    .shape
+                    .view_starts
+                    .insert(roles.prefix_loan, ViewStart::Relative(0));
+                builder
+                    .shape
+                    .view_starts
+                    .insert(roles.suffix_loan, boundary);
+            }
             builder = builder.split_at_roles(point, roles);
             if let Some(slot) = body
                 .place(*destination)

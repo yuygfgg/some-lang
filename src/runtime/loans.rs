@@ -131,6 +131,8 @@ impl LoanInstance {
 #[derive(Debug)]
 pub struct LoanStore {
     loans: BTreeMap<LoanInstanceId, LoanInstance>,
+    /// Grants whose delegated cells may have changed since the last cleanup.
+    pending: BTreeSet<LoanInstanceId>,
     /// Alternate layouts for the observation hook. A returned loan can
     /// outlive the activation that created it.
     pub(crate) origin_layouts: BTreeMap<LoanInstanceId, usize>,
@@ -142,6 +144,7 @@ impl LoanStore {
     pub fn new() -> Self {
         Self {
             loans: BTreeMap::new(),
+            pending: BTreeSet::new(),
             origin_layouts: BTreeMap::new(),
             next: IdCounter::new(),
         }
@@ -199,6 +202,7 @@ impl LoanStore {
         })?;
         let mut holders = BTreeSet::new();
         holders.insert(holder);
+        self.pending.extend(&parents);
         self.loans.insert(
             id,
             LoanInstance {
@@ -262,6 +266,13 @@ impl LoanStore {
         }
     }
 
+    fn changing_footprint(&mut self, id: LoanInstanceId) -> Option<&mut LoanInstance> {
+        let loan = self.loans.get_mut(&id)?;
+        self.pending.insert(id);
+        self.pending.extend(&loan.parents);
+        Some(loan)
+    }
+
     /// Remove cells from a loan's access target.
     ///
     /// Moving a value out of a referenced place transports the value's
@@ -269,7 +280,7 @@ impl LoanStore {
     /// the loan target would make later cleanup of the moved value look like
     /// destroying an externally borrowed region.
     pub fn remove_target_cells(&mut self, id: LoanInstanceId, cells: &BTreeSet<CellId>) {
-        if let Some(loan) = self.loans.get_mut(&id) {
+        if let Some(loan) = self.changing_footprint(id) {
             for cell in cells {
                 Arc::make_mut(&mut loan.target.cells).remove(cell);
             }
@@ -278,7 +289,7 @@ impl LoanStore {
 
     /// Remove cells from a loan's relocation-required address set.
     pub fn remove_address_cells(&mut self, id: LoanInstanceId, cells: &BTreeSet<CellId>) {
-        if let Some(loan) = self.loans.get_mut(&id) {
+        if let Some(loan) = self.changing_footprint(id) {
             for cell in cells {
                 loan.address_requirements.remove(cell);
             }
@@ -290,14 +301,14 @@ impl LoanStore {
     /// Installing a fresh value into a referenced vacant place makes its
     /// components part of the place again, so the loan resumes covering them.
     pub fn add_target_cells(&mut self, id: LoanInstanceId, cells: &BTreeSet<CellId>) {
-        if let Some(loan) = self.loans.get_mut(&id) {
+        if let Some(loan) = self.changing_footprint(id) {
             Arc::make_mut(&mut loan.target.cells).extend(cells.iter().copied());
         }
     }
 
     /// Add cells to a loan's relocation-required address set.
     pub fn add_address_cells(&mut self, id: LoanInstanceId, cells: &BTreeSet<CellId>) {
-        if let Some(loan) = self.loans.get_mut(&id) {
+        if let Some(loan) = self.changing_footprint(id) {
             loan.address_requirements.extend(cells.iter().copied());
         }
     }
@@ -309,7 +320,7 @@ impl LoanStore {
     /// the backing elements but only require the handle's address: growing the
     /// array relocates elements without moving the handle.
     pub fn set_address_requirements(&mut self, id: LoanInstanceId, cells: BTreeSet<CellId>) {
-        if let Some(loan) = self.loans.get_mut(&id) {
+        if let Some(loan) = self.changing_footprint(id) {
             loan.address_requirements = cells;
         }
     }
@@ -484,18 +495,9 @@ impl LoanStore {
         holder: ValueOccurrenceId,
         trace: &mut TraceSink,
     ) -> Vec<LoanInstanceId> {
-        let affected: Vec<LoanInstanceId> = self
-            .loans
-            .values()
-            .filter(|loan| loan.holders.contains(&holder))
-            .map(|loan| loan.id)
-            .collect();
-        for id in affected {
-            if let Some(loan) = self.loans.get_mut(&id) {
-                loan.holders.remove(&holder);
-            }
-        }
-        self.prune_empty(trace)
+        self.end_holders(trace, |holders| {
+            holders.remove(&holder);
+        })
     }
 
     /// End loans inside a cleanup target while treating `authority` and its
@@ -552,28 +554,27 @@ impl LoanStore {
         // References stored inside the target end even when their loan names a
         // different target (an outgoing reference). References outside the
         // target keep their loans alive.
-        let affected: Vec<LoanInstanceId> = self
-            .loans
-            .values()
-            .filter(|loan| {
-                loan.holders
-                    .iter()
-                    .any(|holder| internal_holders.contains(holder))
-            })
-            .map(|loan| loan.id)
-            .collect();
-        for id in affected {
-            if let Some(loan) = self.loans.get_mut(&id) {
-                loan.holders
-                    .retain(|holder| !internal_holders.contains(holder));
-            }
-        }
-        Ok(self.prune_empty(trace))
+        Ok(self.end_holders(trace, |holders| {
+            holders.retain(|holder| !internal_holders.contains(holder));
+        }))
     }
 
-    /// Remove all empty loans, ending children before parents.
-    fn prune_empty(&mut self, trace: &mut TraceSink) -> Vec<LoanInstanceId> {
+    /// Remove holders before pruning loans, ending children before parents.
+    fn end_holders(
+        &mut self,
+        trace: &mut TraceSink,
+        release: impl Fn(&mut BTreeSet<ValueOccurrenceId>),
+    ) -> Vec<LoanInstanceId> {
+        for loan in self.loans.values_mut().filter(|loan| loan.is_live()) {
+            release(&mut loan.holders);
+            if !loan.is_live() {
+                self.pending.insert(loan.id);
+            }
+        }
         let mut ended = Vec::new();
+        if self.pending.is_empty() {
+            return ended;
+        }
         loop {
             let next = self
                 .loans
@@ -588,6 +589,8 @@ impl LoanStore {
             let Some(loan) = self.loans.remove(&id) else {
                 break;
             };
+            self.pending.remove(&id);
+            self.pending.extend(&loan.parents);
             self.origin_layouts.remove(&id);
             trace.push(super::trace::TraceEvent::BorrowEnded { loan: id });
             for obligation in &loan.restoration {
@@ -599,17 +602,13 @@ impl LoanStore {
             }
             ended.push(id);
         }
-        // Once the last holder ends, only surviving children can exercise
-        // the grant. Narrow children first so a grandchild that points to a
-        // single field does not keep unrelated sibling fields suspended.
-        let parents: Vec<_> = self
-            .loans
-            .values()
-            .rev()
-            .filter(|loan| loan.holders.is_empty())
-            .map(|loan| loan.id)
-            .collect();
-        for parent in parents {
+        // Children have newer IDs than their parents. A live holder keeps
+        // the full grant, so releasing a single sample does not rebuild
+        // the footprints of every ancestor of its lane.
+        while let Some(parent) = self.pending.pop_last() {
+            if self.loans.get(&parent).is_none_or(LoanInstance::is_live) {
+                continue;
+            }
             let delegated: BTreeSet<_> = self
                 .loans
                 .values()
@@ -626,7 +625,10 @@ impl LoanStore {
             {
                 loan.address_requirements
                     .retain(|cell| delegated.contains(cell));
-                loan.target = ConcreteFootprint::from_cells(delegated);
+                if delegated.len() < loan.target.cells().len() {
+                    loan.target = ConcreteFootprint::from_cells(delegated);
+                    self.pending.extend(&loan.parents);
+                }
             }
         }
         ended

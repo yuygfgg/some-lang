@@ -77,6 +77,7 @@ If the device sends data continuously through a pipe, the scope of the statistic
 | `/path` | Work with path components and normalize paths |
 | `/random` | Sample and shuffle with a reproducible generator |
 | `/regex` | CPython-style regular expressions for text and bytes, including compile-time literals |
+| `/slice` | Strided views, element cursors and disjoint writable lanes |
 | `/sql` | Typed queries, joins, aggregates and result cursors |
 | `/sqlite` | SQLite connections, prepared statements and transactions |
 | `/string` | Owned UTF-8 text and byte-slice operations |

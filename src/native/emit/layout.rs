@@ -6,13 +6,11 @@ use super::{
     Module, Result,
 };
 use crate::ids::{BodyId, TypeId};
-use crate::mir::{BodyKind, OperationKind, Projection, TypedBody};
 use crate::types::{
-    BuiltinType, FloatType, IntTypeExt, InternalType, TypeDefKind, TypeInterner, TypeKind,
+    markers, BuiltinType, FloatType, IntTypeExt, InternalType, TypeDefKind, TypeKind,
     TypeSubstitution,
 };
 use llvm_sys::LLVMIntPredicate::LLVMIntEQ;
-use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 // Bound the size of each unoptimized move, including frames inside other frames.
@@ -121,62 +119,26 @@ impl Layout {
     }
 }
 
-// Taking the address of a frame local can pin it across a suspension.
-// Reborrowing through an incoming reference keeps the target outside the frame.
-fn borrows_local(body: &TypedBody) -> bool {
-    body.iter_blocks()
-        .flat_map(|(_, block)| &block.operations)
-        .any(|op| match op.kind {
-            OperationKind::Borrow { source, .. } => !matches!(
-                body.places[source].projections.first(),
-                Some(Projection::Dereference)
-            ),
-            _ => false,
-        })
-}
-
-// Start with scalar and borrowed fields. A nested frame qualifies only once
-// its own body qualifies. Recursive frames therefore keep the handle ABI.
-pub(super) fn movable_frames(
-    types: &TypeInterner,
-    bodies: &BTreeMap<BodyId, &TypedBody>,
-) -> BTreeSet<BodyId> {
-    fn movable(types: &TypeInterner, ty: TypeId, known: &BTreeSet<BodyId>) -> bool {
-        match types.resolve(ty) {
-            TypeKind::Bool
-            | TypeKind::Integer(_)
-            | TypeKind::Float(_)
-            | TypeKind::Void
-            | TypeKind::Never
-            | TypeKind::Reference { .. } => true,
-            TypeKind::Tuple(fields) => fields.iter().all(|&ty| movable(types, ty, known)),
-            TypeKind::GeneratorFrame { body, .. } => known.contains(body),
-            _ => false,
-        }
-    }
-    let mut pending: Vec<_> = bodies
-        .values()
-        .copied()
-        .filter(|b| b.kind == BodyKind::Generator && !borrows_local(b))
-        .collect();
-    let mut known = BTreeSet::new();
-    loop {
-        let old = known.len();
-        pending.retain(|b| {
-            if b.iter_locals().all(|(_, l)| movable(types, l.ty, &known)) {
-                known.insert(b.id);
-                false
-            } else {
-                true
-            }
-        });
-        if known.len() == old {
-            return known;
-        }
-    }
-}
-
 impl Module<'_> {
+    // These references share sl_slice's loan and origin fields. The extra
+    // words stay with the descriptor across calls, moves and reborrows.
+    pub(super) fn opaque_view_size(&self, target: TypeId) -> Option<u64> {
+        let TypeKind::Nominal { definition, .. } = self.types.resolve(target) else {
+            return None;
+        };
+        match self
+            .checked
+            .program
+            .definitions
+            .type_def(*definition)?
+            .builtin()?
+        {
+            BuiltinType::Strided => Some(40),
+            BuiltinType::Lanes => Some(48),
+            _ => None,
+        }
+    }
+
     pub(super) fn frame_locals(
         &mut self,
         body: BodyId,
@@ -202,7 +164,8 @@ impl Module<'_> {
     }
 
     fn frame_layout(&mut self, body: BodyId, arguments: &[TypeId]) -> Result<Layout> {
-        if self.movable_frames.contains(&body) {
+        if let Some(plan) = self.inline_frames.get(&body) {
+            let inputs = plan.input_count;
             // State is field zero. All other fields use the generator's local order.
             let mut fields = vec![self.types.i32()];
             fields.extend(self.frame_locals(body, arguments)?);
@@ -213,6 +176,11 @@ impl Module<'_> {
                 // Keep its fields visible for dependency discovery only.
                 frame.kind = Kind::InlineFrame;
                 frame.leaves = 1;
+                if let Some(inputs) = inputs {
+                    // Only the state and parameters belong in the dependency
+                    // descriptor. A spent temporary can still contain an old address.
+                    frame.count = (1 + inputs) as u32;
+                }
                 return Ok(frame);
             }
         }
@@ -233,12 +201,16 @@ impl Module<'_> {
             TypeKind::Slice { element } => {
                 Layout::new(Kind::Slice, 32, 8, self.track_loans).elements(element, 1)
             }
-            TypeKind::Reference { target, .. }
-                if matches!(self.types.resolve(target), TypeKind::Slice { .. }) =>
-            {
-                return self.layout(target);
+            TypeKind::Reference { target, .. } => {
+                if matches!(self.types.resolve(target), TypeKind::Slice { .. }) {
+                    return self.layout(target);
+                }
+                match self.opaque_view_size(target) {
+                    Some(size) => Layout::new(Kind::Slice, size, 8, self.track_loans),
+                    None => Layout::new(Kind::Ref, 16, 8, self.track_loans),
+                }
             }
-            TypeKind::Reference { .. } | TypeKind::Internal(InternalType::CallableEnvironment) => {
+            TypeKind::Internal(InternalType::CallableEnvironment) => {
                 Layout::new(Kind::Ref, 16, 8, self.track_loans)
             }
             TypeKind::Internal(_) => Layout::scalar(8),
@@ -355,6 +327,9 @@ impl Module<'_> {
                         BuiltinType::RowView => {
                             Layout::handle(Kind::Rows).elements(arguments[0], 1)
                         }
+                        BuiltinType::Strided | BuiltinType::Lanes => {
+                            return Err("a sequence target requires a reference".into())
+                        }
                         BuiltinType::Frame => Layout::handle(Kind::Generator),
                         BuiltinType::Range => self.record(vec![arguments[0]; 2], None)?,
                     },
@@ -364,11 +339,8 @@ impl Module<'_> {
                 return Err(format!("unresolved native type parameter {id}"))
             }
         };
-        layout.independent = crate::types::markers::independent_cleanup(
-            &self.checked.program.definitions,
-            &self.types,
-            ty,
-        );
+        layout.independent =
+            markers::independent_cleanup(&self.checked.program.definitions, &self.types, ty);
         let layout = Rc::new(layout);
         self.layouts.insert(ty, layout.clone());
         Ok(layout)
@@ -454,7 +426,7 @@ impl Module<'_> {
         let count = if inline { layout.count } else { 0 };
         let mut fields = Vec::new();
         if inline {
-            for field in &layout.fields {
+            for field in layout.fields.iter().take(count as usize) {
                 let child = self.descriptor(field.ty)?;
                 let ir = &self.ir;
                 fields.push(ir.constant_struct(&mut [

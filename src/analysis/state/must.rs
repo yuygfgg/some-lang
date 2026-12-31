@@ -338,9 +338,9 @@ impl MustSet {
             word.bits != 0
         });
         self.details.retain(|fact| match *fact {
-            MustFact::Separate(left, right) | MustFact::SameSource(left, right) => {
-                left != slot && right != slot
-            }
+            MustFact::Separate(left, right)
+            | MustFact::SameSource(left, right)
+            | MustFact::ViewRoot(left, right) => left != slot && right != slot,
             MustFact::BoolValue(s, _) | MustFact::BelongsTo(s, _) => s != slot,
             _ => value_detail_slot(fact) != Some(slot),
         });

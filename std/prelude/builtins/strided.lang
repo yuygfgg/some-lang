@@ -1,0 +1,26 @@
+// Only references can name these sequence targets. The /slice module
+// exposes the views and cursors that hold the references.
+struct __Strided<T>;
+struct __Lanes<T>;
+
+// Select every step-th element starting at offset. The step must be positive.
+fn __strided<T>(xs: &[T], offset: usize, step: usize) -> &__Strided<T>;
+fn __strided_mut<T>(xs: &mut [T], offset: usize, step: usize) -> &mut __Strided<T>;
+fn __strided_len<T>(xs: &__Strided<T>) -> usize;
+fn __strided_stride<T>(xs: &__Strided<T>) -> usize;
+
+// Select logical indices in [start, end) with a positive step.
+// The product of both strides must fit in usize.
+fn __strided_select<T>(xs: &__Strided<T>, start: usize, end: usize, step: usize) -> &__Strided<T>;
+fn __strided_select_mut<T>(xs: &mut __Strided<T>, start: usize, end: usize, step: usize) -> &mut __Strided<T>;
+
+// Expose a contiguous run. A non-unit stride allows at most one element.
+fn __strided_slice<T>(xs: &__Strided<T>, start: usize, count: usize) -> &[T];
+fn __strided_slice_mut<T>(xs: &mut __Strided<T>, start: usize, count: usize) -> &mut [T];
+fn __split_strided<T>(xs: &mut __Strided<T>, at: usize) -> (&mut __Strided<T>, &mut __Strided<T>);
+
+// Partition by index modulo width. Each split consumes the remaining
+// lanes and returns the next lane and the disjoint remainder.
+fn __lanes_mut<T>(xs: &mut [T], width: usize) -> &mut __Lanes<T>;
+fn __lane_count<T>(xs: &__Lanes<T>) -> usize;
+fn __split_lane<T>(xs: &mut __Lanes<T>) -> (&mut __Strided<T>, &mut __Lanes<T>);

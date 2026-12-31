@@ -164,19 +164,95 @@ private def unbox (arg : Operand) (dst : Nat) : Eval Unit := do
   relocate payload dst
   releaseAllocation owner
 
-private def splitAt (arg boundary : Operand) (dst : Nat) : Eval Unit := do
-  let n ← indexValue boundary
+private def takeSequence (arg : Operand) (dst : Nat) (mode : RefMode) :
+    Eval (Reference × Sequence) := do
   let r ← takeRef arg dst
-  unless r.mode == .exclusive do throw .sharedConflict
+  unless r.mode == mode do throw .sharedConflict
   let some seq := r.sequence | throw .typeMismatch
-  if n > seq.length then throw (.abort .boundsFailure)
-  for id in seq.cells do checkPackageFull id
-  let left := { seq with length := n }
-  let right := { seq with start := seq.start + n, length := seq.length - n }
+  return (r, seq)
+
+-- A projection transfers the reference and its existing grant. Only a
+-- split creates two independently movable child grants.
+private def installView (dst : Nat) (r : Reference) (seq : Sequence) : Eval Unit :=
+  install { cell := dst } (.ref { r with cell := seq.target, sequence := some seq })
+
+private def splitView (dst : Nat) (r : Reference) (left right : Sequence) : Eval Unit := do
+  for id in left.cells do checkPackageFull id
+  for id in right.cells do checkPackageFull id
   let a ← borrow (slice left r.authority) .exclusive
   let b ← borrow (slice right r.authority) .exclusive
   endHolder r.holder
   build dst none [.ref a, .ref b]
+
+-- The end of a view is one position past its last physical element.
+-- Advancing another full stride could run past the backing allocation.
+private def boundary (seq : Sequence) (i : Nat) : Nat :=
+  if seq.length == 0 then seq.start
+  else if i == seq.length then seq.position (i - 1) + 1
+  else seq.position i
+
+private def splitAt (arg index : Operand) (dst : Nat) : Eval Unit := do
+  let n ← indexValue index
+  let (r, seq) ← takeSequence arg dst .exclusive
+  if seq.lanes.isSome then throw .typeMismatch
+  if n > seq.length then throw (.abort .boundsFailure)
+  let left := { seq with length := n }
+  let right := { seq with start := boundary seq n, length := seq.length - n }
+  splitView dst r left right
+
+private def steppedCount (n step : Nat) : Nat :=
+  if n == 0 then 0 else (n - 1) / step + 1
+
+private def selectView (arg first step : Operand) (dst : Nat) (mode : RefMode)
+    (last : Option Operand := none) : Eval Unit := do
+  let (r, seq) ← takeSequence arg dst mode
+  if seq.lanes.isSome then throw .typeMismatch
+  let lo ← indexValue first
+  let hi ← match last with
+    | none => pure seq.length
+    | some stop => indexValue stop
+  let k ← indexValue step
+  unless lo ≤ hi ∧ hi ≤ seq.length ∧ k > 0 do throw (.abort .boundsFailure)
+  let stride := seq.stride * k
+  if stride ≥ 2 ^ 64 then throw (.abort .arithmeticOverflow)
+  installView dst r { seq with start := boundary seq lo, length := steppedCount (hi - lo) k, stride }
+
+private def contiguousRun (arg first count : Operand) (dst : Nat) (mode : RefMode) :
+    Eval Unit := do
+  let (r, seq) ← takeSequence arg dst mode
+  if seq.lanes.isSome then throw .typeMismatch
+  let i ← indexValue first
+  let n ← indexValue count
+  unless i + n ≤ seq.length ∧ (seq.stride = 1 ∨ n ≤ 1) do throw (.abort .boundsFailure)
+  installView dst r { seq with start := boundary seq i, length := n, stride := 1 }
+
+private def lanesMut (arg width : Operand) (dst : Nat) : Eval Unit := do
+  let (r, seq) ← takeSequence arg dst .exclusive
+  unless seq.contiguous do throw .typeMismatch
+  let n ← indexValue width
+  if n == 0 then throw (.abort .boundsFailure)
+  installView dst r { seq with stride := n, lanes := some n }
+
+private def splitLane (arg : Operand) (dst : Nat) : Eval Unit := do
+  let (r, seq) ← takeSequence arg dst .exclusive
+  let some n := seq.lanes | throw .typeMismatch
+  if n == 0 then throw (.abort .boundsFailure)
+  -- One element from each remaining row, including a partial final row.
+  let count := steppedCount seq.length n
+  let lane := { seq with length := count, lanes := none }
+  let rest := { seq with
+    start := seq.start + min 1 seq.length, length := seq.length - count, lanes := some (n - 1) }
+  splitView dst r lane rest
+
+private def viewMetadata (arg : Operand) (dst : Nat) (op : Intrinsic) : Eval Unit := do
+  let (r, seq) ← takeSequence arg dst .shared
+  let n ← match op, seq.lanes with
+    | .stridedLen, none => pure seq.length
+    | .stridedStride, none => pure seq.stride
+    | .laneCount, some remaining => pure remaining
+    | _, _ => throw .typeMismatch
+  endHolder r.holder
+  install { cell := dst } (.scalar (.int .usize n))
 
 /-- Recombination is recoverable. A rejected pair keeps both descriptors
 and all existing children. A successful join delegates from both grants. -/
@@ -184,6 +260,7 @@ def joined? (loans : List Grant) (left right : Reference) : Option Sequence := d
   let a ← left.sequence
   let b ← right.sequence
   guard (left.mode == .exclusive && right.mode == .exclusive)
+  guard (a.contiguous && b.contiguous)
   guard (a.allocation == b.allocation && a.source == b.source && a.elements == b.elements)
   guard (a.start + a.length == b.start && b.start + b.length ≤ a.elements.size)
   guard (!intersects left.authority right.authority)
@@ -235,8 +312,17 @@ def intrinsic (hooks : Hooks) (op : Intrinsic) (args : List Operand) (slot next 
   | .appendBytes, [a, source] => appendBytes a source slot
   | .remove, [a, i] => remove a i id
   | .clear, [a] => unless ← clear hooks a slot do return
-  | .splitAt, [a, i] => splitAt a i id
+  | .splitAt, [a, i] | .splitStrided, [a, i] => splitAt a i id
   | .recombineSlices, [a, b] => recombine a b id
+  | .strided, [a, i, k] => selectView a i k id .shared
+  | .stridedMut, [a, i, k] => selectView a i k id .exclusive
+  | .stridedSelect, [a, i, j, k] => selectView a i k id .shared (some j)
+  | .stridedSelectMut, [a, i, j, k] => selectView a i k id .exclusive (some j)
+  | .stridedSlice, [a, i, n] => contiguousRun a i n id .shared
+  | .stridedSliceMut, [a, i, n] => contiguousRun a i n id .exclusive
+  | .lanesMut, [a, n] => lanesMut a n id
+  | .splitLane, [a] => splitLane a id
+  | .stridedLen, [a] | .stridedStride, [a] | .laneCount, [a] => viewMetadata a id op
   | .bitCast, [x] =>
     let target ← cell id
     let some t := target.ty.num? | throw .typeMismatch

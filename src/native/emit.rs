@@ -1,6 +1,7 @@
 //! Lower each reachable MIR instance to an LLVM function using LLVM's C API.
 
 mod body;
+mod inline_frames;
 mod layout;
 mod llvm;
 mod products;
@@ -45,7 +46,7 @@ struct Module<'a> {
     pending: VecDeque<PendingFunction>,
     hooks: BTreeMap<Value, Value>,
     frame_cleanups: BTreeMap<Value, (BodyId, Value, Vec<Value>)>,
-    movable_frames: BTreeSet<BodyId>,
+    inline_frames: BTreeMap<BodyId, inline_frames::Plan>,
     layouts: BTreeMap<TypeId, std::rc::Rc<layout::Layout>>,
     descriptors: BTreeMap<TypeId, Value>,
     entries: BTreeMap<Value, signature::Entry>,
@@ -157,7 +158,7 @@ pub(super) fn emit(
         }
     }
 
-    let movable_frames = layout::movable_frames(&program.types, &bodies);
+    let inline_frames = inline_frames::plans(checked, &bodies, &contexts);
     let mut module = Module {
         checked,
         assumptions,
@@ -170,7 +171,7 @@ pub(super) fn emit(
         pending: VecDeque::new(),
         hooks: BTreeMap::new(),
         frame_cleanups: BTreeMap::new(),
-        movable_frames,
+        inline_frames,
         layouts: BTreeMap::new(),
         descriptors: BTreeMap::new(),
         entries: BTreeMap::new(),

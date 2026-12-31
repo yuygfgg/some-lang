@@ -71,12 +71,36 @@ caller's `Option`. A new frame counts as one initialized value even when
 its body has yet to initialize temporary slots. Cleanup can still inspect
 the frame's borrows to order other destructors.
 
-The [layout pass](../src/native/emit/layout.rs) considers scalars,
-references, tuples and eligible nested frames. It keeps a heap handle
-for recursive layouts, borrows of frame locals, managed fields and
-frames larger than 2 KiB. The size limit bounds the cost of moving a
-frame before LLVM optimization. A tracked slice loan needs runtime
-cleanup, so its frame also keeps a heap handle.
+The [inline frame analysis](../src/native/emit/inline_frames.rs) first
+checks scalars, references, tuples and eligible nested frames. For a
+concrete generator that borrows its own storage, the pass also checks
+every reachable suspension in every call context. External loans can
+remain in complete input parameters or the outgoing item. The cleanup
+descriptor visits only the input parameters after the item leaves.
+This excludes stale addresses in temporary slots.
+
+A `for` loop such as the one in [`zip`](../std/iter/iter.lang) can retain
+an exclusive reference to a cursor parameter across yields. If each
+suspension proves the same unique binding and whole parameter, the
+[step](../src/native/emit/body.rs) reconstructs the reference from the
+parameter slot on entry. The frame stores no pointer to itself. The
+checked MIR still enforces the original borrow and movement rules.
+See the [generator regressions](../tests/native_codegen.rs).
+
+The pass keeps a heap handle for recursive layouts, suspensions with
+unresolved local borrows, managed fields and frames larger than 2 KiB.
+The size limit bounds the cost of moving a frame before LLVM optimization.
+A tracked slice loan needs runtime cleanup, so its frame also keeps a
+heap handle.
+
+The [strided descriptors](../src/native/rt.h) extend the slice layout
+without changing the ABI of ordinary slices. One view adds a stride.
+A lane cursor adds a width and the next lane index. The
+[projection operations](../src/native/rt.c) count in elements and check
+the product of strides. An empty suffix starts one element past the last
+selected element. Advancing by a full stride could leave the allocation.
+The [native tests](../tests/native_strided.rs) check addresses, physical
+gaps and allocation calls in optimized code.
 
 The [internal calling convention](../src/native/emit/signature.rs) passes
 scalar arguments and results in registers where possible. A numeric leaf
@@ -327,6 +351,19 @@ for one worker, 9.77 ms for two, and 10.57 ms for four. Each measurement
 used three warm-ups and fifteen interleaved runs of the `-O2` executable.
 
 ## Ownership analysis and memory use
+
+The [`/slice` module](../std/slice/README.md) wraps two opaque reference
+targets. A program can reborrow a target but cannot move it out of its
+reference. A selection retains the original grant and loses any assumption
+that a logical index identifies a physical member. A split transfers the
+input grant to two disjoint holders. Repeated calls can assign the same
+abstract loan role to several different holders. The
+[region checks](../src/analysis/transfer/regions.rs) carry separation
+through further selections and splits. A `ViewRoot` guarantee identifies
+the backing array of one holder when several arrays share a loan site.
+The checker requires evidence for each holder before using disjointness.
+The [Rust interpreter](../src/runtime/machine/sequences.rs) tracks the
+selected cell identities for each grant. It leaves their values in place.
 
 The [interprocedural solver](../src/analysis/solver.rs) visits newly created
 callees first and orders blocks by reverse postorder within each context.

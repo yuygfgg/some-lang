@@ -169,6 +169,9 @@ Combine corresponding items until either iterator ends.
 If `right` ends first, the adapter consumes and drops one unmatched left
 item. Dropping the adapter releases both iterators.
 
+See [Process two channels together](../slice/README.md#process-two-channels-together)
+for an example with two writable cursors over interleaved samples.
+
 **Example — pair labels with readings**
 
 ```some-lang

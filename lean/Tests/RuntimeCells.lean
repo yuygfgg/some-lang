@@ -108,9 +108,11 @@ private def constants : Eval (Reference × Reference × Reference) := do
 -- Children occur newest first. Narrowing must retain the parent's order
 -- even when the children delegate cells in the opposite order.
 private def narrowParent : Bool :=
-  let parent : Grant := ⟨0, .exclusive, [8, 5, 3], [8, 5, 3], [], [0], true⟩
-  let left : Grant := ⟨1, .exclusive, [8], [8], [0], [1], false⟩
-  let right : Grant := ⟨2, .exclusive, [3], [3], [0], [2], false⟩
+  let grant (id : Nat) (cells parents : List Nat) : Grant :=
+    { id, mode := .exclusive, target := cells, addresses := cells, parents, holders := [id] }
+  let parent := { grant 0 [8, 5, 3] [] with sequence := true }
+  let left := grant 1 [8] [0]
+  let right := grant 2 [3] [0]
   let initial : State := { program := returned, loans := [right, left, parent] }
   match endHolder 0 initial with
   | .error _ => false
@@ -119,6 +121,17 @@ private def narrowParent : Bool :=
 
 #guard narrowParent
 example : narrowParent = true := by decide +kernel
+
+-- The first column of a ragged block and the remaining columns have
+-- disjoint footprints. Cell numbers need not follow storage order.
+private def laneFootprints : Bool :=
+  let source := whole 0 0 0 #[8, 5, 3, 9, 7, 1, 6, 4] number
+  let lane := { source with length := 3, stride := 3 }
+  let rest := { source with start := 1, length := 5, stride := 3, lanes := some 2 }
+  lane.cells == [8, 9, 6] && rest.cells == [5, 3, 7, 1, 4] && !intersects lane.cells rest.cells
+
+#guard laneFootprints
+example : laneFootprints = true := by decide +kernel
 
 -- The bridge reserves empty layouts for resources. Such a layout does
 -- not make an empty record into a valid task, atomic or generator.

@@ -2090,10 +2090,18 @@ impl ContextShape {
             if may.targets(loan).next().is_none() && may.yielding_frames(loan).next().is_some() {
                 continue;
             }
-            if let Some(&(offset, _)) = self.shared_slices.get(&loan) {
+            let origin = self
+                .shared_slices
+                .get(&loan)
+                .map(|&(offset, _)| offset)
+                .or_else(|| self.parameter_origins.contains(&loan).then_some(0));
+            if let Some(offset) = origin {
+                // A projection can discard the physical origin of just
+                // this descriptor while other holders keep the same grant.
+                if view_snapshots(may, loan, holder).any(|(_, start)| start.is_none()) {
+                    return None;
+                }
                 starts.insert(offset);
-            } else if self.parameter_origins.contains(&loan) {
-                starts.insert(0);
             } else {
                 let mut captured = false;
                 for (scope, value) in view_snapshots(may, loan, holder) {
@@ -3413,8 +3421,13 @@ impl ContextShapeBuilder {
         self
     }
 
-    /// Record the reserved roles at one slice split call site.
+    /// Both outputs keep exclusive authority across calls, even when the
+    /// receiving binding or a field holding one half is immutable.
     pub fn split_at_roles(mut self, point: ProgramPoint, roles: SplitAtRoles) -> Self {
+        self.shape
+            .record_loan_mode(roles.prefix_loan, RefMode::Exclusive);
+        self.shape
+            .record_loan_mode(roles.suffix_loan, RefMode::Exclusive);
         self.shape.layout_mut().split_at_roles.insert(point, roles);
         self
     }

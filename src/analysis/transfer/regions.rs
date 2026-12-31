@@ -230,8 +230,129 @@ pub(super) fn siblings(
     (!found.is_empty()).then_some(found)
 }
 
+/// Only distinct top-level arrays prove disjoint storage by identity.
+/// A field or a projected element can name part of another such root.
+pub(super) fn record_root(shape: &ContextShape, must: &mut MustSet, holder: SlotId, root: SlotId) {
+    if array_slot(shape, root) && shape.field_parent(root).is_none() {
+        must.insert(MustFact::ViewRoot(holder, root));
+    }
+}
+
+pub(super) fn root(must: &MustSet, holder: SlotId) -> Option<SlotId> {
+    let mut roots = must
+        .details()
+        .range(MustFact::ViewRoot(holder, SlotId::from_u32(0))..)
+        .map_while(|fact| match *fact {
+            MustFact::ViewRoot(slot, root) if slot == holder => Some(root),
+            _ => None,
+        });
+    let target = roots.next()?;
+    roots.next().is_none().then_some(target)
+}
+
+/// A role collects the lenders of every instance. Only a definite
+/// holder-to-root relation can narrow this set after a join.
+pub(super) fn targets(
+    must: &MustSet,
+    holder: SlotId,
+    mut targets: BTreeSet<SlotId>,
+) -> BTreeSet<SlotId> {
+    if targets.len() > 1 {
+        if let Some(target) = root(must, holder).filter(|t| targets.contains(t)) {
+            targets.retain(|&candidate| candidate == target);
+        }
+    }
+    targets
+}
+
+/// A helper can return views of two different arrays at the same site.
+/// Releasing the last instance for one array frees its storage even if
+/// another instance of the role survives. A child or an unknown holder
+/// still requires all possible lenders.
+pub(super) fn release_root(
+    shape: &ContextShape,
+    may: &mut MaySet,
+    must: &MustSet,
+    holder: SlotId,
+) -> Option<SlotId> {
+    let owner = root(must, holder)?;
+    let grants = loans_held_by(may, holder);
+    let &loan = grants.first().filter(|_| grants.len() == 1)?;
+    if !may.contains(&MayFact::targets(loan, owner))
+        || may.targets(loan).nth(1).is_none()
+        || may.suspensions(loan).next().is_some()
+        || may
+            .iter()
+            .any(|f| matches!(f, MayFact::Parent(_, parent) if *parent == loan))
+        || !may
+            .holders(loan)
+            .all(|other| other == holder || root(must, other).is_some_and(|target| target != owner))
+        || !reference_target_full(shape, must, owner)
+        || subtree_has_hole(shape, must, may, owner)
+    {
+        return None;
+    }
+    may.remove(&MayFact::targets(loan, owner));
+    for &storage in shape.footprint(owner) {
+        may.remove(&MayFact::needs_address(loan, storage));
+    }
+    Some(owner)
+}
+
+pub(super) fn peers(must: &MustSet, holder: SlotId) -> impl Iterator<Item = SlotId> + '_ {
+    must.details().iter().filter_map(move |&fact| match fact {
+        MustFact::Separate(left, right) if left == holder => Some(right),
+        MustFact::Separate(left, right) if right == holder => Some(left),
+        _ => None,
+    })
+}
+
+/// One task handle represents all of its child's captures. A view
+/// remains separate only if every captured grant excludes it.
+pub(super) fn outside_captures(
+    may: &MaySet,
+    must: &MustSet,
+    captures: &BTreeSet<SlotId>,
+) -> Vec<SlotId> {
+    let holders = may
+        .iter()
+        .filter_map(|&fact| match fact {
+            MayFact::HeldBy(_, slot, _) if captures.contains(&slot) => Some(slot),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    common_peers(must, &holders)
+        .filter(|other| !captures.contains(other))
+        .collect()
+}
+
+/// Return the views that are disjoint from every input.
+pub(super) fn common_peers<'a>(
+    must: &'a MustSet,
+    holders: &'a [SlotId],
+) -> impl Iterator<Item = SlotId> + 'a {
+    holders
+        .first()
+        .into_iter()
+        .flat_map(|&first| peers(must, first))
+        .filter(|&other| {
+            holders
+                .iter()
+                .all(|&h| must.contains(&MustFact::separate(h, other)))
+        })
+}
+
 /// The result of a reborrow is a subset of its source view. Keep its
 /// separation from other views even when the original descriptor dies.
+pub(super) fn inherit(must: &mut MustSet, parent: SlotId, destination: SlotId) {
+    let inherited: Vec<_> = peers(must, parent).collect();
+    for other in inherited {
+        if other != destination {
+            must.insert(MustFact::separate(destination, other));
+        }
+    }
+}
+
 pub(super) fn record(
     shape: &ContextShape,
     may: &MaySet,
@@ -241,20 +362,7 @@ pub(super) fn record(
     siblings: Option<&BTreeSet<LoanRoleId>>,
 ) {
     if let Some(parent) = parent {
-        let inherited: Vec<_> = must
-            .details()
-            .iter()
-            .filter_map(|&fact| match fact {
-                MustFact::Separate(left, right) if left == parent => Some(right),
-                MustFact::Separate(left, right) if right == parent => Some(left),
-                _ => None,
-            })
-            .collect();
-        for other in inherited {
-            if other != destination {
-                must.insert(MustFact::separate(destination, other));
-            }
-        }
+        inherit(must, parent, destination);
     }
     let Some(siblings) = siblings else { return };
     for &fact in may {
@@ -282,15 +390,13 @@ pub(in crate::analysis) fn separate_from(
     loan: LoanRoleId,
 ) -> bool {
     let mut found = false;
-    for &fact in may {
-        if let MayFact::HeldBy(id, other, _) = fact {
-            if id == loan {
-                if !must.contains(&MustFact::separate(holder, other)) {
-                    return false;
-                }
-                found = true;
-            }
+    for other in may.holders(loan) {
+        if !must.contains(&MustFact::separate(holder, other))
+            && !matches!((root(must, holder), root(must, other)), (Some(a), Some(b)) if a != b)
+        {
+            return false;
         }
+        found = true;
     }
     found
 }
