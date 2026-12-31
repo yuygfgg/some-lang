@@ -411,3 +411,188 @@ fn full_width_add_and_subtract_still_abort_on_overflow() {
         native::expect(&checked, &[false, true], 3, b"");
     }
 }
+
+#[test]
+fn nested_borrowed_generators_need_no_heap_frame() {
+    let checked = check(
+        r#"
+        gen channel<T>(pcm: &mut [T], stride: usize, c: usize) -> &mut T {
+            for (f in 0..len(&*pcm) / stride) {
+                yield &mut pcm[f * stride + c];
+            }
+        }
+        gen channels<T>(pcm: &mut [T], n: usize) -> (usize, Frame<channel<T>>) {
+            for (c in 0..n) { yield (c, channel(&mut *pcm, n, c)); }
+        }
+        fn main() -> void {
+            let @pcm: [f32; 6] = [1.0, 10.0, 100.0, 2.0, 20.0, 200.0];
+            let @outer = channels(&mut pcm[..], 3);
+            let gains: [f32; 3] = [0.5, 1.0, 2.0];
+            for ((c, @inner) in &mut outer) {
+                for (s in &mut inner) { *s *= gains[c]; }
+            }
+            #first assert pcm[0] == 0.5 && pcm[1] == 10.0 && pcm[2] == 200.0;
+            #second assert pcm[3] == 1.0 && pcm[4] == 20.0 && pcm[5] == 400.0;
+        }
+        "#,
+        b"",
+    );
+    let ir = llvm(&checked, true);
+    for call in ["@malloc(", "@calloc(", "@realloc(", "@sl_generator("] {
+        assert!(
+            !ir.contains(call),
+            "unexpected allocation in the isolated test: {call}"
+        );
+    }
+}
+
+#[test]
+fn returned_frame_survives_moves_and_stays_exhausted() {
+    check(
+        r#"
+        import /unwrap;
+        gen items(xs: &[u8]) -> &u8 {
+            for (i in 0..len(xs)) { yield &xs[i]; }
+        }
+        fn make(xs: &[u8]) -> Frame<items> { items(xs) }
+        fn main() -> void {
+            let values = "ab";
+            let @a = make(values);
+            #first assert *a.next().unwrap() == 97;
+            let @b = move a;
+            #second assert *b.next().unwrap() == 98;
+            for (i in 0..2) {
+                match (b.next()) {
+                    Option::Some(_) => { abort(); },
+                    Option::None => {},
+                }
+            }
+        }
+        "#,
+        b"",
+    );
+}
+
+#[test]
+fn inline_frames_keep_independent_states_across_array_growth_and_removal() {
+    check(
+        r#"
+        import /unwrap;
+        gen pair(x: i64) -> i64 { yield x; yield x + 1; }
+        fn main() -> void {
+            let @frames = [pair(1), pair(11)];
+            #first assert next(&mut frames[0]).unwrap() == 1;
+            push(&mut frames, pair(21));
+            #second assert next(&mut frames[1]).unwrap() == 11;
+            #next assert next(&mut frames[0]).unwrap() == 2;
+            let @removed = remove(&mut frames, 1);
+            #removed assert removed.next().unwrap() == 12;
+            #last assert next(&mut frames[1]).unwrap() == 21;
+        }
+        "#,
+        b"",
+    );
+}
+
+#[test]
+fn a_fresh_frame_counts_as_initialized_even_with_vacant_temporaries() {
+    check(
+        r#"
+        import /fmt/raw as out;
+        gen items(xs: &[u8]) -> &u8 {
+            for (i in 0..len(xs)) { yield &xs[i]; }
+        }
+        struct Guard { reader: Frame<items>; }
+        drop(g: &mut Guard) { out::write_bytes("dropped"); }
+        fn main() -> void {
+            let g = Guard { reader: items("ab") };
+            drop g;
+        }
+        "#,
+        b"dropped",
+    );
+}
+
+#[test]
+fn dropping_a_heap_frame_after_it_yields_inline_frames_runs_its_guard_once() {
+    let checked = check(
+        r#"
+        import /fmt/raw as out;
+        import /unwrap;
+        struct Guard { id: i64; }
+        drop(g: &mut Guard) { out::write_i64((*g).id); }
+        gen ticks(first: i64) -> i64 { yield first; yield first + 1; }
+        gen wrapped() -> Frame<ticks> {
+            let guard = Guard { id: 9 };
+            yield ticks(3);
+            yield ticks(7);
+        }
+        fn main() -> void {
+            let @outer = wrapped();
+            let @first = outer.next().unwrap();
+            out::write_i64(first.next().unwrap());
+            out::write_i64(first.next().unwrap());
+            drop first;
+            let @second = outer.next().unwrap();
+            out::write_i64(second.next().unwrap());
+            drop second;
+            drop outer;
+        }
+        "#,
+        b"3479",
+    );
+    let ir = llvm(&checked, false);
+    assert_eq!(ir.matches("call ptr @sl_generator(").count(), 1);
+}
+
+#[test]
+fn pinned_recursive_and_large_frames_keep_the_handle_abi() {
+    // The tuple alone exceeds the inline limit, regardless of temporary slots.
+    let fields = vec!["1"; 257].join(", ");
+    let wide = format!("gen source() -> i64 {{ let values = ({fields}); yield values.0; }}");
+    for generator in [
+        "gen source() -> i64 { let @x = 1; let r = &mut x; yield *r; *r += 1; yield *r; }",
+        "gen source() -> i64 { let @child: Frame<source>; yield 1; }",
+        &wide,
+    ] {
+        let source = format!(
+            r#"
+            import /unwrap;
+            {generator}
+            fn main() -> void {{
+                let @it = source();
+                #first assert it.next().unwrap() == 1;
+            }}
+            "#
+        );
+        let checked = check(&source, b"");
+        let ir = llvm(&checked, false);
+        assert!(
+            main_body(&checked, &ir).contains("@sl_generator("),
+            "{generator}"
+        );
+    }
+}
+
+#[test]
+fn a_frame_releases_its_dynamic_slice_loan_before_recombination() {
+    let checked = check(
+        r#"
+        import /unwrap;
+        gen borrow(xs: &mut [i64]) -> &mut i64 { yield &mut xs[0]; }
+        fn main() -> void {
+            let @data = [1, 2];
+            let (left, right) = split_at(&mut data[..], 1);
+            {
+                let @it = borrow(&mut *left);
+                *it.next().unwrap() = 7;
+            }
+            let all = recombine_slices(move left, move right).unwrap();
+            #write assert all[0] == 7;
+        }
+        "#,
+        b"",
+    );
+    let ir = llvm(&checked, false);
+    assert!(main_body(&checked, &ir).contains("@sl_generator("));
+}

@@ -50,56 +50,11 @@ impl Function<'_, '_> {
                 self.drop_value(*env)?;
             }
             CallTarget::GeneratorConstructor(id) => {
-                let generator = self.module.bodies[id];
-                let sig = self
-                    .module
-                    .checked
-                    .program
-                    .signatures
-                    .get(generator.signature)
-                    .ok_or("missing generator signature")?;
-                let subst = TypeSubstitution::from_pairs(
-                    sig.generic_params
-                        .iter()
-                        .copied()
-                        .zip(types.iter().copied()),
-                );
-                let locals = generator
-                    .iter_locals()
-                    .map(|(_, l)| self.module.types.substitute(l.ty, &subst))
-                    .collect::<Vec<_>>();
-                let step = self.module.direct(*id, types)?;
-                let cleanup = self.module.frame_cleanup(*id, step, &locals)?;
-                let desc = self.module.record_descriptor(locals)?;
-                let frame =
-                    self.module
-                        .ir
-                        .call("sl_generator", Ptr, &[dst.addr, step, cleanup, desc]);
-                for ((id, _), &src) in generator
-                    .iter_locals()
-                    .filter(|(_, d)| d.role == LocalRole::Parameter)
-                    .zip(&args)
-                {
-                    let ir = &mut self.module.ir;
-                    let addr = ir.call("sl_frame_local", Ptr, &[frame, ir.i32(id.index())]);
-                    self.transfer(Storage::new(addr, src.ty), src, true)?;
-                }
+                self.construct_generator(*id, types, &args, dst)?;
             }
             CallTarget::GeneratorResume { frame } => {
                 let receiver = self.place(*frame)?;
-                let owner = self.referent(receiver);
-                let item_ty = self.first_type_arg(dst.ty)?;
-                let item = self.module.storage(item_ty)?;
-                let desc = self.module.descriptor(dst.ty)?;
-                self.module
-                    .ir
-                    .call("sl_resume", Void, &[dst.addr, owner, item, desc]);
-                if matches!(
-                    self.module.types.resolve(receiver.ty),
-                    TypeKind::Reference { .. }
-                ) {
-                    self.drop_value(receiver)?;
-                }
+                self.resume_generator(receiver, dst)?;
             }
             CallTarget::Spawn => {
                 let result = self.first_type_arg(dst.ty)?;

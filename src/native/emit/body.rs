@@ -12,6 +12,8 @@ use crate::types::{IntTypeExt, TypeKind, TypeSubstitution};
 
 #[path = "call.rs"]
 mod call;
+#[path = "generator.rs"]
+mod generator;
 #[path = "operation.rs"]
 mod operation;
 #[path = "place.rs"]
@@ -54,7 +56,7 @@ pub(super) struct Function<'m, 'a> {
     native: Option<Entry>,
     entry: Block,
     done: Block,
-    suspended: Option<Block>,
+    generator: Option<generator::Step>,
     blocks: Vec<Block>,
     locals: Vec<Storage>,
     flags: Vec<InitRange>,
@@ -67,7 +69,7 @@ impl<'m, 'a> Function<'m, 'a> {
         body: &'a TypedBody,
         bindings: &[(GenericParamId, TypeId)],
         wrapper: Value,
-    ) -> Self {
+    ) -> Result<Self> {
         module.debug.clear(module.ir.builder);
         let native = module.entries.get(&wrapper).cloned();
         let func = if let Some(entry) = &native {
@@ -88,22 +90,28 @@ impl<'m, 'a> Function<'m, 'a> {
             .map(|(id, _)| ir.block(func, &format!("bb{}", id.index())))
             .collect();
         let done = ir.block(func, "return");
-        let suspended = (body.kind == BodyKind::Generator).then(|| ir.block(func, "yield"));
-        Self {
+        let generator = if body.kind == BodyKind::Generator {
+            let args = bindings.iter().map(|&(_, ty)| ty).collect();
+            let ty = module.types.generator_frame(body.id, args);
+            Some(generator::Step::new(module, func, ty)?)
+        } else {
+            None
+        };
+        Ok(Self {
             module,
             body,
             func,
             native,
             entry,
             done,
-            suspended,
+            generator,
             blocks,
             locals: vec![],
             flags: vec![],
             args,
             bindings: bindings.to_vec(),
             substitution: TypeSubstitution::from_pairs(bindings.iter().copied()),
-        }
+        })
     }
 
     fn mark(&self, storage: Storage, present: bool) {
@@ -125,13 +133,10 @@ impl<'m, 'a> Function<'m, 'a> {
     fn concrete(&mut self, ty: TypeId) -> TypeId {
         self.module.types.substitute(ty, &self.substitution)
     }
-    fn frame(&self) -> Value {
-        self.module.ir.param(self.func, 0)
-    }
     fn out(&self) -> Value {
         self.module
             .ir
-            .param(self.func, u32::from(self.suspended.is_some()))
+            .param(self.func, u32::from(self.generator.is_some()))
     }
     fn argv(&self, values: &[Storage]) -> Value {
         if values.is_empty() {
@@ -161,18 +166,14 @@ impl<'m, 'a> Function<'m, 'a> {
         let mut reg = u32::from(matches!(self.result_abi(), ReturnAbi::Indirect));
         for (id, decl) in self.body.iter_locals() {
             let ty = self.concrete(decl.ty);
-            let addr = if self.suspended.is_some() {
-                let frame = self.frame();
-                let ir = &mut self.module.ir;
-                ir.call("sl_frame_local", Ptr, &[frame, ir.i32(id.index())])
-            } else {
-                self.module.storage(ty)?
-            };
-            let slot = Storage::new(addr, ty);
-            self.locals.push(slot);
-            if self.suspended.is_some() {
+            if let Some(step) = &self.generator {
+                let addr = step.frame.local(&mut self.module.ir, id);
+                self.locals.push(Storage::new(addr, ty));
                 continue;
             }
+            let addr = self.module.storage(ty)?;
+            let slot = Storage::new(addr, ty);
+            self.locals.push(slot);
             let ir = &self.module.ir;
             if decl.role == LocalRole::Environment {
                 ir.store(addr, ir.param(self.func, 1));
@@ -232,12 +233,13 @@ impl<'m, 'a> Function<'m, 'a> {
         self.module.debug.clear(self.module.ir.builder);
         self.module.ir.position(self.done);
         let entry = self.blocks[self.body.entry.index()];
-        if let Some(yielded) = self.suspended {
+        if let Some(step) = &self.generator {
+            let layout = &self.module.checked.program.frame_layouts[&self.body.id];
+            step.frame.finish(&self.module.ir, layout.completed_state);
             self.module.ir.ret(Some(self.module.ir.i32(0)));
-            self.module.ir.position(yielded);
+            self.module.ir.position(step.yielded);
             self.module.ir.ret(Some(self.module.ir.i32(1)));
             self.module.ir.position(self.entry);
-            let layout = &self.module.checked.program.frame_layouts[&self.body.id];
             let mut cases = vec![(layout.constructor_entry.index(), entry)];
             cases.extend(
                 layout
@@ -247,8 +249,7 @@ impl<'m, 'a> Function<'m, 'a> {
                     .filter_map(|(i, s)| s.resume_block.map(|b| (i, self.blocks[b.index()])))
                     .filter(|(i, _)| *i != layout.constructor_entry.index()),
             );
-            let frame = self.frame();
-            let state = self.module.ir.call("sl_frame_state", I32, &[frame]);
+            let state = step.frame.state(&mut self.module.ir);
             self.module.ir.switch(state, self.done, &cases);
         } else {
             let result = self.local(self.body.return_local);
@@ -343,10 +344,12 @@ impl<'m, 'a> Function<'m, 'a> {
             Suspend { yielded, state, .. } => {
                 let src = self.operand(*yielded)?;
                 self.transfer(Storage::new(self.out(), src.ty), src, true)?;
-                let frame = self.frame();
-                let ir = &mut self.module.ir;
-                ir.call("sl_frame_set_state", Void, &[frame, ir.i32(state.index())]);
-                ir.br(self.suspended.ok_or("suspend in ordinary function")?);
+                let step = self
+                    .generator
+                    .as_ref()
+                    .ok_or("suspend in ordinary function")?;
+                step.frame.suspend(&mut self.module.ir, *state);
+                self.module.ir.br(step.yielded);
             }
             Abort => self.module.abort("source abort", term.source.primary),
             Unreachable => self.module.ir.unreachable(),

@@ -126,9 +126,12 @@ impl Ir {
     pub fn cmp(&self, op: LLVMIntPredicate, a: Value, b: Value) -> Value {
         unsafe { LLVMBuildICmp(self.builder, op, a, b, c"".as_ptr()) }
     }
+    pub fn select(&self, cond: Value, yes: Value, no: Value) -> Value {
+        unsafe { LLVMBuildSelect(self.builder, cond, yes, no, c"".as_ptr()) }
+    }
     pub fn origin(&self, data: Value, owner: Value) -> Value {
         let empty = self.cmp(LLVMIntPredicate::LLVMIntEQ, data, self.null());
-        unsafe { LLVMBuildSelect(self.builder, empty, owner, data, c"".as_ptr()) }
+        self.select(empty, owner, data)
     }
     pub fn branch(&self, cond: Value, yes: Block, no: Block) {
         unsafe {

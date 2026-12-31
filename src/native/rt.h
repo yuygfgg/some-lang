@@ -30,7 +30,7 @@ enum sl_kind {
     SL_SCALAR = 0, SL_REF = 1, SL_SLICE = 2, SL_RECORD = 3, SL_ENUM = 4,
     SL_INLINE = 5, SL_ARRAY = 6, SL_BOX = 7, SL_CLOSURE = 8, SL_GENERATOR = 9,
     SL_TASK = 10, SL_ATOMIC = 11, SL_SHARED = 12, SL_CLAIM = 13, SL_MATRIX = 14,
-    SL_ROWS = 15
+    SL_ROWS = 15, SL_INLINE_FRAME = 16
 };
 
 typedef struct {

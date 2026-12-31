@@ -5,12 +5,18 @@ use super::{
     llvm::{Abi, Value},
     Module, Result,
 };
-use crate::ids::TypeId;
+use crate::ids::{BodyId, TypeId};
+use crate::mir::{BodyKind, OperationKind, Projection, TypedBody};
 use crate::types::{
-    BuiltinType, FloatType, IntTypeExt, InternalType, TypeDefKind, TypeKind, TypeSubstitution,
+    BuiltinType, FloatType, IntTypeExt, InternalType, TypeDefKind, TypeInterner, TypeKind,
+    TypeSubstitution,
 };
 use llvm_sys::LLVMIntPredicate::LLVMIntEQ;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+
+// Bound the size of each unoptimized move, including frames inside other frames.
+const MAX_INLINE_FRAME_BYTES: u64 = 2 * 1024;
 
 // Keep the discriminants synchronized with sl_kind in rt.h.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +38,7 @@ pub(super) enum Kind {
     Claim,
     Matrix,
     Rows,
+    InlineFrame,
 }
 
 #[derive(Clone, Copy)]
@@ -114,7 +121,104 @@ impl Layout {
     }
 }
 
+// Taking the address of a frame local can pin it across a suspension.
+// Reborrowing through an incoming reference keeps the target outside the frame.
+fn borrows_local(body: &TypedBody) -> bool {
+    body.iter_blocks()
+        .flat_map(|(_, block)| &block.operations)
+        .any(|op| match op.kind {
+            OperationKind::Borrow { source, .. } => !matches!(
+                body.places[source].projections.first(),
+                Some(Projection::Dereference)
+            ),
+            _ => false,
+        })
+}
+
+// Start with scalar and borrowed fields. A nested frame qualifies only once
+// its own body qualifies. Recursive frames therefore keep the handle ABI.
+pub(super) fn movable_frames(
+    types: &TypeInterner,
+    bodies: &BTreeMap<BodyId, &TypedBody>,
+) -> BTreeSet<BodyId> {
+    fn movable(types: &TypeInterner, ty: TypeId, known: &BTreeSet<BodyId>) -> bool {
+        match types.resolve(ty) {
+            TypeKind::Bool
+            | TypeKind::Integer(_)
+            | TypeKind::Float(_)
+            | TypeKind::Void
+            | TypeKind::Never
+            | TypeKind::Reference { .. } => true,
+            TypeKind::Tuple(fields) => fields.iter().all(|&ty| movable(types, ty, known)),
+            TypeKind::GeneratorFrame { body, .. } => known.contains(body),
+            _ => false,
+        }
+    }
+    let mut pending: Vec<_> = bodies
+        .values()
+        .copied()
+        .filter(|b| b.kind == BodyKind::Generator && !borrows_local(b))
+        .collect();
+    let mut known = BTreeSet::new();
+    loop {
+        let old = known.len();
+        pending.retain(|b| {
+            if b.iter_locals().all(|(_, l)| movable(types, l.ty, &known)) {
+                known.insert(b.id);
+                false
+            } else {
+                true
+            }
+        });
+        if known.len() == old {
+            return known;
+        }
+    }
+}
+
 impl Module<'_> {
+    pub(super) fn frame_locals(
+        &mut self,
+        body: BodyId,
+        arguments: &[TypeId],
+    ) -> Result<Vec<TypeId>> {
+        let generator = self.bodies[&body];
+        let sig = self
+            .checked
+            .program
+            .signatures
+            .get(generator.signature)
+            .ok_or("missing generator signature")?;
+        let subst = TypeSubstitution::from_pairs(
+            sig.generic_params
+                .iter()
+                .copied()
+                .zip(arguments.iter().copied()),
+        );
+        Ok(generator
+            .iter_locals()
+            .map(|(_, l)| self.types.substitute(l.ty, &subst))
+            .collect())
+    }
+
+    fn frame_layout(&mut self, body: BodyId, arguments: &[TypeId]) -> Result<Layout> {
+        if self.movable_frames.contains(&body) {
+            // State is field zero. All other fields use the generator's local order.
+            let mut fields = vec![self.types.i32()];
+            fields.extend(self.frame_locals(body, arguments)?);
+            let mut frame = self.record(fields, None)?;
+            // Dynamic slice loans and nested heap frames need runtime cleanup.
+            if !frame.managed && frame.size <= MAX_INLINE_FRAME_BYTES {
+                // A frame is one initialized value even before its first resume.
+                // Keep its fields visible for dependency discovery only.
+                frame.kind = Kind::InlineFrame;
+                frame.leaves = 1;
+                return Ok(frame);
+            }
+        }
+        Ok(Layout::handle(Kind::Generator))
+    }
+
     pub(super) fn layout(&mut self, ty: TypeId) -> Result<Rc<Layout>> {
         if let Some(found) = self.layouts.get(&ty) {
             return Ok(found.clone());
@@ -125,7 +229,7 @@ impl Module<'_> {
             TypeKind::Float(FloatType::F64) => Layout::scalar(8),
             TypeKind::Bool | TypeKind::Void | TypeKind::Never => Layout::scalar(1),
             TypeKind::Function(_) | TypeKind::Closure { .. } => Layout::handle(Kind::Closure),
-            TypeKind::GeneratorFrame { .. } => Layout::handle(Kind::Generator),
+            TypeKind::GeneratorFrame { body, arguments } => self.frame_layout(body, &arguments)?,
             TypeKind::Slice { element } => {
                 Layout::new(Kind::Slice, 32, 8, self.track_loans).elements(element, 1)
             }
@@ -343,7 +447,10 @@ impl Module<'_> {
         let layout = self.layout(ty)?;
         // Only inline children belong in the descriptor. The actual buffer
         // carries its element layout, including when a matrix owns it.
-        let inline = matches!(layout.kind, Kind::Inline | Kind::Enum | Kind::Record);
+        let inline = matches!(
+            layout.kind,
+            Kind::Inline | Kind::Enum | Kind::Record | Kind::InlineFrame
+        );
         let count = if inline { layout.count } else { 0 };
         let mut fields = Vec::new();
         if inline {

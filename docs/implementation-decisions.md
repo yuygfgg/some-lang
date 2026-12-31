@@ -63,6 +63,21 @@ skip trivial children during cleanup. It still checks initialization
 when a destructor requires a complete receiver. See the
 [partial initialization tests](../tests/native_partial_init.rs).
 
+The [generator emitter](../src/native/emit/generator.rs) stores a small,
+movable frame inline when its fields need no runtime cleanup. The first
+field holds the resume state. The remaining fields hold the MIR locals.
+The step writes a yielded item directly into the `Some` payload of the
+caller's `Option`. A new frame counts as one initialized value even when
+its body has yet to initialize temporary slots. Cleanup can still inspect
+the frame's borrows to order other destructors.
+
+The [layout pass](../src/native/emit/layout.rs) considers scalars,
+references, tuples and eligible nested frames. It keeps a heap handle
+for recursive layouts, borrows of frame locals, managed fields and
+frames larger than 2 KiB. The size limit bounds the cost of moving a
+frame before LLVM optimization. A tracked slice loan needs runtime
+cleanup, so its frame also keeps a heap handle.
+
 The [internal calling convention](../src/native/emit/signature.rs) passes
 scalar arguments and results in registers where possible. A numeric leaf
 function can receive a slice as a pointer and length. A view that can escape

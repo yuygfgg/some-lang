@@ -230,6 +230,7 @@ static void describe(components *parts, void *addr, const sl_type *type) {
             parts->element = type->fields[0].type;
         break;
     case SL_RECORD:
+    case SL_INLINE_FRAME:
         parts->fields = type->fields;
         break;
     case SL_ENUM:
@@ -384,6 +385,7 @@ static void collect_children(void *addr, const sl_type *type, dependencies *d) {
         break;
     }
     case SL_RECORD:
+    case SL_INLINE_FRAME:
     case SL_ENUM:
     case SL_INLINE:
     case SL_ARRAY: {
@@ -484,6 +486,7 @@ static unsigned cleanup_flags(void *addr, const sl_type *type) {
     case SL_ROWS:
         return BORROWED;
     case SL_RECORD:
+    case SL_INLINE_FRAME:
     case SL_ENUM:
     case SL_INLINE:
     case SL_ARRAY: {
@@ -525,6 +528,8 @@ static __attribute__((always_inline)) void release_group(group *g, size_t units)
 // byte of every enclosing record with a hook, even for partial values.
 __attribute__((always_inline)) void rt_drop(void *addr, const sl_type *type) {
     switch (type->kind) {
+    case SL_INLINE_FRAME:
+        return; // Inline frames cannot own cleanup work.
     case SL_RECORD:
         if (type->hook && !*(uint8_t *)addr) return;
         break;
@@ -689,6 +694,7 @@ static bool complete(void *addr, const sl_type *type) {
     case SL_SCALAR:
     case SL_ARRAY:
     case SL_SLICE:
+    case SL_INLINE_FRAME:
         return true;
     default:
         return handle(addr) != NULL;

@@ -45,6 +45,7 @@ struct Module<'a> {
     pending: VecDeque<PendingFunction>,
     hooks: BTreeMap<Value, Value>,
     frame_cleanups: BTreeMap<Value, (BodyId, Value, Vec<Value>)>,
+    movable_frames: BTreeSet<BodyId>,
     layouts: BTreeMap<TypeId, std::rc::Rc<layout::Layout>>,
     descriptors: BTreeMap<TypeId, Value>,
     entries: BTreeMap<Value, signature::Entry>,
@@ -156,6 +157,7 @@ pub(super) fn emit(
         }
     }
 
+    let movable_frames = layout::movable_frames(&program.types, &bodies);
     let mut module = Module {
         checked,
         assumptions,
@@ -168,6 +170,7 @@ pub(super) fn emit(
         pending: VecDeque::new(),
         hooks: BTreeMap::new(),
         frame_cleanups: BTreeMap::new(),
+        movable_frames,
         layouts: BTreeMap::new(),
         descriptors: BTreeMap::new(),
         entries: BTreeMap::new(),
@@ -199,14 +202,7 @@ pub(super) fn emit(
         ("LayoutError", "IncompleteCoverage"),
     ]
     .into_iter()
-    .map(|(ty, name)| {
-        program
-            .definitions
-            .type_def_id(ty)
-            .and_then(|id| program.definitions.variant_by_name(id, name))
-            .map(|v| module.ir.i32(v.id.index() + 1))
-            .ok_or_else(|| format!("missing {ty}::{name}"))
-    })
+    .map(|(ty, name)| module.variant_tag(ty, name))
     .collect::<Result<Vec<_>>>()?;
     module.ir.call("rt_variant_ids", Void, &ids);
     if scalar_main {
@@ -231,7 +227,8 @@ pub(super) fn emit(
         if module.scalars.contains_key(&body.id) {
             scalar::emit(&mut module, body, instance.function)?;
         } else {
-            body::Function::new(&mut module, body, &instance.bindings, instance.function).emit()?;
+            body::Function::new(&mut module, body, &instance.bindings, instance.function)?
+                .emit()?;
         }
     }
     module.debug.clear(module.ir.builder);
@@ -379,6 +376,14 @@ impl<'a> Module<'a> {
             span,
         );
         self.ir.position(pass);
+    }
+
+    fn variant_tag(&self, ty: &str, name: &str) -> Result<Value> {
+        let defs = &self.checked.program.definitions;
+        defs.type_def_id(ty)
+            .and_then(|id| defs.variant_by_name(id, name))
+            .map(|v| self.ir.i32(v.id.index() + 1))
+            .ok_or_else(|| format!("missing {ty}::{name}"))
     }
 
     fn frame_cleanup(&mut self, id: BodyId, step: Value, types: &[TypeId]) -> Result<Value> {
