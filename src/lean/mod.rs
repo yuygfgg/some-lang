@@ -18,11 +18,13 @@ pub(crate) use proof::{proof_entry, verify};
 
 use crate::driver::{build_runtime_program, CheckedProgram};
 use crate::ids::{BlockId, Span};
+use crate::mir::AssumptionKind;
 
 #[derive(Debug)]
 pub enum RunError {
     Unsupported(String),
     Aborted(Span, String),
+    FalseAssumption(AssumptionKind, Span, String),
     Limit(Span, String),
     Stalled(Span),
     Fault(Span, String),
@@ -48,12 +50,27 @@ pub fn execute(checked: &CheckedProgram, fuel: u64) -> Result<(), RunError> {
         return Ok(());
     }
     let (function, block, op) = report.point();
-    let span = image
+    let block = image
         .indices
         .iter()
         .find(|(_, instances)| instances.values().any(|&i| i == function))
         .and_then(|(body, _)| runtime.body(*body))
-        .and_then(|body| body.block(BlockId::from_u32(block as u32)))
+        .and_then(|body| body.block(BlockId::from_u32(block as u32)));
+    if code == 1 {
+        if let Some(claim) = block.and_then(|bb| bb.operations.get(op)).and_then(|op| {
+            op.assumptions
+                .iter()
+                .find(|claim| report.failed_assumption(claim.kind))
+        }) {
+            return Err(RunError::FalseAssumption(
+                claim.kind,
+                claim.span,
+                abi::report_message(report).text(),
+            ));
+        }
+    }
+    let message = abi::report_message(report).text();
+    let span = block
         .map(|bb| {
             bb.operations
                 .get(op)
@@ -61,7 +78,6 @@ pub fn execute(checked: &CheckedProgram, fuel: u64) -> Result<(), RunError> {
                 .primary
         })
         .unwrap_or_else(|| Span::empty(program.file, 0));
-    let message = abi::report_message(report).text();
     Err(match code {
         2 => RunError::Limit(span, message),
         3 => RunError::Aborted(span, message),

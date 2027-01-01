@@ -113,8 +113,8 @@ check = true
 ```
 
 Run `some-lang proof list --entry report` to see the selected policy.
-An explicit `.lang` argument without `--manifest-path` still requires
-proofs. Runtime assertions execute with either policy. See
+For an explicit `.lang` argument without `--manifest-path`, the compiler
+checks proof obligations in all loaded modules. Runtime assertions execute with either policy. See
 [entry proof settings](../../../docs/cli.md#select-proofs-for-an-entry).
 
 ## 13.3 Sharing a Local Library Across Projects
@@ -264,13 +264,34 @@ to `report(false)` to see C004 with `ready = false`.
 | C012 | Release the yielded item, including an `Option` or pair that holds it, before resuming. A [self-borrow](05-iteration.md#55-lending-storage-from-a-generator) can still block moving or unboxing the frame |
 | C013 | Verify the source, disjointness, and complete coverage of matrix groups |
 | C014 to C017 | Whether every path joins or publishes, whether cross-thread guarantees hold, and whether fields of a destructor-bearing object were moved out |
+| C018 | Check the [local assumption](03a-selections.md) at the indicated access. |
 | P001 | Run `some-lang proof init main.lang` to [create the missing proof file](15-proofs.md#154-require-a-proof). |
 | P002, P003 | Check the [generated proposition](15-proofs.md#151-what-the-tactic-proves), theorem type, proof dependencies and source paths. |
 | R, I | Check resource limits, commands, files, toolchains, unsupported features, or internal errors. Keep a minimal reproduction and the full diagnostic |
 
-`run` checks ownership at run time by default. For faster interpretation, use `some-lang run --no-run-checks main.lang`. Proofs, static ownership checks, bounds checks, arithmetic errors and the instruction limit still apply. The default budget is 500,000 instructions. If you see `R004`, reduce the input size and look for an infinite loop. Use `some-lang run --instruction-limit 2000000 main.lang` to allow two million instructions without disabling any checks. [Compile-time transformations](12-meta.md#124-debugging-transformation-functions) have a separate budget and a separate `--meta-checks` switch.
+C001, C007 and C008 can include a conditional edit. See
+[how to read the preview](03a-selections.md#3a4-reading-a-preview).
 
-Exit code 0 means success, 1 means the source failed checking, 2 means a problem with command usage, I/O, resources, or feature support, 3 means the program terminated, and 4 means an internal compiler error. When a program terminates at run time, check indices, overflow, type conversions, and explicit `abort` calls. Output already written before termination may remain.
+`run` checks ownership and local assumptions at run time by default.
+`some-lang run --no-run-checks main.lang` skips those dynamic checks
+in the Rust interpreter. Proofs, static ownership
+checks, bounds checks, arithmetic errors and the instruction limit still
+apply. The default budget is 500,000 instructions. If you see `R004`,
+reduce the input size and look for an infinite loop. Use
+`some-lang run --instruction-limit 2000000 main.lang` to allow two million
+instructions without disabling any checks.
+[Compile-time transformations](12-meta.md#124-debugging-transformation-functions)
+have a separate budget and a separate `--meta-checks` switch.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | The command succeeded. |
+| 1 | The compiler rejected the source or a checked interpreter detected a false assumption (C018). |
+| 2 | A command, I/O operation, resource limit, or unsupported feature prevented completion. |
+| 3 | The program aborted. Check indices, overflow, type conversions, and explicit `abort` calls. |
+| 4 | The compiler reported an internal error. |
+
+An abort preserves output that the program already wrote.
 
 ## 13.5 Inspecting Intermediate Results During Compilation
 

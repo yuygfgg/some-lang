@@ -12,6 +12,7 @@ use crate::types::definitions::{Definitions, ValueDef};
 use crate::types::prelude::IntrinsicKind;
 use crate::types::BuiltinType;
 
+use super::assumption::AssumptionKind;
 use super::ast::{self, ExprKind, PatternKind, StmtKind};
 use super::resolve::pattern_binding_names;
 
@@ -49,7 +50,7 @@ pub(crate) fn check_bodies(file: &ast::File, definitions: &Definitions) -> BodyC
         scopes: Vec::new(),
         capture_boundary: 0,
         depth: 0,
-        unsafe_allowed: false,
+        unsafe_scope: None,
         in_foreign_model: false,
     };
     let mut failed = BTreeSet::new();
@@ -98,7 +99,7 @@ struct SourceChecker<'a> {
     scopes: Vec<BTreeMap<String, BindingInfo>>,
     capture_boundary: usize,
     depth: usize,
-    unsafe_allowed: bool,
+    unsafe_scope: Option<usize>,
     in_foreign_model: bool,
 }
 
@@ -303,9 +304,9 @@ impl SourceChecker<'_> {
             }
             ExprKind::Block(block) => self.walk_block(block),
             ExprKind::UnsafeBlock(block) => {
-                let previous = std::mem::replace(&mut self.unsafe_allowed, true);
+                let previous = self.unsafe_scope.replace(self.scopes.len());
                 let shape = self.walk_block(block);
-                self.unsafe_allowed = previous;
+                self.unsafe_scope = previous;
                 shape
             }
             ExprKind::If(if_expr) => self.walk_if(if_expr),
@@ -373,6 +374,9 @@ impl SourceChecker<'_> {
                 Some(Shape::Plain)
             }
             ExprKind::Call(call) => {
+                if let Some(kind) = self.assumption_kind(call) {
+                    return self.check_assumption(kind, call);
+                }
                 // Lowering resolves direct callees, including the compiler-provided
                 // frame step selected during interface elaboration.
                 let callee = strip_parens(&call.callee);
@@ -725,11 +729,53 @@ impl SourceChecker<'_> {
         self.definitions.value(&segment.name)
     }
 
+    fn assumption_kind(&self, call: &ast::CallExpr) -> Option<AssumptionKind> {
+        AssumptionKind::for_call(call, |name| {
+            self.scope_contains(name) || self.definitions.value(name).is_some()
+        })
+    }
+
+    fn check_assumption(&mut self, kind: AssumptionKind, call: &ast::CallExpr) -> Option<Shape> {
+        if self
+            .unsafe_scope
+            .is_none_or(|depth| depth < self.capture_boundary)
+        {
+            self.diagnostics.push(kind.needs_unsafe(call.span));
+        }
+        let input = match kind.operands(call, |inner| self.assumption_kind(inner)) {
+            Ok(operands) => operands,
+            Err(error) => {
+                self.diagnostics.push(error);
+                return None;
+            }
+        };
+        for claim in input.claims {
+            for anchor in claim.bindings {
+                if self.scopes[self.capture_boundary..]
+                    .iter()
+                    .any(|scope| scope.contains_key(&anchor.name))
+                {
+                    continue;
+                }
+                self.diagnostics.push(
+                    if self.scope_contains(&anchor.name)
+                        || self.definitions.value(&anchor.name).is_some()
+                    {
+                        claim.kind.needs_binding(anchor.name_span)
+                    } else {
+                        unresolved_name(anchor)
+                    },
+                );
+            }
+        }
+        self.walk_expr(input.expression)
+    }
+
     fn check_direct_call(&mut self, path: &ast::PathExpr) {
         let Some(value) = self.global_value(path) else {
             return;
         };
-        if value.foreign.is_some() && !self.unsafe_allowed {
+        if value.foreign.is_some() && self.unsafe_scope.is_none() {
             self.diagnostics.push(Diagnostic::new(
                 DiagnosticCode::Type(TypeCode::Mismatch),
                 "calling an external C function requires an `unsafe` block",
@@ -769,6 +815,10 @@ impl SourceChecker<'_> {
         };
         if path.segments.len() == 1 {
             if self.scope_contains(&first.name) || self.definitions.value(&first.name).is_some() {
+                return;
+            }
+            if let Some(kind) = AssumptionKind::from_name(&first.name) {
+                self.diagnostics.push(kind.needs_direct_call(path.span));
                 return;
             }
             self.diagnostics.push(unresolved_name(first));

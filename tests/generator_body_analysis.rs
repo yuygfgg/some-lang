@@ -491,6 +491,28 @@ fn simultaneous_yields_from_one_body_keep_distinct_values() {
 }
 
 #[test]
+fn moving_one_yielded_payload_keeps_the_other_tuple_field_readable() {
+    let source = r#"
+        gen cell(n: i64) -> &mut i64 {
+            let @value = n;
+            yield &mut value;
+        }
+        fn main() -> void {
+            let @left = cell(1);
+            let @right = cell(2);
+            match ((next(&mut left), next(&mut right))) {
+                (Option::Some(x), Option::Some(y)) => {
+                    *x += *y;
+                    if (*x != 3 || *y != 2) { abort(); }
+                },
+                _ => abort(),
+            }
+        }
+    "#;
+    run("sibling_payloads.lang", source);
+}
+
+#[test]
 fn a_live_yield_only_blocks_its_own_frame() {
     let source = r#"
         gen item() -> &mut i64 {

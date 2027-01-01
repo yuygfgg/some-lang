@@ -1019,11 +1019,16 @@ pub struct ContextShape {
     proofs: Arc<std::sync::OnceLock<crate::mir::symbolic::Proofs>>,
     pub(super) guarded_moves: BTreeSet<ProgramPoint>,
     pub(super) plain_locals: BTreeSet<LocalId>,
-    pub(super) scalar_dereferences: BTreeSet<PlaceId>,
+    /// Scalar projections reached through a descriptor or an owned box.
+    pub(super) scalar_projections: BTreeSet<PlaceId>,
     /// Place prefixes whose next dereference opens an owned box. The box
     /// and its payload share a slot, even when the payload is a reference.
     pub(super) box_dereferences: BTreeMap<LocalId, BTreeMap<Vec<Projection>, TypeId>>,
     pub(super) shared_scalar_projections: BTreeSet<PlaceId>,
+    /// Element type of a scalar slice projection, including a subslice.
+    pub(super) scalar_slice_selections: BTreeMap<PlaceId, TypeId>,
+    /// A mutable descriptor with one definition and no grant to replace it.
+    pub(super) stable_views: BTreeSet<LocalId>,
     pub(super) thread_slots: BTreeMap<SlotId, super::thread::Contract>,
     pub(super) thread_places: BTreeMap<PlaceId, super::thread::Contract>,
     pub(super) element_places: BTreeMap<PlaceId, ElementPlace>,
@@ -1064,7 +1069,7 @@ pub struct ContextShape {
     variant_position_by_local: BTreeMap<LocalId, usize>,
     pub(super) boolean_slots: BTreeSet<SlotId>,
     pub(super) boolean_literals: BTreeMap<crate::ids::ConstantId, bool>,
-    /// A direct length comparison proves this owned array empty on one edge.
+    /// A fresh length or row count proves the array or row view empty on one edge.
     pub(super) empty_edges: BTreeMap<BlockId, (SlotId, bool)>,
     pub(super) constant_locals: BTreeMap<LocalId, u64>,
     /// Index values copied directly from a parameter in this body.

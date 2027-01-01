@@ -12,24 +12,20 @@ pub(super) fn select(
     destination: PlaceId,
     may: &mut MaySet,
     must: &mut MustSet,
-) -> bool {
+) -> TransferResult<()> {
     let Some((source, indices)) = arguments.split_first() else {
-        return false;
+        return Err(Rejection::missing_transfer());
     };
-    let Some(reference) = inspect_reference_argument(shape, may, must, source, mode) else {
-        return false;
-    };
+    let reference = arguments::reference(shape, may, must, source, mode)?;
     let Some(result) = slot_for_place(shape, body, destination) else {
-        return false;
+        return Err(Rejection::missing_transfer());
     };
     for index in indices {
-        if !consume_intrinsic_argument(shape, index, may, must) {
-            return false;
-        }
+        arguments::consume(shape, index, may, must)?;
     }
     if let Some(input) = reference.slot {
         regions::inherit(must, input, result);
-        if let Some(root) = single_reference_target(&reference) {
+        if let Ok(root) = reference.unique_target() {
             regions::record_root(shape, must, result, root);
         }
         if mode == RefMode::Shared && !shape.slot_is_temporary(input) {
@@ -45,7 +41,7 @@ pub(super) fn select(
         }
     }
     install_reserved_slot(must, result, true);
-    true
+    Ok(())
 }
 
 pub(super) fn split(
@@ -56,33 +52,20 @@ pub(super) fn split(
     destination: PlaceId,
     may: &mut MaySet,
     must: &mut MustSet,
-) -> bool {
+) -> TransferResult<()> {
     let boundary = match (shape.intrinsic_kind(point), arguments) {
         (Some(IntrinsicKind::SplitLane), [_]) => None,
-        (_, [_, arg]) => {
-            let Some(boundary) = inspect_value_argument(shape, arg, must) else {
-                return false;
-            };
-            boundary
-        }
-        _ => return false,
+        (_, [_, arg]) => arguments::value(shape, arg, must)?,
+        _ => return Err(Rejection::missing_transfer()),
     };
     let Some(roles) = shape.split_at_roles(point).copied() else {
-        return false;
+        return Err(Rejection::missing_transfer());
     };
-    let Some(reference) =
-        inspect_reference_argument(shape, may, must, &arguments[0], RefMode::Exclusive)
-    else {
-        return false;
-    };
-    let Some(target) = single_reference_target(&reference) else {
-        return false;
-    };
-    let Some(input) = reference.slot else {
-        return false;
-    };
+    let reference = arguments::reference(shape, may, must, &arguments[0], RefMode::Exclusive)?;
+    let target = reference.unique_target()?;
+    let input = reference.holder()?;
     let Some(result) = slot_for_place(shape, body, destination) else {
-        return false;
+        return Err(Rejection::missing_transfer());
     };
 
     // The input reference is consumed. Its source/lender facts are handed to
@@ -171,7 +154,7 @@ pub(super) fn split(
         }
     }
     close_same_source(must);
-    true
+    Ok(())
 }
 
 /// The failure tuple contains the original descriptors in argument order.
@@ -252,50 +235,42 @@ pub(super) fn recombine(
     destination: PlaceId,
     may: &mut MaySet,
     must: &mut MustSet,
-) -> bool {
-    if arguments.len() != 2 {
-        return false;
-    }
-    let (Some(Some(left_slot)), Some(Some(right_slot))) = (
-        inspect_value_argument(shape, &arguments[0], must),
-        inspect_value_argument(shape, &arguments[1], must),
-    ) else {
-        return false;
+) -> TransferResult<()> {
+    let [left, right] = arguments else {
+        return Err(Rejection::missing_transfer());
     };
-    let [left_target] = intrinsic_reference_targets(may, must, left_slot)
-        .into_iter()
-        .collect::<Vec<_>>()[..]
-    else {
-        return false;
+    // The call moves the descriptors. A loan on a descriptor blocks that
+    // move. A loan on an element can instead make the runtime return Err.
+    let input = |arg: &CallArgument| {
+        let slot = arguments::owned(shape, arg, must)?;
+        if arg.convention.reference_mode() != Some(RefMode::Exclusive) {
+            return Err(Rejection::violated(Requirement::WritePermission));
+        }
+        if has_live_target_loan(may, slot) {
+            return Err(Rejection::unproven(Requirement::NoConflictingLoan));
+        }
+        let targets = intrinsic_reference_targets(may, must, slot);
+        let Some(&target) = targets.first().filter(|_| targets.len() == 1) else {
+            return Err(Rejection::unresolved(Requirement::LiveDescriptor));
+        };
+        Ok((slot, target))
     };
-    let [right_target] = intrinsic_reference_targets(may, must, right_slot)
-        .into_iter()
-        .collect::<Vec<_>>()[..]
-    else {
-        return false;
-    };
-    let left_loans = loans_held_by(may, left_slot);
-    let right_loans = loans_held_by(may, right_slot);
-    // Calls to the same helper may return separate occurrences of one
-    // loan role. The run time checks adjacency and concrete identities.
-    if left_loans.is_empty()
-        || right_loans.is_empty()
-        || (!left_loans.is_disjoint(&right_loans)
-            && !must.contains(&MustFact::separate(left_slot, right_slot)))
-    {
-        return false;
-    }
-    let mut held = left_loans.clone();
-    held.extend(right_loans.iter().copied());
-    if has_live_target_loan(may, left_slot) || has_live_target_loan(may, right_slot) {
-        return false;
+    let (left_slot, left_target) = input(left)?;
+    let (right_slot, right_target) = input(right)?;
+    // Each argument consumes a distinct exclusive descriptor. A loop can
+    // collect several instances of one split role, then fold them into a
+    // prefix. Only the runtime can compare the concrete loans and adjacency.
+    if left_slot == right_slot {
+        return Err(Rejection::violated(Requirement::Ownership));
     }
     let Some(result) = slot_for_place(shape, body, destination) else {
-        return false;
+        return Err(Rejection::missing_transfer());
     };
-    let projected = left_loans
+    let mut held = loans_held_by(may, left_slot);
+    let projected = held
         .iter()
         .any(|&loan| view_snapshots(may, loan, left_slot).any(|(_, start)| start.is_none()));
+    held.extend(loans_held_by(may, right_slot));
     // Vacancies on the targets already use the source coordinates.
     // Translate only facts stored on the two descriptors themselves.
     for (slot, target) in [(left_slot, left_target), (right_slot, right_target)] {
@@ -331,5 +306,5 @@ pub(super) fn recombine(
         must.remove(&MustFact::can_write(right_target));
     }
     close_same_source(must);
-    true
+    Ok(())
 }

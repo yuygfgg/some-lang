@@ -220,8 +220,8 @@ fn generator_measurement_is_deterministic() {
             contexts: 2,
             waiters: 0,
             partition_entries: 225,
-            stored_facts: 2740,
-            point_facts: 18831,
+            stored_facts: 2904,
+            point_facts: 19211,
             processed_items: 189,
         },
     );

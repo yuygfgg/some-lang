@@ -1,8 +1,9 @@
 //! A rejection must explain which operation failed and where its cause arose.
 
 use some_lang::analysis::AnalysisLimits;
-use some_lang::diagnostic::Diagnostic;
+use some_lang::diagnostic::{CheckEvidence, CheckOutcome, Diagnostic, Requirement};
 use some_lang::driver::{analyze_main, compile_source, run_cli, EXIT_SOURCE_REJECTED};
+use some_lang::ids::Span;
 use some_lang::source::SourceMap;
 
 fn rejected(code: &str, text: &str) -> (SourceMap, Diagnostic) {
@@ -31,6 +32,15 @@ fn evidence(code: &str, text: &str, problem: &str, primary: &str, origin: &str) 
     assert_eq!(sources.span_text(cause.span), Some(origin), "{rendered}");
     assert!(!cause.label.is_empty());
     error
+}
+
+fn assert_check(error: &Diagnostic, requirement: Requirement<Span>, outcome: CheckOutcome) {
+    assert_eq!(
+        error.evidence.as_deref(),
+        Some(&CheckEvidence::new(requirement, outcome)),
+        "{error:?}"
+    );
+    assert!(error.suggestion.is_none(), "{error:?}");
 }
 
 #[test]
@@ -198,7 +208,8 @@ fn closure_diagnostics_distinguish_the_function_from_its_captures() {
         "f",
     );
     assert!(error.notes[0].contains('@'));
-    evidence(
+    assert_check(&error, Requirement::WritePermission, CheckOutcome::Violated);
+    let error = evidence(
         "C003",
         "fn main() -> void {
             let a: Array<i64> = [1];
@@ -210,16 +221,19 @@ fn closure_diagnostics_distinguish_the_function_from_its_captures() {
         "f",
         "f",
     );
-    evidence(
+    assert_check(&error, Requirement::Copyable, CheckOutcome::Unproven);
+    let error = evidence(
         "C005",
         "fn main() -> void { let f = |v: i64| v + 1; let g = move f; let _ = g(1); let _ = f(2); }",
         "cannot call",
         "f(2)",
         "move f",
     );
+    assert_check(&error, Requirement::Initialized, CheckOutcome::Violated);
     let text = "fn main() -> void { let x = 1; let f = || with (x = move x) { move x }; let a = f(); let b = f(); }";
     let error = evidence("C011", text, "capture", "f()", "move x");
     assert_eq!(error.primary.start as usize, text.rfind("f()").unwrap());
+    assert_check(&error, Requirement::Capture, CheckOutcome::Unproven);
 }
 
 #[test]
@@ -232,7 +246,7 @@ fn a_callee_can_create_the_borrow_or_fail_to_restore_its_parameter() {
         "x",
         "&mut *p",
     );
-    evidence(
+    let error = evidence(
         "C010",
         "fn take(p: &mut i64) -> i64 { let old = move *p; old }
          fn main() -> void { let @x = 1; let _ = take(&mut x); }",
@@ -240,7 +254,8 @@ fn a_callee_can_create_the_borrow_or_fail_to_restore_its_parameter() {
         "take(&mut x)",
         "p",
     );
-    evidence(
+    assert_check(&error, Requirement::Restoration, CheckOutcome::Unproven);
+    let error = evidence(
         "C004",
         "fn set(a: i64, p: &mut i64) -> void { *p = a; }
          fn f(t: &mut i64) -> void { let old = move *t; set(old, move t); }
@@ -249,7 +264,8 @@ fn a_callee_can_create_the_borrow_or_fail_to_restore_its_parameter() {
         "set(old, move t)",
         "move t",
     );
-    evidence(
+    assert_check(&error, Requirement::Initialized, CheckOutcome::Unproven);
+    let error = evidence(
         "C010",
         "enum E { Bad } fn main() -> void {
             let f: fn(vacant &mut i64) -> Result<void, E> =
@@ -261,6 +277,7 @@ fn a_callee_can_create_the_borrow_or_fail_to_restore_its_parameter() {
         "f(&mut x)",
         "&mut x",
     );
+    assert_check(&error, Requirement::VacancyContract, CheckOutcome::Violated);
 }
 
 #[test]
@@ -291,16 +308,18 @@ fn scope_cleanup_and_generator_reentry_show_the_lender() {
         "next(&mut g)",
     );
     assert!(error.related[0].span.start < error.primary.start);
+    assert_check(&error, Requirement::Generator, CheckOutcome::Unproven);
     let drop_generator = text
         .replace("let b = next(&mut g);", "drop g;")
         .replace("drop b;", "");
-    evidence(
+    let error = evidence(
         "C012",
         &drop_generator,
         "cannot destroy a generator",
         "g",
         "&mut (*xs)[i]",
     );
+    assert_check(&error, Requirement::Generator, CheckOutcome::Unproven);
 }
 
 #[test]
@@ -313,13 +332,14 @@ fn intrinsic_rejections_name_the_failed_requirement() {
         "move a[0]",
     );
     assert!(error.notes[0].contains("restore"));
-    evidence(
+    let error = evidence(
         "C014",
         "fn main() -> void { let @tasks = [spawn(|| 1)]; clear(&mut tasks); }",
         "join this task",
         "clear(&mut tasks)",
         "spawn(|| 1)",
     );
+    assert_check(&error, Requirement::Join, CheckOutcome::Unproven);
     let (_, error) = rejected(
         "C013",
         "fn main() -> void {
@@ -386,12 +406,14 @@ fn thread_and_destructor_restrictions_have_distinct_codes() {
          }",
     );
     assert!(error.message.contains("Send"));
+    assert_check(&error, Requirement::ThreadSafety, CheckOutcome::Unproven);
     let (_, error) = rejected(
         "C017",
         "struct G { payload: Box<i64>; } drop(g: &mut G) {}
          fn main() -> void { let g = G { payload: boxed(11) }; drop g.payload; }",
     );
     assert!(error.message.contains("destructor"));
+    assert_check(&error, Requirement::Destructor, CheckOutcome::Unproven);
 }
 
 #[test]

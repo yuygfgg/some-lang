@@ -286,6 +286,38 @@ the old field to the caller and installs the new field before control returns.
 A partially constructed value cleans its initialized fields without invoking
 the outer destructor.
 
+### Local assumptions on array access
+
+An explicit `unsafe` block permits three special forms. Each form has the
+type and value of its last operand.
+
+| Form | Required operands |
+| --- | --- |
+| `unsafe { assume_disjoint(x, &mut a[j]) }` | Each leading name holds one live local borrow from the same sequence. The new access reads, moves, or borrows an element, or borrows a subslice. |
+| `unsafe { assume_initialized(move a[j]) }` | The only operand reads, moves, or borrows one element of an owned array. The element must have no reference, callback, or protocol dependency. |
+| `unsafe { assume_target(a, &mut s[j]) }` | `a` owns a candidate `Array<T>`. The new borrow selects an element or subslice of a slice of Boolean, integer, or floating-point values. |
+
+Use `&` for a shared borrow. Write each leading operand as the name of
+a local binding or parameter. `assume_disjoint` takes one or more distinct
+names, as in `assume_disjoint(x, y, &mut a[k])`. `assume_target` takes
+exactly one owner. Write the last operand as an indexed selection from
+a local binding or parameter. Use `a[j]` for a copy and `move a[j]` for
+a move. The ordinary copyability and move rules apply. Except in
+`assume_initialized`, the sequence can have one implicit or explicit
+dereference. Leading names add no use or capture. The claim applies
+after evaluation of the indices and bounds.
+
+You can nest `assume_disjoint` with `assume_initialized` or
+`assume_target` in either order. In a nested call, the last argument
+of the outer call is the inner call. Both claims apply to the same
+access. A kind can occur only once. The two source requirements of
+`assume_initialized` and `assume_target` are incompatible.
+
+Use an unqualified call without type arguments in the same function or
+closure as the `unsafe` block. Ordinary declarations of these names take
+precedence. The block keeps the normal ownership checks. See
+[local unsafe assumptions](unsafe-assumptions.md) for the obligations.
+
 ## 4. Expressions and Blocks
 
 Precedence runs from tightest to loosest:

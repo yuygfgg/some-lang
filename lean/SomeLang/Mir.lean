@@ -154,6 +154,15 @@ inductive AbortReason where
   | conversionFailure | boundsFailure | allocationFailure | proofAssertion
   deriving Repr, BEq, DecidableEq, Inhabited
 
+inductive AssumptionKind where
+  | disjoint | target | initialized
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+structure Assumption where
+  kind : AssumptionKind
+  anchors : List Nat
+  deriving Repr, BEq, DecidableEq, Inhabited
+
 inductive Fault where
   | abort (reason : AbortReason)
   | typeMismatch | unknownBody | unknownLocal | invalidPoint | badArguments
@@ -164,6 +173,7 @@ inductive Fault where
   | stalled | invalidIdentity | permissionInvariant | staleReference
   | assertionFailed (site : Nat)
   | foreignContract
+  | falseAssumption (kind : AssumptionKind)
   deriving Repr, BEq, DecidableEq, Inhabited
 
 inductive LocalRole where
@@ -207,6 +217,8 @@ inductive Op where
   | cleanup (roots : List Nat) (reason : CleanupReason)
   | proofStart (site : Nat)
   | proofAssert (site : Nat) (condition : Operand)
+  | assumedBorrow (claims : List Assumption) (mode : RefMode) (source destination : Place)
+  | assumedRead (claims : List Assumption) (take : Bool) (source destination : Place)
   deriving Repr, BEq, DecidableEq, Inhabited
 
 abbrev Op.borrowShared := Op.borrow .shared

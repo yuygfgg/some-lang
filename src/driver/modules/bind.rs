@@ -3,6 +3,7 @@
 
 use super::{name_error, Candidates, Names, Namespace};
 use crate::diagnostic::Diagnostic;
+use crate::frontend::assumption::AssumptionKind;
 use crate::frontend::ast::*;
 use crate::ids::{FileId, Span};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Uses {
     pub(super) interfaces: bool,
     pub(super) defaults: BTreeSet<FileId>,
+    pub(super) shadowed_assumptions: BTreeSet<(Span, AssumptionKind)>,
 }
 
 pub(super) fn bind(
@@ -498,6 +500,25 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// A new call can capture an outer binding or select an interface
+    /// that disappears during elaboration. Check the proposed spelling
+    /// here without recording a use or loading another default module.
+    fn record_shadowing(&mut self, access: Span) {
+        for kind in AssumptionKind::ALL {
+            let name = kind.name();
+            if self.locals.iter().rev().any(|local| local == name)
+                || self.visible.overloaded.contains(name)
+                || self.visible.get(Namespace::Value, name).is_some()
+                || self
+                    .defaults
+                    .iter()
+                    .any(|(_, d)| d.get(Namespace::Value, name).is_some())
+            {
+                self.uses.shadowed_assumptions.insert((access, kind));
+            }
+        }
+    }
+
     fn expr(&mut self, expr: &mut Expr) {
         match &mut expr.kind {
             ExprKind::Path(_) | ExprKind::Generic(_) | ExprKind::Paren(_) => {
@@ -561,7 +582,12 @@ impl<'a> Binder<'a> {
                     self.expr(&mut arg.expr);
                 }
             }
-            ExprKind::Unary(expr) => self.expr(&mut expr.expr),
+            ExprKind::Unary(unary) => {
+                if matches!(unary.op, UnaryOp::Ref | UnaryOp::RefMut | UnaryOp::Move) {
+                    self.record_shadowing(expr.span);
+                }
+                self.expr(&mut unary.expr);
+            }
             ExprKind::Binary(expr) => {
                 self.expr(&mut expr.lhs);
                 self.expr(&mut expr.rhs);
@@ -580,6 +606,7 @@ impl<'a> Binder<'a> {
                 }
             }
             ExprKind::Index(expr) => {
+                self.record_shadowing(expr.span);
                 self.expr(&mut expr.base);
                 self.expr(&mut expr.index);
             }

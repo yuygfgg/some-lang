@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use super::{expansion::Session, load_file, CompileFailure, CompileStage, FrontendDiagnostics};
 use crate::diagnostic::{Diagnostic, DiagnosticCode, TypeCode};
-use crate::frontend::{ast, ParseOutput};
+use crate::frontend::{assumption::AssumptionKind, ast, ParseOutput};
 use crate::ids::{FileId, Span};
 use crate::source::{display_name, SourceMap};
 use crate::types::prelude::Prelude;
@@ -381,6 +381,7 @@ pub(super) fn import_path(
 
 pub(super) struct Loaded {
     pub file: ast::File,
+    pub shadowed_assumptions: BTreeSet<(Span, AssumptionKind)>,
     pub proof_modules: BTreeMap<FileId, ast::ProofModule>,
     pub proof_names: ProofNames,
     pub proof_defaults: Vec<ast::Item>,
@@ -408,6 +409,7 @@ pub(super) fn load(
     let span = file.span;
     let entry = span.file;
     let mut uses_interfaces = false;
+    let mut shadowed_assumptions = BTreeSet::new();
     let single_entry = file.imports.is_empty();
     let sdk = packages.sdk.clone();
     let entry_dir = parent(&path).to_owned();
@@ -677,6 +679,7 @@ pub(super) fn load(
         .map_err(|errors| CompileFailure::new(CompileStage::Collect, errors))?;
         diagnostics.record(CompileStage::Collect, body_errors);
         used.extend(uses.defaults);
+        shadowed_assumptions.extend(uses.shadowed_assumptions);
         let proofs = &proof_modules[&file_id];
         if proofs.has_declarations() {
             visible.selectors.clear();
@@ -705,6 +708,7 @@ pub(super) fn load(
         proof_names.defaults = defaults.into_keys().collect();
     }
     Ok(Loaded {
+        shadowed_assumptions,
         file: ast::File {
             imports: Vec::new(),
             items,

@@ -3,6 +3,7 @@
 //! This module performs syntax and local-name resolution. It does not infer
 //! types or produce MIR. Diagnostics are structured values.
 
+pub(crate) mod assumption;
 pub mod ast;
 mod build;
 pub mod check;

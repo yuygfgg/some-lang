@@ -10,10 +10,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+pub use crate::frontend::assumption::AssumptionKind;
 pub use crate::frontend::ast::ProofKind;
 use crate::ids::{
     BlockId, BodyId, CallSiteId, CleanupSetId, ConstantId, FrameStateId, GenericParamId,
-    IdOverflow, IntrinsicId, LocalId, PlaceId, ProofSiteId, ScopeId, SignatureId, SourceRef,
+    IdOverflow, IntrinsicId, LocalId, PlaceId, ProofSiteId, ScopeId, SignatureId, SourceRef, Span,
     TypeDefId, TypeId, VariantId,
 };
 use crate::support::Arena;
@@ -159,6 +160,18 @@ impl<Op> BasicBlock<Op> {
     }
 }
 
+/// An explicit local claim on one operation. Naming a binding here
+/// introduces no operand and does not extend any loan.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Assumption {
+    pub kind: AssumptionKind,
+    /// Distinct bindings in source order. A target names one owner.
+    /// An initialization claim only refers to the selected element.
+    pub anchors: Box<[LocalId]>,
+    /// The source range of the entire assumption expression.
+    pub span: Span,
+}
+
 /// A source-located MIR operation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Operation {
@@ -166,12 +179,23 @@ pub struct Operation {
     pub source: SourceRef,
     /// The operation payload.
     pub kind: OperationKind,
+    /// Claims on this access, from the innermost call to the outermost.
+    pub assumptions: Box<[Assumption]>,
 }
 
 impl Operation {
     /// Construct a source-located operation.
-    pub const fn new(source: SourceRef, kind: OperationKind) -> Self {
-        Self { source, kind }
+    pub fn new(source: SourceRef, kind: OperationKind) -> Self {
+        Self {
+            source,
+            kind,
+            assumptions: Box::default(),
+        }
+    }
+
+    /// Each kind can occur at most once on a verified access.
+    pub fn assumption(&self, kind: AssumptionKind) -> Option<&Assumption> {
+        self.assumptions.iter().find(|claim| claim.kind == kind)
     }
 
     /// A replacement evacuates *slot to a fresh result and immediately

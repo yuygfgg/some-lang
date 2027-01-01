@@ -163,6 +163,31 @@ def endHolder (holder : Nat) : Eval Unit := do
 def Location.requireWritable (p : Location) : Eval Unit := do
   if p.readOnly then throw .sharedConflict
 
+/-- Inspect the actual selection without changing the grant or the value. -/
+def checkSelection (kind : AssumptionKind) (anchors : List Nat) (src : Location) : Eval Unit := do
+  match kind with
+  | .initialized =>
+    unless anchors.isEmpty do throw .typeMismatch
+    for i in ← footprint .access [src.cell] do
+      if (← cell i).value.isNone then throw (.falseAssumption kind)
+  | .disjoint =>
+    if anchors.isEmpty then throw .typeMismatch
+    let roots := src.sequence.map Sequence.cells |>.getD [src.cell]
+    let selected ← footprint .inlineCells roots
+    let contains := withCellIndex selected id
+    for anchor in anchors do
+      let .ref r ← read (← localCell anchor) | throw .typeMismatch
+      validateReference r
+      let old := r.sequence.map Sequence.cells |>.getD [r.cell]
+      if old.any contains then throw (.falseAssumption kind)
+  | .target =>
+    let [anchor] := anchors | throw .typeMismatch
+    let .array allocation _ _ _ ← read (← localCell anchor) | throw .typeMismatch
+    let origin ← match src.sequence with
+      | some view => pure view.allocation
+      | none => do pure (← cell src.cell).allocation
+    unless origin == allocation do throw (.falseAssumption kind)
+
 def borrow (src : Location) (mode : RefMode) : Eval Reference := do
   if mode == .exclusive then src.requireWritable
   let roots := src.sequence.map Sequence.cells |>.getD [src.cell]

@@ -31,6 +31,197 @@ fn after(snapshot: &Snapshot, prefix: &str) -> Position {
     positions::position(snapshot.file(), offset as u32).unwrap()
 }
 
+#[test]
+fn unsafe_suggestions_use_the_open_document_and_utf16_positions() {
+    let source = r#"
+fn distinct(i: usize, j: usize) -> bool { i != j }
+fn edit(a: &mut [i64], i: usize, j: usize) -> void {
+    if (!distinct(i, j)) { return; }
+    let x = &mut a[i];
+    /* 🦀 */ let y = &mut a[j];
+    *x += *y;
+}
+fn main() -> void { let @a = [1, 2]; edit(&mut a[..], 0, 1); }
+"#;
+    let snapshot = check(source, &[]);
+    let error = snapshot.diagnostics.values().flatten().next().unwrap();
+    let expected = "unsafe { assume_disjoint(x, &mut a[j]) }";
+    assert!(error.message.contains(expected), "{error:?}");
+    let help = &error.data.as_ref().unwrap()["unsafeSuggestion"];
+    assert_eq!(help["requiresReview"], true);
+    assert_eq!(help["kind"], "assume_disjoint");
+    assert_eq!(help["replacement"], expected);
+    let bindings = help["previews"][0]["bindings"].as_array().unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0]["name"], "x");
+    assert_eq!(help["previews"][0]["otherFailingOperations"], 0);
+    let evidence = &error.data.as_ref().unwrap()["capabilityCheck"];
+    assert_eq!(evidence["requirement"], "disjoint");
+    assert_eq!(evidence["outcome"], "unproven");
+    assert_eq!(evidence["anchors"][0], bindings[0]["declaration"]);
+    let range = Range::new(after(&snapshot, "let y = "), after(&snapshot, "&mut a[j]"));
+    assert_eq!(error.range, range);
+    assert_eq!(help["location"]["range"], serde_json::json!(range));
+
+    let same = check(&source.replace("&mut a[j]", "&mut a[i]"), &[]);
+    let error = same.diagnostics.values().flatten().next().unwrap();
+    let data = error.data.as_ref().unwrap();
+    assert_eq!(data["capabilityCheck"]["outcome"], "violated");
+    assert!(data.get("unsafeSuggestion").is_none(), "{error:?}");
+    assert!(!error.message.contains("assume_disjoint"));
+
+    let claim = "unsafe { assume_disjoint(x, &mut a[i]) }";
+    let contradicted = check(&source.replace("&mut a[j]", claim), &[]);
+    let error = contradicted.diagnostics.values().flatten().next().unwrap();
+    let data = error.data.as_ref().unwrap();
+    assert_eq!(data["capabilityCheck"]["assumption"], "assume_disjoint");
+    assert_eq!(data["capabilityCheck"]["outcome"], "violated");
+    assert!(data.get("unsafeSuggestion").is_none());
+}
+
+#[test]
+fn unsafe_element_help_has_one_preview_without_an_anchor() {
+    let source = r#"
+        fn distinct(i: usize, j: usize) -> bool { i != j }
+        fn take(i: usize, j: usize) -> void {
+            if (!distinct(i, j)) { return; }
+            let a = [3, 7];
+            let first = move a[i];
+            let second = move a[j];
+            if (first + second != 10) { abort(); }
+        }
+        fn main() -> void { take(0, 1); }
+    "#;
+    let snapshot = check(source, &[]);
+    let error = snapshot.diagnostics.values().flatten().next().unwrap();
+    let data = error.data.as_ref().unwrap();
+    let check_data = &data["capabilityCheck"];
+    assert_eq!(check_data["requirement"], "elementInitialized");
+    assert_eq!(check_data["outcome"], "unproven");
+    let earlier = Range::new(
+        after(&snapshot, "let first = move a["),
+        after(&snapshot, "let first = move a[i"),
+    );
+    assert_eq!(check_data["previous"]["range"], serde_json::json!(earlier));
+    let help = &data["unsafeSuggestion"];
+    let replacement = "unsafe { assume_initialized(move a[j]) }";
+    assert!(error.message.contains(replacement), "{error:?}");
+    assert_eq!(help["kind"], "assume_initialized");
+    assert_eq!(help["requiresReview"], true);
+    assert_eq!(help["replacement"], replacement);
+    let previews = help["previews"].as_array().unwrap();
+    assert_eq!(previews.len(), 1);
+    assert!(previews[0]["bindings"].as_array().unwrap().is_empty());
+    assert_eq!(previews[0]["otherFailingOperations"], 0);
+
+    let edited = check(&source.replace("move a[j]", replacement), &[]);
+    assert!(edited.diagnostics.is_empty(), "{:?}", edited.diagnostics);
+    let repeated = check(&source.replace("move a[j]", "move a[i]"), &[]);
+    let error = repeated.diagnostics.values().flatten().next().unwrap();
+    let data = error.data.as_ref().unwrap();
+    assert_eq!(data["capabilityCheck"]["outcome"], "violated");
+    assert!(data.get("unsafeSuggestion").is_none());
+}
+
+#[test]
+fn a_joint_preview_reports_each_additional_binding_for_review() {
+    let source = r#"
+        fn edit(i: usize, j: usize, k: usize) -> void {
+            let @a = [3, 7, 11];
+            let x = &mut a[i];
+            let old = unsafe { assume_disjoint(x, move a[j]) };
+            let last = a[k];
+            *x += old + last;
+        }
+        fn main() -> void { edit(0, 1, 2); }
+    "#;
+    let snapshot = check(source, &[]);
+    let error = snapshot.diagnostics.values().flatten().next().unwrap();
+    let help = &error.data.as_ref().unwrap()["unsafeSuggestion"];
+    assert_eq!(help["kind"], "assume_initialized");
+    assert_eq!(help["additional"][0]["kind"], "assume_disjoint");
+    assert_eq!(help["additional"][0]["bindings"][0]["name"], "x");
+    assert_eq!(help["requiresReview"], true);
+    let replacement = "unsafe { assume_disjoint(x, assume_initialized(a[k])) }";
+    assert_eq!(help["replacement"], replacement);
+    let edited = check(&source.replace("a[k]", replacement), &[]);
+    assert!(edited.diagnostics.is_empty(), "{:?}", edited.diagnostics);
+}
+
+#[test]
+fn one_separation_preview_compares_the_new_borrow_with_both_holders() {
+    let source = r#"
+        fn edit(a: &mut [i64], i: usize, j: usize, k: usize) -> void {
+            if (i == j) { return; }
+            let x = &mut a[i];
+            let y = &mut a[j];
+            let z = &mut a[k];
+            *z = *x + *y;
+        }
+        fn main() -> void { let @a = [1, 2, 3]; edit(&mut a[..], 0, 1, 2); }
+    "#;
+    let snapshot = check(source, &[]);
+    let error = snapshot.diagnostics.values().flatten().next().unwrap();
+    let data = error.data.as_ref().unwrap();
+    let help = &data["unsafeSuggestion"];
+    let replacement = "unsafe { assume_disjoint(x, y, &mut a[k]) }";
+    assert!(error.message.contains(replacement), "{error:?}");
+    assert_eq!(help["requiresReview"], true);
+    assert_eq!(help["replacement"], replacement);
+    let previews = help["previews"].as_array().unwrap();
+    assert_eq!(previews.len(), 1);
+    assert_eq!(previews[0]["otherFailingOperations"], 0);
+    let bindings = previews[0]["bindings"].as_array().unwrap();
+    let anchors = data["capabilityCheck"]["anchors"].as_array().unwrap();
+    assert_eq!(bindings.len(), 2);
+    assert_eq!(anchors.len(), 2);
+    for (i, name) in ["x", "y"].into_iter().enumerate() {
+        assert_eq!(bindings[i]["name"], name);
+        assert_eq!(bindings[i]["declaration"], anchors[i]);
+        assert_eq!(
+            anchors[i]["range"]["end"],
+            serde_json::json!(after(&snapshot, &format!("let {name}")))
+        );
+    }
+    let edited = check(&source.replace("&mut a[k]", replacement), &[]);
+    assert!(edited.diagnostics.is_empty(), "{:?}", edited.diagnostics);
+}
+
+#[test]
+fn unsafe_target_help_keeps_a_placeholder_and_all_candidates() {
+    let snapshot = check(
+        r#"
+        fn update(i: usize) -> void {
+            let @left = [1];
+            let @right = [2];
+            let slices = [&mut left[..], &mut right[..]];
+            let s = move slices[i];
+            let z = &mut s[0];
+            *z += 1;
+        }
+        fn main() -> void { update(0); update(1); }
+        "#,
+        &[],
+    );
+    let error = snapshot.diagnostics.values().flatten().next().unwrap();
+    let help = &error.data.as_ref().unwrap()["unsafeSuggestion"];
+    assert_eq!(help["requiresReview"], true);
+    assert_eq!(
+        help["replacement"],
+        "unsafe { assume_target(<owner>, &mut s[0]) }"
+    );
+    assert_eq!(help["previews"].as_array().unwrap().len(), 2);
+    let evidence = &error.data.as_ref().unwrap()["capabilityCheck"];
+    assert_eq!(evidence["requirement"], "target");
+    assert_eq!(evidence["outcome"], "unresolved");
+    for (i, name) in ["left", "right"].into_iter().enumerate() {
+        let bindings = help["previews"][i]["bindings"].as_array().unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0]["name"], name);
+        assert_eq!(evidence["candidates"][i], bindings[0]["declaration"]);
+    }
+}
+
 fn implementations(snapshot: &Snapshot, prefix: &str) -> Vec<lsp_types::Location> {
     snapshot.implementations(after(snapshot, prefix), std::iter::once(snapshot))
 }

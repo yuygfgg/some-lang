@@ -1,6 +1,7 @@
 use super::expressions::{result_args, unbound, Expectation};
 use super::receivers::{NominalHint, ReceiverInputs};
 use super::*;
+use crate::frontend::assumption::AssumptionKind;
 use crate::frontend::check::strip_parens;
 
 // The propagated error must agree exactly. A success value can coerce
@@ -179,6 +180,16 @@ impl Elaborator {
         let ExprKind::Call(c) = &mut expr.kind else {
             unreachable!()
         };
+        let assumption_kind = |call: &CallExpr| {
+            AssumptionKind::for_call(call, |name| {
+                s.locals.contains_key(name) || self.functions.contains_key(name)
+            })
+        };
+        if let Some(kind) = assumption_kind(c) {
+            kind.operands(c, assumption_kind)?;
+            let access = c.args.last_mut().expect("validated access argument");
+            return self.expr(&mut access.expr, s, context);
+        }
         let (base, explicit) = match &mut c.callee.kind {
             ExprKind::Generic(g) => {
                 self.record_type_arguments(&g.args, s)?;

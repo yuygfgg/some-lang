@@ -12,7 +12,10 @@ use lsp_types::{
     LanguageString, Location, MarkedString, NumberOrString, Position, Range, SymbolKind, Url,
 };
 use some_lang::{
-    diagnostic::DiagnosticCode,
+    diagnostic::{
+        AssumptionBinding, CheckEvidence, CheckOutcome, DiagnosticCode, Requirement,
+        UnsafeSuggestion,
+    },
     driver::editor::{self, Report, ENTRY},
     frontend::token::{Keyword, PrimitiveType, Token, TokenKind},
     ids::Span,
@@ -87,6 +90,16 @@ impl Snapshot {
                 message.push('\n');
                 message.push_str(&note);
             }
+            let mut data = serde_json::Map::new();
+            if let Some(check) = error.evidence {
+                data.insert("capabilityCheck".into(), snapshot.capability_check(&check));
+            }
+            if let Some(suggestion) = error.suggestion {
+                if let Some(review) = snapshot.unsafe_suggestion(&suggestion) {
+                    message.push_str(&format!("\nunsafe: {suggestion}"));
+                    data.insert("unsafeSuggestion".into(), review);
+                }
+            }
             let severity = match error.code {
                 DiagnosticCode::Internal(some_lang::diagnostic::InternalCode::NotImplemented) => {
                     DiagnosticSeverity::WARNING
@@ -104,10 +117,115 @@ impl Snapshot {
                     code: Some(NumberOrString::String(error.code.to_string())),
                     source: Some("some-lang".into()),
                     related_information: (!related.is_empty()).then_some(related),
+                    data: (!data.is_empty()).then_some(data.into()),
                     ..Diagnostic::default()
                 });
         }
         snapshot
+    }
+
+    /// Expose the cause independently of whether the user can supply a fact.
+    /// Use public source locations. MIR local IDs are private to this revision.
+    fn capability_check(&self, check: &CheckEvidence<Span>) -> serde_json::Value {
+        use serde_json::json;
+        use Requirement::*;
+        let outcome = match check.outcome {
+            CheckOutcome::Violated => "violated",
+            CheckOutcome::Unproven => "unproven",
+            CheckOutcome::Unresolved => "unresolved",
+            CheckOutcome::Unsupported => "unsupported",
+        };
+        let mut data = json!({ "outcome": outcome });
+        let requirement = match &check.requirement {
+            Disjoint { anchors } => {
+                let holders: Vec<_> = anchors.iter().map(|&span| self.location(span)).collect();
+                data["anchors"] = json!(holders);
+                "disjoint"
+            }
+            Target { candidates } => {
+                let owners: Vec<_> = candidates.iter().map(|&span| self.location(span)).collect();
+                data["candidates"] = json!(owners);
+                "target"
+            }
+            ElementInitialized { previous } => {
+                if let Some(span) = previous {
+                    data["previous"] = json!(self.location(*span));
+                }
+                "elementInitialized"
+            }
+            Assumption { kind } => {
+                data["assumption"] = json!(kind.name());
+                "assumption"
+            }
+            NoConflictingLoan => "noConflictingLoan",
+            LiveDescriptor => "liveDescriptor",
+            ReadPermission => "readPermission",
+            WritePermission => "writePermission",
+            Initialized => "initialized",
+            Ownership => "ownership",
+            Copyable => "copyable",
+            AddressStable => "addressStable",
+            CallSignature => "callSignature",
+            VacancyContract => "vacancyContract",
+            Restoration => "restoration",
+            Capture => "capture",
+            Generator => "generator",
+            SameSource => "sameSource",
+            SeparateGroups => "separateGroups",
+            RowsRetained => "rowsRetained",
+            Coverage => "coverage",
+            Join => "join",
+            Publication => "publication",
+            ThreadSafety => "threadSafety",
+            Destructor => "destructor",
+            Transfer => "transfer",
+        };
+        data["requirement"] = json!(requirement);
+        data
+    }
+
+    /// Supply review metadata only. An assumption is never a mechanical fix.
+    fn unsafe_suggestion(&self, suggestion: &UnsafeSuggestion) -> Option<serde_json::Value> {
+        let names = |bindings: &[AssumptionBinding]| {
+            bindings
+                .iter()
+                .map(|binding| {
+                    Some(serde_json::json!({
+                        "name": binding.name,
+                        "declaration": self.location(binding.declaration)?,
+                    }))
+                })
+                .collect::<Option<Vec<_>>>()
+        };
+        let additional = suggestion
+            .additional
+            .iter()
+            .map(|clause| {
+                Some(serde_json::json!({
+                    "kind": clause.kind.name(),
+                    "bindings": names(&clause.bindings)?,
+                }))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let previews = suggestion
+            .previews
+            .iter()
+            .map(|preview| {
+                Some(serde_json::json!({
+                    "bindings": names(&preview.bindings)?,
+                    "otherFailingOperations": preview.other_failing_operations,
+                }))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(serde_json::json!({
+            "kind": suggestion.kind.name(),
+            "additional": additional,
+            "location": self.location(suggestion.span)?,
+            "replacement": suggestion.replacement,
+            "obligation": suggestion.obligation,
+            "requiresReview": true,
+            "previews": previews,
+        }))
     }
 
     pub fn file(&self) -> &SourceFile {

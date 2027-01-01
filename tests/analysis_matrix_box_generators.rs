@@ -162,9 +162,11 @@ fn main() -> void {
 
 #[test]
 fn matrix_construction_and_cross_source_append_stay_rejected() {
+    use some_lang::diagnostic::{CheckEvidence, CheckOutcome, Requirement};
+
     // The runtime relocates array elements into matrix storage, so a live
     // element loan pins the source payload.
-    rejects(
+    let errors = rejects(
         "closure_p_con2_matrix_from_values_live_element_loan.lang",
         r#"fn main() -> void {
     let @a: Array<i64> = [1,2];
@@ -174,6 +176,18 @@ fn matrix_construction_and_cross_source_append_stay_rejected() {
 }
 "#,
     );
+    assert_eq!(errors.len(), 1);
+    let error = &errors[0];
+    assert_eq!(error.code.code(), "C008");
+    assert_eq!(
+        error.evidence.as_deref(),
+        Some(&CheckEvidence::new(
+            Requirement::AddressStable,
+            CheckOutcome::Unproven,
+        ))
+    );
+    assert!(!error.related.is_empty());
+    assert!(error.suggestion.is_none());
     // Rows from two constructor instances share a prepared port but are not the
     // same source domain; appending one into the other is not valid.
     rejects(

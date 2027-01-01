@@ -1337,14 +1337,13 @@ fn local_write_sources(
 
 /// A constant must agree across every definition, including implicit parameter writes.
 fn analyze_local_constants(
-    body: &TypedBody,
+    sources: &BTreeMap<LocalId, Vec<LocalWriteSource>>,
     constants: Option<&ConstantPool>,
 ) -> BTreeMap<LocalId, Scalar> {
-    let sources = local_write_sources(body, constants);
     let mut values = BTreeMap::new();
     loop {
         let previous = values.len();
-        for (local, writes) in &sources {
+        for (local, writes) in sources {
             if values.contains_key(local) {
                 continue;
             }
@@ -1377,13 +1376,14 @@ fn analyze_local_constants(
     }
 }
 
-/// Recognize a fresh `len(&array[..]) == 0` or `!= 0`. The comparison
-/// must immediately follow the call, with no alternate entry or mutation.
-fn empty_array_edges(body: &TypedBody, shape: &ContextShape) -> BTreeMap<BlockId, (SlotId, bool)> {
+/// Recognize a fresh zero test of `len(&array[..])` or `row_count(&rows)`.
+/// The comparison must immediately follow the call, with no alternate entry
+/// or mutation. A column count says nothing about the number of rows.
+fn empty_count_edges(body: &TypedBody, shape: &ContextShape) -> BTreeMap<BlockId, (SlotId, bool)> {
     use crate::mir::{BinaryOp, CleanupReason, Operand};
     let mut edges = BTreeMap::new();
     for (&point, &kind) in shape.intrinsic_kinds() {
-        if kind != IntrinsicKind::Len {
+        if !matches!(kind, IntrinsicKind::Len | IntrinsicKind::RowCount) {
             continue;
         }
         let block = &body.blocks[point.block];
@@ -1407,19 +1407,22 @@ fn empty_array_edges(body: &TypedBody, shape: &ContextShape) -> BTreeMap<BlockId
         let Some(view) = direct_local_of_place(body, *view) else {
             continue;
         };
-        let array = &body.places[*source];
-        let Some(root) = shape.direct_local_slot(array.base) else {
+        let sequence = &body.places[*source];
+        let Some(root) = shape.direct_local_slot(sequence.base) else {
             continue;
         };
-        if !matches!(
-            array.projections.as_slice(),
-            [Projection::Subslice {
-                start: None,
-                end: None
-            }]
-        ) || !shape.is_owned_array_slot(root)
-            || arguments.first().and_then(|a| a.operand.as_local()) != Some(view)
-        {
+        let whole = match (kind, sequence.projections.as_slice()) {
+            (
+                IntrinsicKind::Len,
+                [Projection::Subslice {
+                    start: None,
+                    end: None,
+                }],
+            ) => shape.is_owned_array_slot(root),
+            (IntrinsicKind::RowCount, []) => shape.is_row_view_slot(root),
+            _ => false,
+        };
+        if !whole || arguments.first().and_then(|a| a.operand.as_local()) != Some(view) {
             continue;
         }
         let test = &body.blocks[*continuation];
@@ -3846,7 +3849,11 @@ fn view_start(
 
 /// Specialize reads through shared views and indices forwarded to helpers.
 /// Writes use the prepared member vocabulary on both sides of a call.
-fn index_parameters(body: &TypedBody, types: &TypeInterner) -> BTreeMap<LocalId, usize> {
+fn index_parameters(
+    body: &TypedBody,
+    types: &TypeInterner,
+    writes: &BTreeMap<LocalId, Vec<LocalWriteSource>>,
+) -> BTreeMap<LocalId, usize> {
     let mut result = BTreeMap::new();
     let mut uses = BTreeSet::new();
     for (_, place) in body.iter_places() {
@@ -3880,7 +3887,6 @@ fn index_parameters(body: &TypedBody, types: &TypeInterner) -> BTreeMap<LocalId,
     }
     // Reassignment and exclusive borrowing add possible writes. Only
     // single-definition copies are equal to their incoming argument.
-    let writes = local_write_sources(body, None);
     for (index, (id, decl)) in body
         .iter_locals()
         .filter(|(_, d)| d.role == LocalRole::Parameter)
@@ -3896,7 +3902,7 @@ fn index_parameters(body: &TypedBody, types: &TypeInterner) -> BTreeMap<LocalId,
     }
     while !result.is_empty() {
         let before = result.len();
-        for (&local, sources) in &writes {
+        for (&local, sources) in writes {
             if let [LocalWriteSource::Local(from)] = sources.as_slice() {
                 if let Some(&index) = result.get(from) {
                     result.insert(local, index);
@@ -4120,8 +4126,18 @@ pub(crate) fn prepare_body_layout(
             .collect();
     }
     let mut constant_indices = BTreeMap::new();
-    builder.shape.index_parameters = index_parameters(body, types);
-    for (local, value) in analyze_local_constants(body, constants) {
+    let writes = local_write_sources(body, constants);
+    builder.shape.index_parameters = index_parameters(body, types, &writes);
+    builder.shape.stable_views = body
+        .iter_locals()
+        .filter_map(|(id, decl)| {
+            (decl.binding_mutability.is_mutable()
+                && matches!(types.get(decl.ty), Some(TypeKind::Reference { .. }))
+                && writes.get(&id).is_some_and(|sources| sources.len() == 1))
+            .then_some(id)
+        })
+        .collect();
+    for (local, value) in analyze_local_constants(&writes, constants) {
         match value {
             Scalar::Int(bits) => {
                 if let Ok(index) = u64::try_from(bits) {
@@ -4174,7 +4190,7 @@ pub(crate) fn prepare_body_layout(
     // the same selected element paths on each local that carries the value.
     if !indexed_references.is_empty() {
         let mut links: BTreeMap<SlotId, Vec<SlotId>> = BTreeMap::new();
-        for (destination, sources) in local_write_sources(body, None) {
+        for (destination, sources) in writes {
             for source in sources {
                 if let LocalWriteSource::Local(source) = source {
                     let left = local_slots[&source];
@@ -4275,9 +4291,8 @@ pub(crate) fn prepare_body_layout(
         } else {
             path.projections.as_slice()
         };
-        if projections.last() == Some(&Projection::Dereference) && value_type.is_some_and(is_scalar)
-        {
-            builder.shape.scalar_dereferences.insert(place);
+        if projections.contains(&Projection::Dereference) && value_type.is_some_and(is_scalar) {
+            builder.shape.scalar_projections.insert(place);
         }
         // A projection inside a captured record can borrow a single field.
         if let Some(index) = capture {
@@ -4308,6 +4323,29 @@ pub(crate) fn prepare_body_layout(
         let exact_slot = structural_slot(&builder.shape, slot, path, &constant_indices);
         builder = builder.place(place, exact_slot);
         if let Some(value_type) = value_type {
+            if matches!(
+                path.projections.as_slice(),
+                [
+                    Projection::Dereference,
+                    Projection::Index(_) | Projection::Subslice { .. }
+                ]
+            ) {
+                if let Some(TypeKind::Reference { target, .. }) =
+                    types.get(body.locals[path.base].ty)
+                {
+                    if let Some(TypeKind::Slice { element }) = types.get(*target) {
+                        if matches!(
+                            types.get(*element),
+                            Some(TypeKind::Bool | TypeKind::Integer(_) | TypeKind::Float(_))
+                        ) {
+                            builder
+                                .shape
+                                .scalar_slice_selections
+                                .insert(place, *element);
+                        }
+                    }
+                }
+            }
             if matches!(
                 path.projections.as_slice(),
                 [
@@ -4746,7 +4784,7 @@ pub(crate) fn prepare_body_layout(
         .parameter_clears_children(parameter_clears_children)
         .cleanup_sets(cleanups);
     let mut shape = finish_shape(builder, &local_types, return_slot, definitions, types);
-    shape.empty_edges = empty_array_edges(body, &shape);
+    shape.empty_edges = empty_count_edges(body, &shape);
     shape.selected_row_loans = selected_row_loans;
     shape.array_payload_borrows = shape
         .borrows()

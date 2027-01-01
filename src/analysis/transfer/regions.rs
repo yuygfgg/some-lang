@@ -24,11 +24,18 @@ impl From<RefMode> for Access {
     }
 }
 
-fn interval(shape: &ContextShape, selection: &Projection) -> Option<(u64, u64)> {
+pub(super) fn stable_view(shape: &ContextShape, body: &TypedBody, local: LocalId) -> bool {
+    shape.stable_views.contains(&local)
+        || body
+            .local(local)
+            .is_some_and(|decl| decl.binding_mutability == BindingMutability::Immutable)
+}
+
+fn bounds(shape: &ContextShape, selection: &Projection) -> Option<(u64, Option<u64>)> {
     match *selection {
         Projection::Index(index) => {
             let start = shape.constant_local(index)?;
-            Some((start, start.checked_add(1)?))
+            Some((start, Some(start.checked_add(1)?)))
         }
         Projection::Subslice { start, end } => Some((
             match start {
@@ -36,12 +43,28 @@ fn interval(shape: &ContextShape, selection: &Projection) -> Option<(u64, u64)> 
                 None => 0,
             },
             match end {
-                Some(id) => shape.constant_local(id)?,
-                None => u64::MAX,
+                Some(id) => Some(shape.constant_local(id)?),
+                None => None,
             },
         )),
         _ => None,
     }
+}
+
+/// Two suffixes of an unknown-length sequence can both be empty.
+/// A known end, however, has to fit for the selection to succeed.
+pub(super) fn constant_overlap(
+    shape: &ContextShape,
+    left: &Projection,
+    right: &Projection,
+) -> Option<bool> {
+    let (a, b) = bounds(shape, left)?;
+    let (c, d) = bounds(shape, right)?;
+    let (end_a, end_c) = (b.unwrap_or(u64::MAX), d.unwrap_or(u64::MAX));
+    if a == end_a || c == end_c || end_a <= c || end_c <= a {
+        return Some(false);
+    }
+    (b.is_some() || d.is_some()).then_some(true)
 }
 
 /// A reference can name either a sequence or one of its members. A slice
@@ -126,18 +149,53 @@ fn separated(
     {
         return false;
     }
-    matches!((interval(shape, left), interval(shape, right)),
-        (Some((a, b)), Some((c, d))) if a == b || c == d || b <= c || d <= a)
+    constant_overlap(shape, left, right) == Some(false)
 }
 
 pub(super) fn siblings(
     shape: &ContextShape,
     body: &TypedBody,
-    may: &MaySet,
+    facts: (&MaySet, &MustSet),
+    site: (ProgramPoint, PlaceId),
+    resolved: (SlotId, Option<SlotId>),
+    access: Access,
+) -> Option<BTreeSet<LoanRoleId>> {
+    let comparisons = compare_siblings(shape, body, facts, site, resolved, access)?;
+    comparisons.missing.is_empty().then_some(comparisons.loans)
+}
+
+/// The result of checking one selection against its live competitors.
+/// A new holder can inherit separation only after every comparison succeeds.
+#[derive(Default)]
+pub(super) struct Comparisons {
+    loans: BTreeSet<LoanRoleId>,
+    pub(super) missing: BTreeSet<LoanRoleId>,
+}
+
+impl Comparisons {
+    pub(super) fn confirmed(&self) -> Option<&BTreeSet<LoanRoleId>> {
+        (!self.loans.is_empty() && self.missing.is_empty()).then_some(&self.loans)
+    }
+
+    pub(super) fn into_confirmed(self) -> BTreeSet<LoanRoleId> {
+        if self.missing.is_empty() {
+            self.loans
+        } else {
+            BTreeSet::new()
+        }
+    }
+}
+
+/// A missing comparison is useful evidence only when the sibling rule
+/// applies. An unsupported access path cannot use a separation assumption.
+pub(super) fn compare_siblings(
+    shape: &ContextShape,
+    body: &TypedBody,
+    (may, must): (&MaySet, &MustSet),
     site: (ProgramPoint, PlaceId),
     (target, holder): (SlotId, Option<SlotId>),
     access: Access,
-) -> Option<BTreeSet<LoanRoleId>> {
+) -> Option<Comparisons> {
     let place = body.place(site.1)?;
     // A suspended parent can delegate another field. This proof gives
     // the parent no permission to read, overwrite or move that field.
@@ -153,14 +211,18 @@ pub(super) fn siblings(
     let base = shape.direct_local_slot(place.base)?;
     let (root, parent) = if let Some(holder) = holder {
         // Relative bounds are comparable only on the same stable descriptor.
-        if holder != base
-            || !body
-                .local(place.base)
-                .is_some_and(|d| d.binding_mutability == BindingMutability::Immutable)
-        {
+        if holder != base || !stable_view(shape, body, place.base) {
             return None;
         }
-        let mut grants = holder_loans(shape, may, holder).into_iter();
+        // A validated owner choice resolves one grant for this operation.
+        // Keep the other grants in the state and in the conflict scan below.
+        let chosen = body
+            .operation_at(site.0)
+            .and_then(|op| op.assumption(crate::mir::AssumptionKind::Target))
+            .is_some();
+        let mut grants = holder_loans(shape, may, holder)
+            .into_iter()
+            .filter(|&loan| !chosen || may.contains(&MayFact::targets(loan, target)));
         let loan = grants.next()?;
         if grants.next().is_some()
             || shape.loan_mode(loan) != Some(RefMode::Exclusive)
@@ -182,7 +244,7 @@ pub(super) fn siblings(
         (base, None)
     };
 
-    let mut found = BTreeSet::new();
+    let mut comparisons = Comparisons::default();
     for fact in may {
         let (MayFact::Targets(loan, other) | MayFact::Suspends(loan, other)) = *fact else {
             continue;
@@ -197,6 +259,12 @@ pub(super) fn siblings(
             continue;
         }
         if !slot_is_in_subtree(shape, other, root) && !slot_is_in_subtree(shape, root, other) {
+            continue;
+        }
+        // A selection stays inside its source view. A grant already
+        // separate from that entire view needs no relative index proof.
+        // Check every holder, just as for direct access through this view.
+        if holder.is_some_and(|h| separate_from(may, must, h, loan)) {
             continue;
         }
         // A slice can itself be a reborrow. Its exclusive ancestors grant
@@ -223,11 +291,11 @@ pub(super) fn siblings(
             }
         }
         if !separated(shape, body, sibling, site, place) {
-            return None;
+            comparisons.missing.insert(loan);
         }
-        found.insert(loan);
+        comparisons.loans.insert(loan);
     }
-    (!found.is_empty()).then_some(found)
+    (!comparisons.loans.is_empty()).then_some(comparisons)
 }
 
 /// Only distinct top-level arrays prove disjoint storage by identity.
@@ -404,10 +472,10 @@ pub(in crate::analysis) fn separate_from(
 pub(super) fn permits(
     shape: &ContextShape,
     body: &TypedBody,
-    may: &MaySet,
+    facts: (&MaySet, &MustSet),
     site: (ProgramPoint, PlaceId),
     resolved: (SlotId, Option<SlotId>),
     access: impl Into<Access>,
 ) -> bool {
-    siblings(shape, body, may, site, resolved, access.into()).is_some()
+    siblings(shape, body, facts, site, resolved, access.into()).is_some()
 }

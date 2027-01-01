@@ -85,6 +85,18 @@ impl Place {
         self.projections.is_empty()
     }
 
+    /// One evaluated selection from a sequence local or its referent.
+    /// Nested projections need an additional source identity.
+    pub(crate) fn sequence_selection(&self) -> Option<&Projection> {
+        let (selection, prefix) = self.projections.split_last()?;
+        (matches!(prefix, [] | [Projection::Dereference])
+            && matches!(
+                selection,
+                Projection::Index(_) | Projection::Subslice { .. }
+            ))
+        .then_some(selection)
+    }
+
     /// Append one projection step.
     pub fn push_projection(&mut self, projection: Projection) {
         self.projections.push(projection);

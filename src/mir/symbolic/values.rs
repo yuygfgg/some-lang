@@ -161,7 +161,10 @@ impl Proof<'_> {
                         target: source,
                         reason: crate::mir::CleanupReason::ExplicitDrop,
                     } if source == id => match place(id).projections.as_slice() {
-                        [Projection::Index(index)] => Some(RegionSite::Take(point, *index)),
+                        [Projection::Index(index)]
+                        | [Projection::Dereference, Projection::Index(index)] => {
+                            Some(RegionSite::Take(point, *index))
+                        }
                         _ => None,
                     },
                     _ => None,
@@ -289,6 +292,11 @@ impl Proof<'_> {
             ProofStart { .. } | ProofAssert { .. } | CheckPlace(_) => return,
         };
         let dest = place(destination);
+        // A write through another view can fill an old vacancy. Keep
+        // the index snapshot for separation, but stop refuting presence.
+        if !dest.is_direct() {
+            state.unrepaired.clear();
+        }
         // A replacement of either descriptor invalidates the original pair.
         if matches!(dest.projections.as_slice(), [Projection::TupleField(_)]) {
             state.values.remove(&dest.base);

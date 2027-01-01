@@ -1,0 +1,57 @@
+// Check all three-cell orders. Reject duplicate positions before a claim.
+// A valid order can select any three distinct cells in a row.
+fn is_permutation(p: &[usize]) -> bool {
+    if (len(p) != 3) { return false; }
+    if (p[0] >= 3 || p[1] >= 3 || p[2] >= 3) { return false; }
+    p[0] != p[1] && p[1] != p[2] && p[0] != p[2]
+}
+
+fn packed(@row: Array<i64>, order: &[usize]) -> i64 {
+    if (!is_permutation(order)) { return -1; }
+    // The table assigns each physical cell to exactly one logical index.
+    let head = &mut row[order[0]];
+    let middle = unsafe { assume_disjoint(head, move row[order[1]]) };
+    let tail = unsafe { assume_initialized(assume_disjoint(head, move row[order[2]])) };
+    100 * *head + 10 * middle + tail
+}
+
+fn edit(which: usize, order: &[usize]) -> void {
+    if (!is_permutation(order)) { return; }
+    let @a = [0, 10, 20, 30];
+    let @b = [0, 40, 50, 60];
+    let slices = [&mut a[1..], &mut b[1..]];
+    let view = move slices[which];
+    // The table chooses cells within the slice. Only which selects the owner.
+    if (which == 0) {
+        let x = unsafe { assume_target(a, &mut view[order[0]]) };
+        let y = unsafe { assume_target(a, assume_disjoint(x, &mut view[order[1]])) };
+        *x += *y;
+        if (*x != 10 * (order[0] + order[1] + 2) as i64) { abort(); }
+    } else {
+        let x = unsafe { assume_target(b, &mut view[order[0]]) };
+        let y = unsafe { assume_disjoint(x, assume_target(b, &mut view[order[2]])) };
+        *x += *y;
+        if (*x != 10 * (order[0] + order[2] + 8) as i64) { abort(); }
+    }
+}
+
+fn main() -> void {
+    let @seen: usize = 0;
+    for (i in 0..3) {
+        for (j in 0..3) {
+            for (k in 0..3) {
+                let p = [i, j, k];
+                let result = packed([1, 2, 3], &p[..]);
+                if (i == j || i == k || j == k) {
+                    if (result != -1) { abort(); }
+                } else {
+                    if (result != (i * 100 + j * 10 + k + 111) as i64) { abort(); }
+                    edit(0, &p[..]);
+                    edit(1, &p[..]);
+                    seen += 1;
+                }
+            }
+        }
+    }
+    if (seen != 6) { abort(); }
+}

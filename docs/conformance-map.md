@@ -191,6 +191,15 @@ The runtime checks exact layout, bounds, and membership.
 | `M154-21` | 12.1, 15.4 | `M154-21-P/N` | A stateful lookup classifier whose groups cannot use a stride still passes with an index table. | Matrix routing (M7) | Partial — runtime index-table fallback works; the exact stateful-classifier scenario is not separately asserted | `matrix_runtime::failed_stride_conversion_returns_original_view_and_retains_table`, `matrix_full_runtime::failed_layout_returns_an_index_table_view_that_element_mut_can_still_use` |
 | `M154-22` | 12.1, 15.4 | `M154-22-P/N` | The same body and contracts work without classifier recognition; no routing-specific intrinsic or trusted zip implementation exists. | Matrix integration (M7) | Partial — row_pipeline uses ordinary bodies and runtime intrinsics, but there is no separate negative proof that no recognition path exists | `cli_limits::row_pipeline_still_runs_to_completion_under_the_default_limit`, `row_matrix_analysis::transform_groups_with_generator_cells_and_zip_is_accepted` |
 
+## Local assumptions on array access
+
+| Rule ID | Syntax section | Semantic assertion | Status | Evidence |
+| --- | --- | --- | --- | --- |
+| `S3-ASSUME-01` | 3 | A local claim applies to one read, move, or borrow. The source operand is evaluated once. Incorrect operands and unrelated conflicts still fail. | Implemented | `assumption_lowering`, `assumption_analysis` |
+| `S3-ASSUME-02` | 3 | Only supported unresolved checks can produce a manual edit. The preview preserves other failures. | Implemented | `assumption_diagnostics`, `row_requirements` |
+| `S3-ASSUME-03` | 3 | Checked interpreters reject false claims with C018. Native builds preserve the original access. | Implemented | `assumption_runtime`, `native_assumptions` |
+| `S3-ASSUME-04` | 3 | Assuming initialization leaves older vacancies intact. A move creates a new vacancy. | Implemented | `assumption_analysis`, `analysis_element_holes` |
+
 ## Running the regression suites
 
 Run `cargo test --release --locked` for the default compiler. The

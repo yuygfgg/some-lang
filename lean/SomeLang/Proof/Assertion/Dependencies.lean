@@ -45,6 +45,11 @@ private def transfer (selected : Option Suffix.Site) (entry : Op × Nat) (out : 
   | .borrow _ a d =>
     let before := assign out d id
     {before with live := place a before.live}
+  | .assumedBorrow claims _ a d | .assumedRead claims _ a d =>
+    let before := assign out d id
+    let live := claims.foldl (fun xs claim => claim.anchors.foldl (fun ys i => ys.insert i) xs)
+      (place a before.live)
+    {before with live}
   | .proofAssert id a =>
     if selected.any (·.site == id) then {out with live := reads out.live a} else out
   | .storageLive slot | .storageDead slot => {out with live := out.live.erase slot}

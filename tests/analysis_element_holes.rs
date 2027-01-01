@@ -26,6 +26,77 @@ fn bounds_failure(name: &str, source: &str) {
 }
 
 #[test]
+fn an_evaluated_subscript_can_exclude_a_known_vacancy() {
+    for array in ["Array<i64>", "[i64; 3]"] {
+        for first in ["drop a[0];", "let old = move a[0];"] {
+            for access in [
+                "let value = a[j];",
+                "let value = move a[j];",
+                "let value = &a[j]; let read = *value;",
+                "let value = &mut a[j]; *value += 1;",
+                "drop a[j];",
+            ] {
+                let input = format!(
+                    "fn take(j: usize) -> void {{
+                        let @a: {array} = [2, 5, 7];
+                        {first}
+                        if (j == 0) {{ return; }}
+                        {access}
+                     }}
+                     fn main() -> void {{ take(0); take(1); take(2); }}"
+                );
+                accepts_and_runs("excluded_position.lang", &input);
+                rejects("wrong_guard.lang", &input.replace("j == 0", "j == 1"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_guard_for_one_vacancy_does_not_exclude_another() {
+    let source = "
+        fn take(j: usize) -> void {
+            let a = [2, 5, 7];
+            drop a[0];
+            drop a[1];
+            if (j == 0 || j == 1) { return; }
+            let y = a[j];
+            if (y != 7) { abort(); }
+        }
+        fn main() -> void { take(1); take(2); }";
+    accepts_and_runs("two_positions.lang", source);
+    rejects("one_guard.lang", &source.replace(" || j == 1", ""));
+    let changed = source.replace("let y = a[j];", "let @k = j; k = 0; let y = a[k];");
+    rejects("changed_index.lang", &changed);
+}
+
+#[test]
+fn a_prepared_vacancy_survives_a_join_with_an_intact_array() {
+    for take in ["let previous = move a[i];", "drop a[i];"] {
+        let source = format!(
+            "fn select(i: usize) -> void {{
+                let @a = [3, 5];
+                if (i == 0) {{ {take} }}
+                let value = a[i];
+             }}
+             fn main() -> void {{ select(0); select(1); }}"
+        );
+        for read in ["a[i]", "a[0]", "move a[i]", "&a[i]", "&mut a[i]", "&a[..]"] {
+            let input = source.replace("let value = a[i];", &format!("let value = {read};"));
+            let errors = rejects("conditional_vacancy.lang", &input);
+            assert!(
+                errors.iter().any(|d| d.code.code() == "C007"),
+                "{input}: {errors:?}"
+            );
+        }
+        let sibling = source.replace("let value = a[i];", "let value = a[1];");
+        accepts_and_runs("intact_sibling.lang", &sibling);
+        let repaired = source.replace(take, &format!("{take} a[0] = 7;"));
+        accepts_and_runs("filled_on_same_branch.lang", &repaired);
+    }
+}
+
+#[test]
 fn rebuilding_an_array_through_a_parameter_installs_each_new_member() {
     let source = "
         import /fmt/raw as out;

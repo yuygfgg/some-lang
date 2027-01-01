@@ -25,6 +25,9 @@ Copy the entire directory to keep the chapters and their relative links together
   initialization, and borrows across calls and control flow.
 - The [implementation notes](implementation-decisions.md) cover native
   targets, the runtime, and analysis algorithms.
+- [Local unsafe assumptions](unsafe-assumptions.md) shows how to justify
+  one array access and read a conditional suggestion. The [capability diagnostic
+  review](capability-diagnostic-review.md) lists the checks behind each code.
 - [Conformance map](conformance-map.md) connects language rules to tests
   and lists gaps in coverage.
 - [Generator regression tests](../tests/fixtures/generator_callables/README.md)

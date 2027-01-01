@@ -369,6 +369,8 @@ theorem preserve_footprint (kind roots) : Keeps c (footprint kind roots) := by p
 theorem preserve_checkAccess (i write auth) : Keeps c (checkAccess i write auth) := by protect_all
 theorem preserve_checkRelocation (roots auth) : Keeps c (checkRelocation roots auth) := by protect_all
 theorem preserve_validateReference (r) : Keeps c (validateReference r) := by protect_all
+theorem preserve_checkSelection (kind anchors src) :
+    Keeps c (checkSelection kind anchors src) := by protect_all
 theorem preserve_copyReference (r) : Keeps c (copyReference r) := by protect_all
 theorem preserve_endHolder (r) : Keeps c (endHolder r) := by protect_all
 theorem preserve_borrow (src mode) : Keeps c (borrow src mode) := by protect_all

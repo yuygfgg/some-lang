@@ -10,8 +10,8 @@ use crate::lean::abi::{self as lean, list, nat, Owned};
 use crate::lean::callable;
 use crate::lean::capture::{self, Captured};
 use crate::runtime::{
-    CellState, ExecutionLimit, ExecutionLimits, ExecutionOutcome, Machine, RuntimeProgram,
-    RuntimeValue,
+    CellState, ExecutionLimit, ExecutionLimits, ExecutionOutcome, Machine, ResourceErrorKind,
+    RuntimeProgram, RuntimeValue,
 };
 use crate::types::{RefMode, TypeKind, TypeSubstitution};
 use std::collections::BTreeMap;
@@ -399,19 +399,29 @@ fn run_checked(
         Some(inputs) => inputs,
         None => exclusive_inputs(&machine)?,
     };
+    let mut stop = || -> Result<_> {
+        let top = machine
+            .activations()
+            .last()
+            .ok_or("execution stopped outside a function")?;
+        Ok((
+            nat(ids.body(&machine, machine.activations().len() - 1)?),
+            nat(top.point.block.index()),
+            nat(top.point.operation as usize),
+        ))
+    };
     let final_state = match outcome {
         ExecutionOutcome::Returned { .. } => returned(&machine, &inputs, &mut ids)?,
         ExecutionOutcome::Aborted { reason, .. } => {
-            let top = machine
-                .activations()
-                .last()
-                .ok_or("abort outside a function")?;
-            lean::aborted(
-                nat(ids.body(&machine, machine.activations().len() - 1)?),
-                nat(top.point.block.index()),
-                nat(top.point.operation as usize),
-                reason.kind.into(),
-            )
+            let (body, block, op) = stop()?;
+            lean::aborted(body, block, op, reason.kind.into())
+        }
+        ExecutionOutcome::ResourceViolation { violation, .. } => {
+            let ResourceErrorKind::FalseAssumption { kind, .. } = violation.kind else {
+                return Err(format!("unexpected resource violation: {violation}"));
+            };
+            let (body, block, op) = stop()?;
+            lean::false_assumption(body, block, op, kind.into())
         }
         ExecutionOutcome::Incomplete {
             limit: ExecutionLimit::Instructions,

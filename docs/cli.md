@@ -179,6 +179,12 @@ The Rust interpreter checks the target program by default. With `run`,
 `--no-run-checks` skips those runtime ownership checks. Proof obligations,
 bounds checks, arithmetic checks, and instruction limits still apply.
 
+Both checked interpreters test [local assumptions on array access](unsafe-assumptions.md).
+The Rust interpreter skips these tests with `--no-run-checks`. Native
+builds keep the original access without a dynamic assumption check.
+The CLI can show a conditional replacement and an analysis preview for
+C001, C007, or C008. A preview cannot establish that the claim is true.
+
 ## Select proofs for an entry
 
 The executable entry controls proof checking for `check`, `run` and
@@ -461,9 +467,9 @@ for a single-worker example.
 | Code | Meaning |
 | --- | --- |
 | 0 | Success |
-| 1 | The compiler rejected the source. |
+| 1 | The compiler rejected the source or a checked interpreter detected a false assumption (C018). |
 | 2 | A command, I/O operation, resource limit, or unsupported feature prevented completion. |
-| 3 | The program called `abort()` or failed a runtime check. |
+| 3 | The program called `abort()` or failed a check that aborts execution, such as an index bounds check. |
 | 4 | Internal compiler error |
 
 An abort skips destructors and preserves output already written.

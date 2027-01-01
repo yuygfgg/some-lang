@@ -76,6 +76,30 @@ The server checks types in library modules without requiring `main`.
 Ownership analysis starts at `main` when the root defines it. Open the
 entry file to check ownership across the functions it calls.
 
+When the checker identifies a failed requirement, `Diagnostic.data.capabilityCheck`
+contains the `requirement` and the `outcome`. The outcome is `unproven`,
+`unresolved`, `violated`, or `unsupported`. A selection can include the
+locations of earlier borrow holders (`anchors`), possible owner declarations
+(`candidates`), or a previous index evaluation (`previous`). A rejected claim
+includes the name of the `assumption`. Clients can use these fields even
+when the diagnostic has no suggested edit.
+
+An ownership diagnostic can include a [local assumption on array access](../../docs/unsafe-assumptions.md)
+for manual review. The server includes the obligation and a preview in
+the message. `Diagnostic.data.unsafeSuggestion` carries the replacement,
+its location, and the previews. Each entry in `previews` contains
+`bindings` and `otherFailingOperations`. A separation preview contains
+all the named references. Each source preview contains one array owner.
+An initialization preview has an empty `bindings` list. The replacement
+preserves the original read, move, or borrow.
+If the same access also needs a separation check, the `additional` list
+contains the second `kind` and its `bindings`. The preview checks both
+claims together. A suggestion inside an existing claim replaces only
+the inner access.
+`requiresReview` is always `true`. A target
+template contains `<owner>`. The server never chooses an owner or applies
+the edit automatically.
+
 Hover on a function to see its [preconditions](../../docs/syntax.md#function-preconditions).
 The server resolves parameter names in each `requires` clause. Use the
 [compiler](../../docs/cli.md#proof-templates) to generate and verify Lean proofs.

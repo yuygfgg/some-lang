@@ -119,7 +119,8 @@ impl ProgramSolver<'_> {
                     FailureReason::new(
                         Code::MissingPermission,
                         "join requires an owned, unconsumed task or group",
-                    ),
+                    )
+                    .with_check(Requirement::Join, CheckOutcome::Unproven),
                 );
                 return Ok(());
             };

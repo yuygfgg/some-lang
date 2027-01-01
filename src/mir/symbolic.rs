@@ -38,7 +38,15 @@ pub(crate) struct Proofs {
     pub indices: BTreeMap<LocalId, u64>,
     /// Pairs of single-use evaluated indices into the same owned sequence.
     pub distinct_members: BTreeSet<(LocalId, LocalId)>,
+    /// A prepared element retains its absolute position across a join,
+    /// even when the temporary used to select it is no longer available.
+    pub excluded_positions: BTreeSet<(LocalId, u64)>,
     pub disjoint: BTreeSet<(RegionSite, ProgramPoint, PlaceId)>,
+    /// An unavoidable conflict, not merely one satisfying assignment.
+    pub overlapping: BTreeSet<(ProgramPoint, ProgramPoint, PlaceId)>,
+    /// A dominating move or drop selected this element and no write
+    /// could have restored it. Keep the operation and its evaluated index.
+    pub vacant_elements: BTreeMap<(ProgramPoint, PlaceId), (ProgramPoint, LocalId)>,
 }
 
 #[derive(Clone)]
@@ -47,6 +55,7 @@ struct State {
     values: BTreeMap<LocalId, Value>,
     outcomes: BTreeMap<BlockId, u8>,
     regions: BTreeMap<RegionSite, Region>,
+    unrepaired: BTreeSet<ProgramPoint>,
 }
 
 impl State {
@@ -61,6 +70,7 @@ impl State {
             values: BTreeMap::new(),
             outcomes: BTreeMap::new(),
             regions: BTreeMap::new(),
+            unrepaired: BTreeSet::new(),
         }
     }
 
@@ -86,6 +96,8 @@ impl State {
         // A snapshot must dominate the access in this acyclic region.
         self.regions
             .retain(|point, _| other.regions.contains_key(point));
+        self.unrepaired
+            .retain(|point| other.unrepaired.contains(point));
     }
 }
 
@@ -159,6 +171,7 @@ struct Proof<'a> {
     solver: &'a Solver,
     queries: Budget,
     branch_queries: Budget,
+    conflict_queries: Budget,
     purpose: Purpose<'a>,
     branches: BTreeMap<BlockId, Branch>,
     result: Proofs,
@@ -217,6 +230,9 @@ impl Proof<'_> {
                     ..
                 } => {
                     let place = &self.body.places[destination];
+                    if !place.is_direct() {
+                        state.unrepaired.clear();
+                    }
                     if place.is_direct() {
                         // A cyclic split can have several live instances with
                         // different boundaries. Do not reuse one snapshot.
@@ -414,6 +430,7 @@ impl<'a> Proof<'a> {
             solver: session.scope()?,
             queries: Budget(128),
             branch_queries: Budget(128),
+            conflict_queries: Budget(32),
             purpose,
             branches: BTreeMap::new(),
             result: Proofs::default(),

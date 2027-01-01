@@ -271,3 +271,43 @@ fn collection_edits_preserve_empty_box_handles() {
     "#;
     assert_eq!(run_checked("array_empty_boxes.lang", source), b"3957");
 }
+
+#[test]
+fn removing_an_empty_box_transfers_the_handle_and_preserves_the_successor() {
+    for take in ["drop *a[0];", "let old = move *a[0];"] {
+        let source = format!(
+            "fn main() -> void {{
+                let @a = [boxed(3), boxed(7)];
+                {take}
+                let @empty = remove(&mut a, 0);
+                *empty = 11;
+                if (*empty != 11 || *a[0] != 7) {{ abort(); }}
+             }}"
+        );
+        program::run("retained_handle.lang", &source);
+        let missing = source.replace("*empty = 11;", "");
+        program::capability_rejection("missing_payload.lang", &missing);
+        let missing = source.replace(take, "let old = move a[0];");
+        program::capability_rejection("missing_handle.lang", &missing);
+    }
+}
+
+#[test]
+fn a_conditional_payload_vacancy_blocks_both_direct_and_indexed_reads() {
+    for take in ["drop *a[0];", "let old = move *a[0];"] {
+        let source = format!(
+            "fn read(take: bool, i: usize) -> i64 {{
+                let @a = [boxed(3), boxed(7)];
+                if (take) {{ {take} }}
+                *a[i]
+             }}
+             fn main() -> void {{ let value = read(true, 0); }}"
+        );
+        program::capability_rejection("possible_payload.lang", &source);
+        program::capability_rejection(
+            "possible_payload_zero.lang",
+            &source.replace("*a[i]", "*a[0]"),
+        );
+        program::run("intact_payload.lang", &source.replace("*a[i]", "*a[1]"));
+    }
+}

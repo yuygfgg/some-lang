@@ -111,6 +111,73 @@ fn split_then_recombine_recovers_the_full_slice_contents() {
 }
 
 #[test]
+fn recombine_after_collecting_split_prefixes_in_an_array() {
+    let source = r#"
+        import /unwrap;
+        fn round_trip<T>(xs: &mut [T]) -> &mut [T] {
+            let (@prefix, @rest) = split_at(move xs, 0);
+            let @parts = array::<&mut [T]>();
+            while (len(&*rest) > 0) {
+                let (head, tail) = split_at(move rest, 1);
+                push(&mut parts, move head);
+                rest = move tail;
+            }
+            drop rest;
+            for (part in move parts) {
+                prefix = recombine_slices(move prefix, move part).unwrap();
+            }
+            move prefix
+        }
+        fn main() -> void {
+            let @xs = [10, 20, 30];
+            for (n in 0..4) {
+                let full = round_trip(&mut xs[..n]);
+                if (len(&*full) != n) { abort(); }
+                for (x in &mut full[..]) { *x += 1; }
+            }
+            if (xs[0] != 13 || xs[1] != 22 || xs[2] != 31) { abort(); }
+        }
+    "#;
+    let (outcome, _) = run_checked("slice_collect_recombine.lang", source);
+    assert_eq!(returned_output(&outcome), b"");
+    program::capability_rejection(
+        "slice_collect_live_source.lang",
+        &source.replace("if (len(&*full)", "xs[0] = 0; if (len(&*full)"),
+    );
+}
+
+#[test]
+fn a_gap_between_collected_prefixes_returns_both_views_in_order() {
+    let source = r#"
+        fn main() -> void {
+            let @xs = [10, 20, 30];
+            let (@prefix, @rest) = split_at(&mut xs[..], 0);
+            let @parts = array::<&mut [i64]>();
+            for (i in 0..3) {
+                let (head, tail) = split_at(move rest, 1);
+                if (i != 1) { push(&mut parts, move head); }
+                rest = move tail;
+            }
+            drop rest;
+            for (part in move parts) {
+                match (recombine_slices(move prefix, move part)) {
+                    Result::Ok(all) => { prefix = move all; },
+                    Result::Err((left, right)) => {
+                        right[0] += left[0];
+                        prefix = move left;
+                    },
+                }
+            }
+            if (len(&*prefix) != 1) { abort(); }
+            prefix[0] += 1;
+            if (xs[0] != 11 || xs[1] != 20 || xs[2] != 40) { abort(); }
+        }
+    "#;
+    let (outcome, _) = run_checked("slice_collect_gap.lang", source);
+    assert_eq!(returned_output(&outcome), b"");
+}
+
+#[test]
 fn temporary_reborrow_for_len_ends_before_recombining_halves() {
     let source = r#"
         import /fmt/raw as out;

@@ -139,9 +139,19 @@ Take the reading 5 as an example. It was originally at row 2, column 0, and afte
 
 A layout transformation must preserve the view's existing row set and order. For example, if `even` could repoint its second row to original matrix row 1, it would share write permission for that row with `odd`, breaking the invariant established during grouping.
 
+If you store a custom layout in an array, [Chapter 3A](03a-selections.md)
+shows how to justify two separate cell accesses. Recombination also
+requires the groups to cover every row of the matrix exactly once.
+
 `try_row_layout` checks whether the rows described by a positive-stride layout match the original view row by row. Even though 0 and 1 are both valid row numbers, they cannot replace the original 0 and 2. On failure, the function returns the original view and a `LayoutError`, so `compact` can still return the original view and continue.
 
 When `take_row` returns `None`, all rows have been assigned. When recombining the two groups, the checker must confirm that they come from the same matrix and cover exactly all rows of the original matrix. Discarding a group that still has remaining rows, or attempting to combine groups from different matrices, may cause the checker to report `C013`. Borrows of cells must also end before recombination. In this example, the generator's borrow of the view ends before `adjust` returns.
+
+Suppose a split leaves a third view named `tail`. Check
+`row_count(&tail) == 0` before you drop it. On that branch, the checker
+knows that dropping `tail` loses no rows. A view with zero columns can
+still contain rows. An earlier count can also become stale after
+`append_rows`.
 
 ### Pairing Cells Across the Two Views
 

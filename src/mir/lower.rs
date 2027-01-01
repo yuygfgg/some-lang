@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::diagnostic::{Diagnostic, DiagnosticCode, InternalCode, ResourceLimitCode, TypeCode};
+use crate::frontend::assumption::AssumptionAccess;
 use crate::frontend::ast::{self, PatternKind, StmtKind};
 use crate::frontend::resolve::{
     let_mutability, BindingId, BindingKind, BindingMutability as ResolveMutability,
@@ -29,7 +30,7 @@ use crate::mir::draft::{
     UnresolvedOp,
 };
 use crate::mir::patterns::{is_irrefutable, DeferredMatch, PatternMode};
-use crate::mir::{ConstantPool, Operand, Place, Projection};
+use crate::mir::{Assumption, AssumptionKind, ConstantPool, Operand, Place, Projection};
 use crate::support::Arena;
 use crate::types::definitions::{
     resolve_ast_type, BuiltinType, DeclaredSignature, Definitions, ValueDef, ValueKind,
@@ -493,40 +494,24 @@ impl DraftBuilder {
         }
     }
 
-    fn emit_concrete(&mut self, span: Span, kind: OperationKind) -> ProgramPoint {
-        let block = match self.current {
-            Some(block) => block,
-            None => self.new_block(span),
+    fn emit(&mut self, operation: DraftOperation) -> ProgramPoint {
+        let block = self
+            .current
+            .unwrap_or_else(|| self.new_block(operation.source.primary));
+        let Some(data) = self.blocks.get_mut(block) else {
+            return ProgramPoint::new(block, 0);
         };
-        let operation = self
-            .blocks
-            .get(block)
-            .map_or(0, |block| block.operations.len());
-        let operation = u32::try_from(operation).unwrap_or(u32::MAX);
-        if let Some(block) = self.blocks.get_mut(block) {
-            block
-                .operations
-                .push(DraftOperation::concrete(SourceRef::new(span), kind));
-        }
-        ProgramPoint::new(block, operation)
+        let index = u32::try_from(data.operations.len()).unwrap_or(u32::MAX);
+        data.operations.push(operation);
+        ProgramPoint::new(block, index)
+    }
+
+    fn emit_concrete(&mut self, span: Span, kind: OperationKind) -> ProgramPoint {
+        self.emit(DraftOperation::concrete(SourceRef::new(span), kind))
     }
 
     fn emit_unresolved(&mut self, span: Span, request: UnresolvedOp) -> ProgramPoint {
-        let block = match self.current {
-            Some(block) => block,
-            None => self.new_block(span),
-        };
-        let operation = self
-            .blocks
-            .get(block)
-            .map_or(0, |block| block.operations.len());
-        let operation = u32::try_from(operation).unwrap_or(u32::MAX);
-        if let Some(block) = self.blocks.get_mut(block) {
-            block
-                .operations
-                .push(DraftOperation::unresolved(SourceRef::new(span), request));
-        }
-        ProgramPoint::new(block, operation)
+        self.emit(DraftOperation::unresolved(SourceRef::new(span), request))
     }
 
     fn terminate(&mut self, span: Span, kind: TerminatorKind) {
@@ -683,6 +668,8 @@ pub(crate) struct LoweringContext<'a, 'd> {
     pub(crate) scopes: Vec<ScopeFrame>,
     pub(crate) loops: Vec<LoopTarget>,
     pub(crate) initialized: BTreeSet<LocalId>,
+    /// Only an explicit unsafe block in this body can carry a claim.
+    assumptions_allowed: bool,
     /// Locals whose aggregate storage was only partially destroyed by an
     /// explicit projected drop. Their return cleanup needs region-wide loan
     /// handling instead of independent per-local drops.
@@ -890,6 +877,7 @@ fn lower_body(
         scopes,
         loops: Vec::new(),
         initialized: parameter_locals.into_iter().collect(),
+        assumptions_allowed: false,
         partially_dropped: BTreeSet::new(),
         return_local,
         return_ty: return_ty.clone(),
@@ -1206,6 +1194,7 @@ fn lower_closure_body<'d>(
         scopes,
         loops: Vec::new(),
         initialized,
+        assumptions_allowed: false,
         partially_dropped: BTreeSet::new(),
         return_local,
         return_ty: return_ty.clone(),
@@ -2390,18 +2379,29 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     }
 
     fn read_place(&mut self, place: PlaceRef, span: Span, mode: ReadMode) -> Value {
+        self.read_with_claims(place, span, mode, Box::default())
+    }
+
+    fn read_with_claims(
+        &mut self,
+        place: PlaceRef,
+        span: Span,
+        mode: ReadMode,
+        claims: Box<[Assumption]>,
+    ) -> Value {
         if self.reject_slice_value(&place, span) {
             return self.poisoned(span);
         }
         let (local, destination) = self.new_temp(place.ty.clone(), span);
-        let point = self.builder.emit_unresolved(
-            span,
+        let operation = DraftOperation::unresolved(
+            SourceRef::new(span),
             UnresolvedOp::ReadPlace {
                 place: place.place,
                 destination,
                 result_ty: place.ty.clone(),
             },
         );
+        let point = self.builder.emit(operation.with_assumptions(claims));
         let key = self.fresh_request_key();
         self.inference
             .request_read_place(key, place.ty.clone(), place.ty.clone(), mode, span);
@@ -2454,19 +2454,30 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     }
 
     fn borrow_place(&mut self, place: PlaceRef, mode: RefMode, span: Span) -> Value {
+        self.borrow_with_claims(place, mode, span, Box::default())
+    }
+
+    fn borrow_with_claims(
+        &mut self,
+        place: PlaceRef,
+        mode: RefMode,
+        span: Span,
+        claims: Box<[Assumption]>,
+    ) -> Value {
         let ty = TypeTerm::Reference {
             mode,
             target: Box::new(place.ty.clone()),
         };
         let (local, destination) = self.new_temp(ty.clone(), span);
-        self.builder.emit_concrete(
-            span,
+        let operation = DraftOperation::concrete(
+            SourceRef::new(span),
             OperationKind::Borrow {
                 source: place.place,
                 mode,
                 destination,
             },
         );
+        self.builder.emit(operation.with_assumptions(claims));
         self.finish_borrowed_place(&place, span);
         Value {
             operand: Operand::Local(local),
@@ -2942,26 +2953,12 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         let inner = strip_parens(expression);
         match &inner.kind {
             ast::ExprKind::Path(path) => self.lower_path_mode(path, expected, ReadMode::Copy),
-            ast::ExprKind::Field(_) | ast::ExprKind::Index(_) => match self.lower_place(inner) {
-                Some(place) => {
-                    let value = self.read_place(place.clone(), inner.span, ReadMode::Copy);
-                    self.drop_temporary_place_base(&place, inner.span);
-                    value
-                }
-                None if self.builder.terminated => self.stop_with_never(inner.span),
-                None => self.dummy(inner.span),
-            },
-            ast::ExprKind::Unary(unary) if matches!(unary.op, ast::UnaryOp::Deref) => {
-                match self.lower_place(inner) {
-                    Some(place) => {
-                        let value = self.read_place(place.clone(), inner.span, ReadMode::Copy);
-                        self.drop_temporary_place_base(&place, inner.span);
-                        value
-                    }
-                    None if self.builder.terminated => self.stop_with_never(inner.span),
-                    None => self.dummy(inner.span),
-                }
-            }
+            ast::ExprKind::Field(_)
+            | ast::ExprKind::Index(_)
+            | ast::ExprKind::Unary(ast::UnaryExpr {
+                op: ast::UnaryOp::Deref,
+                ..
+            }) => self.lower_copy(inner, Box::default()),
             _ => self.lower_expr(expression, expected),
         }
     }
@@ -2984,8 +2981,15 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             ast::ExprKind::Tuple(elements) => self.lower_tuple(elements, expression.span, expected),
             ast::ExprKind::Array(elements) => self.lower_array(elements, expression.span, expected),
             ast::ExprKind::Record(record) => self.lower_record(record, expected),
-            ast::ExprKind::Block(block) | ast::ExprKind::UnsafeBlock(block) => {
-                self.lower_block_value(block, expected)
+            ast::ExprKind::Block(block) => self.lower_block_value(block, expected),
+            ast::ExprKind::UnsafeBlock(block) => {
+                let previous = std::mem::replace(&mut self.assumptions_allowed, true);
+                let value = match self.single_assumption(block) {
+                    Some((kind, call)) => self.lower_assumption(kind, call, expected),
+                    None => self.lower_block_value(block, expected),
+                };
+                self.assumptions_allowed = previous;
+                value
             }
             ast::ExprKind::If(if_expr) => self.lower_if(if_expr, expected),
             ast::ExprKind::Proof(kind, condition) => {
@@ -3006,24 +3010,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             ast::ExprKind::Unary(unary) => self.lower_unary(unary, expected),
             ast::ExprKind::Binary(binary) => self.lower_binary(binary, expected),
             ast::ExprKind::Call(call) => self.lower_call(call, expected),
-            ast::ExprKind::Field(_) => match self.lower_place(expression) {
-                Some(place) => {
-                    let value = self.read_place(place.clone(), expression.span, ReadMode::Copy);
-                    self.drop_temporary_place_base(&place, expression.span);
-                    value
-                }
-                None if self.builder.terminated => self.stop_with_never(expression.span),
-                None => self.dummy(expression.span),
-            },
-            ast::ExprKind::Index(_) => match self.lower_place(expression) {
-                Some(place) => {
-                    let value = self.read_place(place.clone(), expression.span, ReadMode::Copy);
-                    self.drop_temporary_place_base(&place, expression.span);
-                    value
-                }
-                None if self.builder.terminated => self.stop_with_never(expression.span),
-                None => self.dummy(expression.span),
-            },
+            ast::ExprKind::Field(_) | ast::ExprKind::Index(_) => {
+                self.lower_copy(expression, Box::default())
+            }
             ast::ExprKind::Slice(_) => {
                 self.diagnostics.push(
                     Diagnostic::new(
@@ -5012,7 +5001,79 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         }
     }
 
+    /// A single annotated access must lower to the same operations as
+    /// the original access. A block result temporary would add a holder
+    /// and a cleanup edge that the diagnostic preview never checked.
+    fn single_assumption<'b>(
+        &self,
+        block: &'b ast::Block,
+    ) -> Option<(AssumptionKind, &'b ast::CallExpr)> {
+        let [statement] = block.stmts.as_slice() else {
+            return None;
+        };
+        let StmtKind::Expr {
+            expr,
+            semicolon: false,
+        } = &statement.kind
+        else {
+            return None;
+        };
+        let ast::ExprKind::Call(call) = &strip_parens(expr).kind else {
+            return None;
+        };
+        Some((self.scope.assumption_kind(call)?, call))
+    }
+
+    fn lower_assumption(
+        &mut self,
+        kind: AssumptionKind,
+        call: &ast::CallExpr,
+        expected: TypeTerm,
+    ) -> Value {
+        if !self.assumptions_allowed {
+            self.diagnostics.push(kind.needs_unsafe(call.span));
+            return self.poisoned(call.span);
+        }
+        let input = match kind.operands(call, |inner| self.scope.assumption_kind(inner)) {
+            Ok(input) => input,
+            Err(error) => {
+                self.diagnostics.push(error);
+                return self.poisoned(call.span);
+            }
+        };
+        let mut claims = Vec::with_capacity(input.claims.len());
+        for claim in input.claims {
+            let mut anchors = Vec::with_capacity(claim.bindings.len());
+            for binding in claim.bindings {
+                let Some(&anchor) = self
+                    .scope
+                    .assumption_anchor(&binding.name)
+                    .and_then(|id| self.bindings.get(&id))
+                else {
+                    self.diagnostics
+                        .push(claim.kind.needs_binding(binding.name_span));
+                    return self.poisoned(call.span);
+                };
+                anchors.push(anchor);
+            }
+            claims.push(Assumption {
+                kind: claim.kind,
+                anchors: anchors.into_boxed_slice(),
+                span: claim.span,
+            });
+        }
+        let claims = claims.into_boxed_slice();
+        match input.access {
+            AssumptionAccess::Borrow(unary) => self.lower_borrow(unary, expected, claims),
+            AssumptionAccess::Move(unary) => self.lower_move(unary, claims),
+            AssumptionAccess::Copy(expr) => self.lower_copy(expr, claims),
+        }
+    }
+
     fn lower_call(&mut self, call: &ast::CallExpr, expected: TypeTerm) -> Value {
+        if let Some(kind) = self.scope.assumption_kind(call) {
+            return self.lower_assumption(kind, call, expected);
+        }
         let arrays: Vec<_> = call
             .args
             .iter()
@@ -6454,80 +6515,104 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         Some(AggregateKind::Tuple(ids))
     }
 
+    fn lower_borrow(
+        &mut self,
+        unary: &ast::UnaryExpr,
+        expected: TypeTerm,
+        claims: Box<[Assumption]>,
+    ) -> Value {
+        let span = Span::new(unary.op_span.file, unary.op_span.start, unary.expr.span.end);
+        if let (ast::UnaryOp::Ref, ast::ExprKind::Array(elements)) =
+            (unary.op, &strip_parens(&unary.expr).kind)
+        {
+            return self.lower_borrowed_array(elements, unary.expr.span, expected);
+        }
+        let Some(place) = self.lower_place(&unary.expr) else {
+            if self.builder.terminated {
+                return self.stop_with_never(unary.op_span);
+            }
+            return self.dummy(unary.op_span);
+        };
+        let mode = if unary.op != ast::UnaryOp::Ref {
+            RefMode::Exclusive
+        } else {
+            RefMode::Shared
+        };
+        if unary.op == ast::UnaryOp::RefMut
+            && !self.check_mutation_allowed(&place, unary.op_span, "borrow exclusively")
+        {
+            return self.dummy(unary.op_span);
+        }
+        if unary.op == ast::UnaryOp::ReborrowView {
+            if let Some((base, _, _)) = self.place_root_info(place.place) {
+                let declaration = &mut self.builder.locals[base];
+                if declaration.binding_mutability == BindingMutability::Immutable {
+                    declaration.binding_mutability = BindingMutability::Reborrowable;
+                }
+            }
+        }
+        let value = self.borrow_with_claims(place, mode, span, claims);
+        self.inference.equalize(
+            value.ty.clone(),
+            expected,
+            unary.op_span,
+            ExpectedSource::Operator,
+        );
+        value
+    }
+
+    fn lower_copy(&mut self, expr: &ast::Expr, claims: Box<[Assumption]>) -> Value {
+        match self.lower_place(expr) {
+            Some(place) => {
+                let value = self.read_with_claims(place.clone(), expr.span, ReadMode::Copy, claims);
+                self.drop_temporary_place_base(&place, expr.span);
+                value
+            }
+            None if self.builder.terminated => self.stop_with_never(expr.span),
+            None => self.dummy(expr.span),
+        }
+    }
+
+    fn lower_move(&mut self, unary: &ast::UnaryExpr, claims: Box<[Assumption]>) -> Value {
+        let span = Span::new(unary.op_span.file, unary.op_span.start, unary.expr.span.end);
+        let Some(place) = self.lower_place(&unary.expr) else {
+            if self.builder.terminated {
+                return self.stop_with_never(unary.op_span);
+            }
+            return self.dummy(unary.op_span);
+        };
+        if self.reject_slice_value(&place, unary.op_span) {
+            return self.poisoned(unary.op_span);
+        }
+        let (local, destination) = self.new_temp(place.ty.clone(), span);
+        // A moved field can carry an allocation borrowed by a sibling
+        // local. Resolve the cleanup order from the live loan targets.
+        if let Some(source) = self.builder.place(place.place) {
+            if !source.is_direct() || self.pending_field_projections.contains_key(&place.place) {
+                self.partially_dropped.insert(source.base);
+            }
+        }
+        let operation = DraftOperation::concrete(
+            SourceRef::new(span),
+            OperationKind::Move {
+                source: place.place,
+                destination,
+            },
+        );
+        self.builder.emit(operation.with_assumptions(claims));
+        self.drop_temporary_place_base(&place, unary.op_span);
+        Value {
+            operand: Operand::Local(local),
+            ty: place.ty,
+        }
+    }
+
     fn lower_unary(&mut self, unary: &ast::UnaryExpr, expected: TypeTerm) -> Value {
         let span = Span::new(unary.op_span.file, unary.op_span.start, unary.expr.span.end);
         match unary.op {
-            ast::UnaryOp::Move => {
-                let Some(place) = self.lower_place(&unary.expr) else {
-                    if self.builder.terminated {
-                        return self.stop_with_never(unary.op_span);
-                    }
-                    return self.dummy(unary.op_span);
-                };
-                if self.reject_slice_value(&place, unary.op_span) {
-                    return self.poisoned(unary.op_span);
-                }
-                let (local, destination) = self.new_temp(place.ty.clone(), span);
-                // A moved field can carry an allocation borrowed by a sibling
-                // local. Resolve the cleanup order from the live loan targets.
-                if let Some(source) = self.builder.place(place.place) {
-                    if !source.is_direct()
-                        || self.pending_field_projections.contains_key(&place.place)
-                    {
-                        self.partially_dropped.insert(source.base);
-                    }
-                }
-                self.builder.emit_concrete(
-                    span,
-                    OperationKind::Move {
-                        source: place.place,
-                        destination,
-                    },
-                );
-                self.drop_temporary_place_base(&place, unary.op_span);
-                Value {
-                    operand: Operand::Local(local),
-                    ty: place.ty,
-                }
-            }
+            ast::UnaryOp::Move => self.lower_move(unary, Box::default()),
             ast::UnaryOp::Ref | ast::UnaryOp::RefMut | ast::UnaryOp::ReborrowView => {
-                if let (ast::UnaryOp::Ref, ast::ExprKind::Array(elements)) =
-                    (unary.op, &strip_parens(&unary.expr).kind)
-                {
-                    return self.lower_borrowed_array(elements, unary.expr.span, expected);
-                }
-                let Some(place) = self.lower_place(&unary.expr) else {
-                    if self.builder.terminated {
-                        return self.stop_with_never(unary.op_span);
-                    }
-                    return self.dummy(unary.op_span);
-                };
-                let mode = if unary.op != ast::UnaryOp::Ref {
-                    RefMode::Exclusive
-                } else {
-                    RefMode::Shared
-                };
-                if unary.op == ast::UnaryOp::RefMut
-                    && !self.check_mutation_allowed(&place, unary.op_span, "borrow exclusively")
-                {
-                    return self.dummy(unary.op_span);
-                }
-                if unary.op == ast::UnaryOp::ReborrowView {
-                    if let Some((base, _, _)) = self.place_root_info(place.place) {
-                        let declaration = &mut self.builder.locals[base];
-                        if declaration.binding_mutability == BindingMutability::Immutable {
-                            declaration.binding_mutability = BindingMutability::Reborrowable;
-                        }
-                    }
-                }
-                let value = self.borrow_place(place, mode, span);
-                self.inference.equalize(
-                    value.ty.clone(),
-                    expected,
-                    unary.op_span,
-                    ExpectedSource::Operator,
-                );
-                value
+                self.lower_borrow(unary, expected, Box::default())
             }
             ast::UnaryOp::Deref => match self.lower_place(&ast::Expr {
                 kind: ast::ExprKind::Unary(unary.clone()),

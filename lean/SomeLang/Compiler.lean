@@ -29,6 +29,8 @@ deriving instance ToExpr for LocalRole
 deriving instance ToExpr for Local
 deriving instance ToExpr for Operand
 deriving instance ToExpr for CleanupReason
+deriving instance ToExpr for AssumptionKind
+deriving instance ToExpr for Assumption
 deriving instance ToExpr for Op
 deriving instance ToExpr for Location
 deriving instance ToExpr for BodyInfo

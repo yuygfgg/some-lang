@@ -365,6 +365,36 @@ The checker requires evidence for each holder before using disjointness.
 The [Rust interpreter](../src/runtime/machine/sequences.rs) tracks the
 selected cell identities for each grant. It leaves their values in place.
 
+A loop can store several results of one split site in an array. When
+the loop [recombines the slices](../tests/slice_recombine.rs), the growing
+prefix and the next item can share a static loan role. The checker requires
+two distinct, owned exclusive descriptors. The runtime checks the concrete
+loans and ranges before it joins them. A failed join returns both inputs
+in argument order.
+
+A matrix cell and its row view share an analysis slot. Replacing the cell
+keeps the row membership and source loan in that slot, including when a
+[record field holds the view](../tests/row_matrix_analysis.rs). The matrix
+retains the lenders of references written into the cell.
+
+The checker counts rows independently of the number of columns. A
+[split or append](../tests/row_requirements.rs) records whether each group
+can have zero, one, or more rows. An unknown count includes all three
+possibilities. A branch that directly compares `row_count(&rows)` with
+zero can establish emptiness on one edge. An empty group carries no
+missing rows when it ends. Discarding a possibly nonempty group still
+prevents recombination.
+
+The [array access checks](unsafe-assumptions.md) keep the selected
+element separate from the state of the complete array. A move records
+the possible vacancy even when the checker knows the element slot.
+After a join, the element can be vacant on only one incoming path.
+A write through an unknown index can remove certainty about the
+vacancy. Only a matching repair can remove the possible vacancy.
+The symbolic pass compares the evaluated index with both earlier
+index temporaries and known positions. A guard that excludes index
+zero can therefore justify reading another element after `move a[0]`.
+
 The [interprocedural solver](../src/analysis/solver.rs) visits newly created
 callees first and orders blocks by reverse postorder within each context.
 This lets incoming branches contribute to a join before the solver analyzes
@@ -661,7 +691,7 @@ indices differ without determining their values.
 | Byte slice append | The internal `__append_bytes` operation borrows the destination array exclusively and the source slice for reading. It computes the capacity of repeated pushes before it moves any storage. The native backend copies the slice in one block. Rust and Lean preserve the same element order and capacity. | Implemented. See [`bytes::append`](../std/bytes/README.md#append) and [the capacity contract](../lean/Examples/Contracts/Bytes/Append.lean). |
 | Index places | `Projection::Index(local)` stores an index evaluated once before the access. The base is dereferenced when it is a reference. Indexing works on owned array handles, inline arrays, and slice-view references. A negative index or index at/above the length aborts as a bounds failure; the analysis marks every index/subslice place as possibly aborting and does not prove static bounds. | Implemented; `arrays_lowering`, `array_analysis`, `array_runtime` |
 | Slice places and bounds | `Projection::Subslice { start, end }` stores optional evaluated bound locals. An omitted start means zero and an omitted end means the sequence length. A negative signed bound, a value that does not fit `usize`, `end > len`, or `start > end` aborts as a bounds failure. A slice reference carries its explicit element-cell range, length, and element type; an empty slice uses a stable handle cell. `split_at`/`recombine_slices` use the same explicit element-range view metadata, and `single_bytes` reuses the fixed split roles on each loop iteration. | Implemented for bounded subslice places, split/recombine, and the `single_bytes` loop |
-| Slice recombination model | Every slice view carries a coarse source-slot identity: the complete source element-cell sequence plus the view's offset. `split_at` copies that identity to both halves. `recombine_slices` accepts adjacent same-source ranges whose concatenation equals the returned source range, rejects live child loans, and creates one merged exclusive loan over the union. The concrete interpreter never moves elements. The static transfer is coarser: it requires Full/Owns/exclusive access, compatible SameSource/Separate facts, disjoint held loans, and no live child loan; exact adjacency/coverage remains a runtime obligation. | Implemented; `slice_recombine` |
+| Slice recombination model | Each view records its source slot, element cells and offset. `split_at` preserves the source identity on both halves. The checker requires two distinct, movable exclusive descriptors and retains the dependencies of both inputs. The runtime checks source identity, adjacency, concrete loan identity and live child loans. A successful join creates one exclusive loan over the union and leaves the elements in place. | Implemented; `slice_recombine` |
 | Range `for` codegen | `for (pattern in start..end)` is half-open with step one. Both bounds are evaluated once in written order, must resolve to the same integer type, and the item pattern must be irrefutable. Lowering uses an internal index local, tests `index < end` before the body and before each increment, branches body/exit, and adds a finalized integer constant `1` in the increment block. Because the test precedes the increment, the last increment reaches `end` but does not pass it. `break` targets the exit cleanup; `continue` targets the increment. Empty and reversed ranges execute no iterations. Non-iterable sources remain a structured rejection. | Implemented; `for_range_lowering` |
 | Collection `for` lowering | A `for` over a shared/exclusive slice reference, a `&Array`, or an owned/inline array evaluates its source once and obtains its length through the `len` intrinsic. Lowering uses one index local tested against the cached length, indexes the source place, and makes the item a shared/exclusive element reference for borrowed sources or a move of the indexed element for owned sources. The loop body is a scope, so each item loan ends before the next iteration; `break` targets exit cleanup and `continue` targets the increment. The item pattern must be irrefutable. | Implemented for the documented sources; `iteration_lowering`, `owned_iteration_analysis` |
 | Element precision and dynamic indices | A provably constant index over an array with a statically known length resolves to one prepared element child slot, so distinct child moves and repeated same-child moves are precise. A dynamic index remains one family member keyed by the index local; a second ordinary dynamic move is rejected statically unless the analysis can prove the keys distinct. The synthetic loop cursor advances through one fixed role without allocating per-iteration identities. | Implemented; `element_precision`, `dynamic_index_analysis`, `owned_iteration_analysis` |

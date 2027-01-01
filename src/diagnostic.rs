@@ -7,6 +7,7 @@
 use std::fmt;
 
 use crate::ids::Span;
+use crate::mir::AssumptionKind;
 use crate::source::{LineColumn, SourceFile, SourceMap};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -112,6 +113,7 @@ pub enum CapabilityCode {
     InvalidClaim,
     ThreadSafety,
     DestructorRestriction,
+    FalseAssumption,
 }
 
 impl CapabilityCode {
@@ -134,7 +136,157 @@ impl CapabilityCode {
             CapabilityCode::InvalidClaim => "C015",
             CapabilityCode::ThreadSafety => "C016",
             CapabilityCode::DestructorRestriction => "C017",
+            CapabilityCode::FalseAssumption => "C018",
         }
+    }
+}
+
+/// The specific question that failed at a capability check. The solver uses
+/// local IDs. A published diagnostic uses the declaration spans instead.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Requirement<T> {
+    /// The new selection must be separate from each earlier borrow.
+    Disjoint {
+        anchors: Vec<T>,
+    },
+    /// Exactly one candidate must back the selected access.
+    Target {
+        candidates: Vec<T>,
+    },
+    /// The selected element must contain a value at this access. An earlier
+    /// index can identify a possible vacancy when the move occurred locally.
+    ElementInitialized {
+        previous: Option<Span>,
+    },
+    Assumption {
+        kind: AssumptionKind,
+    },
+    NoConflictingLoan,
+    LiveDescriptor,
+    ReadPermission,
+    WritePermission,
+    Initialized,
+    Ownership,
+    Copyable,
+    AddressStable,
+    CallSignature,
+    VacancyContract,
+    Restoration,
+    Capture,
+    Generator,
+    SameSource,
+    SeparateGroups,
+    RowsRetained,
+    Coverage,
+    Join,
+    Publication,
+    ThreadSafety,
+    Destructor,
+    Transfer,
+}
+
+/// A failed proof and an observed violation require different remedies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CheckOutcome {
+    Violated,
+    Unproven,
+    Unresolved,
+    Unsupported,
+}
+
+/// Evidence for explaining one check. This is never an input to analysis.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CheckEvidence<T> {
+    pub requirement: Requirement<T>,
+    pub outcome: CheckOutcome,
+}
+
+impl<T> CheckEvidence<T> {
+    pub fn new(requirement: Requirement<T>, outcome: CheckOutcome) -> Self {
+        Self {
+            requirement,
+            outcome,
+        }
+    }
+}
+
+/// A named operand of an assumption in the original source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssumptionBinding {
+    pub declaration: Span,
+    pub name: String,
+}
+
+/// An additional claim required at the same access in every preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssumptionClause {
+    pub kind: AssumptionKind,
+    pub bindings: Vec<AssumptionBinding>,
+}
+
+/// Effect of replaying one complete claim. Separation checks all bindings
+/// together. A target names one owner. An element check needs no binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssumptionPreview {
+    pub bindings: Vec<AssumptionBinding>,
+    pub other_failing_operations: usize,
+}
+
+impl AssumptionPreview {
+    pub(crate) fn binding_names(&self) -> String {
+        self.bindings
+            .iter()
+            .map(|b| b.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// A manual edit for an explicit access. For a target choice, `replacement`
+/// contains an owner placeholder and `previews` lists all eligible bindings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsafeSuggestion {
+    pub kind: AssumptionKind,
+    pub additional: Vec<AssumptionClause>,
+    pub span: Span,
+    pub replacement: String,
+    pub obligation: String,
+    pub previews: Vec<AssumptionPreview>,
+}
+
+impl UnsafeSuggestion {
+    fn preview_summary(&self) -> String {
+        let result = match self.previews.as_slice() {
+            [one] => match one.other_failing_operations {
+                0 => "No other failing operations.".to_owned(),
+                1 => "1 other operation still fails.".to_owned(),
+                n => format!("{n} other operations still fail."),
+            },
+            choices => {
+                let counts = choices
+                    .iter()
+                    .map(|choice| {
+                        let names = choice.binding_names();
+                        format!("{} with `{names}`", choice.other_failing_operations)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("Other operations that still fail: {counts}.")
+            }
+        };
+        format!("{result} A preview does not verify the assumption.")
+    }
+}
+
+impl fmt::Display for UnsafeSuggestion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}\n{}\n{}",
+            self.obligation,
+            self.replacement,
+            self.preview_summary()
+        )
     }
 }
 
@@ -217,6 +369,10 @@ pub struct Diagnostic {
     pub primary: Span,
     pub related: Vec<RelatedSpan>,
     pub notes: Vec<String>,
+    /// The specific requirement when the checker can identify it.
+    pub evidence: Option<Box<CheckEvidence<Span>>>,
+    /// A conditional proposal for manual review. Never apply automatically.
+    pub suggestion: Option<Box<UnsafeSuggestion>>,
 }
 
 impl Diagnostic {
@@ -227,7 +383,14 @@ impl Diagnostic {
             primary,
             related: Vec::new(),
             notes: Vec::new(),
+            evidence: None,
+            suggestion: None,
         }
+    }
+
+    pub fn with_evidence(mut self, requirement: Requirement<Span>, outcome: CheckOutcome) -> Self {
+        self.evidence = Some(Box::new(CheckEvidence::new(requirement, outcome)));
+        self
     }
 
     pub fn with_related(mut self, span: Span, label: impl Into<String>) -> Self {
@@ -309,6 +472,13 @@ impl Diagnostic {
         for note in &self.notes {
             out.push_str(&format!("  = note: {note}\n"));
         }
+        if let Some(suggestion) = &self.suggestion {
+            out.push_str(&format!("  = unsafe: {}\n", suggestion.obligation));
+            for line in suggestion.replacement.lines() {
+                out.push_str(&format!("            {line}\n"));
+            }
+            out.push_str(&format!("  = preview: {}\n", suggestion.preview_summary()));
+        }
 
         out
     }
@@ -364,6 +534,9 @@ impl Diagnostic {
         }
         for note in &self.notes {
             builder = builder.with_note(note);
+        }
+        if let Some(suggestion) = &self.suggestion {
+            builder = builder.with_note(format!("unsafe: {suggestion}"));
         }
 
         let cache = ariadne::sources(

@@ -90,7 +90,10 @@ pub(crate) struct Origin {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum OriginKind {
+    /// Text outside the transformation sites in this round.
     Copied(Span),
+    /// An exact copy of a transformation input. An edit can change the output.
+    Spliced(Span),
     Generated(Span),
     Fresh(Span),
 }
@@ -275,7 +278,7 @@ impl SourceMap {
     pub(crate) fn origin(&self, span: Span) -> Option<(Span, Option<Span>)> {
         let part = self.origin_part(span)?;
         let (source, header) = match part.kind {
-            OriginKind::Copied(original) => {
+            OriginKind::Copied(original) | OriginKind::Spliced(original) => {
                 let offset = span.start - part.range.start as u32;
                 let lo = original.start.checked_add(offset)?;
                 let hi = lo.saturating_add(span.len()).min(original.end);
@@ -298,7 +301,7 @@ impl SourceMap {
             match part.kind {
                 OriginKind::Fresh(_) => return part.range.len() == span.len() as usize,
                 OriginKind::Generated(_) => return false,
-                OriginKind::Copied(source) => {
+                OriginKind::Copied(source) | OriginKind::Spliced(source) => {
                     let offset = span.start - part.range.start as u32;
                     let start = source.start + offset;
                     span = Span::new(source.file, start, start + span.len());
@@ -350,9 +353,22 @@ impl SourceMap {
 
     /// Follow a complete, byte-for-byte copy. A generated token can point at
     /// a header for diagnostics without being a copy of the header itself.
-    pub(crate) fn copied_span(&self, mut span: Span) -> Option<Span> {
+    pub(crate) fn copied_span(&self, span: Span) -> Option<Span> {
+        self.trace_copy(span, true)
+    }
+
+    /// Only unchanged source outside every transformation input can be
+    /// edited without running the transformation on different source text.
+    pub(crate) fn editable_span(&self, span: Span) -> Option<Span> {
+        self.trace_copy(span, false)
+    }
+
+    fn trace_copy(&self, mut span: Span, allow_splices: bool) -> Option<Span> {
         while let Some((origin, generated)) = self.origin(span) {
             if generated.is_some() || origin.len() != span.len() {
+                return None;
+            }
+            if !allow_splices && matches!(self.origin_part(span)?.kind, OriginKind::Spliced(_)) {
                 return None;
             }
             span = origin;
@@ -384,7 +400,8 @@ impl SourceMap {
                 let first = origins.partition_point(|part| part.range.end <= start);
                 let last = origins.partition_point(|part| part.range.start < end);
                 for part in origins[first..last].iter().rev() {
-                    let OriginKind::Copied(original) = part.kind else {
+                    let (OriginKind::Copied(original) | OriginKind::Spliced(original)) = part.kind
+                    else {
                         continue;
                     };
                     let lo = start.max(part.range.start) - part.range.start;
@@ -524,7 +541,7 @@ mod tests {
                 vec![
                     Origin {
                         range: 0..6,
-                        kind: OriginKind::Copied(Span::new(source, 6, 12)),
+                        kind: OriginKind::Spliced(Span::new(source, 6, 12)),
                     },
                     Origin {
                         range: 6..7,
@@ -552,6 +569,13 @@ mod tests {
             [Span::new(source, 9, 12), Span::new(source, 0, 2)]
         );
         assert!(map.copied_span(Span::new(second, 0, 6)).is_none());
+        let splice = Span::new(second, 0, 3);
+        assert_eq!(map.copied_span(splice), Some(Span::new(source, 9, 12)));
+        assert_eq!(map.editable_span(splice), None);
+        assert_eq!(
+            map.editable_span(Span::new(second, 4, 6)),
+            Some(Span::new(source, 0, 2))
+        );
     }
 
     #[test]

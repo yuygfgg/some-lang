@@ -25,7 +25,8 @@ use crate::analysis::specialization::{
     SpecializationTable,
 };
 use crate::diagnostic::{
-    CapabilityCode, Diagnostic, DiagnosticCode, InternalCode, ResourceLimitCode, TypeCode,
+    CapabilityCode, CheckOutcome, Diagnostic, DiagnosticCode, InternalCode, Requirement,
+    ResourceLimitCode, TypeCode,
 };
 use crate::dump::DumpMode;
 pub use crate::dump::{dump_analysis, dump_analysis_named, dump_program, dump_schema, DumpError};
@@ -49,10 +50,12 @@ use crate::types::interner::TypeInterner;
 use crate::types::prelude::IntrinsicKind;
 use crate::types::{IntType, TypeKind};
 
+mod capability;
 mod cli;
 pub mod editor;
 mod expansion;
 mod modules;
+mod preview;
 mod services;
 use crate::frontend::interfaces::{self, proofs::ProofPlan};
 use crate::package::{sdk::Sdk, PackageInputs, Packages, Selection};
@@ -109,6 +112,7 @@ pub struct CompiledProgram {
     pub(crate) proof_source:
         Option<Box<(crate::frontend::ast::File, crate::package::ModuleOwners)>>,
     function_names: BTreeMap<BodyId, Span>,
+    shadowed_assumptions: BTreeSet<(Span, crate::mir::AssumptionKind)>,
     pub file: FileId,
 }
 
@@ -589,6 +593,7 @@ pub(crate) fn proof_instance(
         .expect("proofs retain their source");
     let input = modules::Loaded {
         file: file.clone(),
+        shadowed_assumptions: program.shadowed_assumptions.clone(),
         uses_interfaces: true,
         owners: owners.clone(),
         prefixes: program.module_prefixes.clone(),
@@ -646,6 +651,7 @@ fn compile_unit(
     } = frontend;
     let modules::Loaded {
         file: parsed,
+        shadowed_assumptions,
         proof_modules,
         proof_names,
         proof_defaults,
@@ -808,6 +814,7 @@ fn compile_unit(
         proof_names,
         proof_source,
         function_names,
+        shadowed_assumptions,
         file,
     })
 }
@@ -1014,7 +1021,8 @@ fn analyze_entry(
                 DiagnosticCode::Internal(InternalCode::NotImplemented),
                 message,
                 span,
-            )]);
+            )
+            .with_evidence(Requirement::Transfer, CheckOutcome::Unsupported)]);
         }
         Err(AnalysisFailure::Preparation { body, error }) => {
             let span = bodies
@@ -1058,120 +1066,16 @@ fn analyze_entry(
         )]);
     };
     if analysis.bad {
-        let mut failures = BTreeMap::new();
-        let mut witnesses = BTreeMap::new();
-        for (_, data) in analysis.contexts.iter() {
-            let owner = bodies.get(&data.key().body);
-            for (point, reason) in &data.bad_reasons {
-                let span = owner
-                    .and_then(|body| body.source_span(*point))
-                    .unwrap_or(entry_span);
-                let capture = owner.and_then(|body| {
-                    let source = match body.operation_at(*point)?.kind {
-                        crate::mir::OperationKind::Copy { source, .. }
-                        | crate::mir::OperationKind::Move { source, .. }
-                        | crate::mir::OperationKind::Borrow { source, .. } => source,
-                        _ => return None,
-                    };
-                    prepared.get(body.id)?.shape.capture_field_slot(source)
-                });
-                if capture.is_some_and(|slot| {
-                    data.key().entry.iter().any(|(_, base)| {
-                        base.must().is_some_and(|must| {
-                            must.contains(&crate::analysis::MustFact::vacant(slot))
-                                || must.contains(&crate::analysis::MustFact::field_vacant(slot))
-                        })
-                    })
-                }) {
-                    let mut reported_call = false;
-                    for id in &data.waiters {
-                        let Some(waiter) = analysis.waiters.get(*id) else {
-                            continue;
-                        };
-                        let caller = analysis
-                            .contexts
-                            .get(waiter.caller)
-                            .and_then(|caller| bodies.get(&caller.key().body));
-                        if let Some(call) =
-                            caller.and_then(|body| body.source_span(waiter.call_point))
-                        {
-                            reported_call = true;
-                            failures
-                                .entry((
-                                    call,
-                                    CapabilityCode::ConsumedCapture,
-                                    "this call requires a capture that has already been consumed",
-                                    Some("a closure that moves out a capture must restore it before another call"),
-                                ))
-                                .or_insert_with(BTreeSet::new)
-                                .insert((span, "the closure uses the capture here"));
-                        }
-                    }
-                    if reported_call {
-                        continue;
-                    }
-                }
-                if let Some(body) = owner {
-                    witnesses.entry((span, reason.code)).or_insert((
-                        body,
-                        *point,
-                        reason.origin.map(|(site, _)| site),
-                    ));
-                }
-                failures
-                    .entry((span, reason.code, reason.message.as_str(), reason.note))
-                    .or_insert_with(BTreeSet::new)
-                    .extend(reason.origin);
-            }
-        }
-        if failures.is_empty() {
-            // Propagated failures normally have a local cause in another
-            // context. Keep the call site if only propagation evidence exists.
-            let site = analysis.contexts.iter().find_map(|(_, data)| {
-                let body = bodies.get(&data.key().body)?;
-                data.bad_points
-                    .iter()
-                    .find_map(|&point| body.source_span(point))
-            });
-            let diagnostic = Diagnostic::new(
-                DiagnosticCode::Capability(CapabilityCode::InvalidTransfer),
-                "cannot verify that the called function preserves ownership and outstanding borrows",
-                site.unwrap_or(entry_span),
-            )
-            .with_note(
-                "check that borrowed values remain initialized on return and that references do not outlive their owners",
-            );
-            return Err(vec![diagnostic]);
-        }
-        return Err(failures
-            .into_iter()
-            .map(|((span, code, message, note), origins)| {
-                let mut diagnostic =
-                    Diagnostic::new(DiagnosticCode::Capability(code), message, span);
-                for (origin, label) in origins {
-                    if origin != span && !origin.is_synthetic() {
-                        diagnostic = diagnostic.with_related(origin, label);
-                    }
-                }
-                if let Some(note) = note {
-                    diagnostic = diagnostic.with_note(note);
-                }
-                if let Some((body, point, origin)) = witnesses.remove(&(span, code)) {
-                    if let Some(note) = crate::mir::symbolic::counterexample(
-                        body,
-                        &types,
-                        &program.constants,
-                        &program.cleanup_sets,
-                        &program.sources,
-                        point,
-                        (code, origin),
-                    ) {
-                        diagnostic = diagnostic.with_note(note);
-                    }
-                }
-                diagnostic
-            })
-            .collect());
+        let mut preview = preview::Preview::new(program, body_id, limits, &bodies, &prepared);
+        return Err(capability::diagnostics(
+            program,
+            &analysis,
+            &bodies,
+            &prepared,
+            &types,
+            entry_span,
+            &mut preview,
+        ));
     }
 
     if execution == Root::Target {
@@ -2137,6 +2041,9 @@ impl<'a> SomeLangDriver<'a> {
                 match crate::lean::execute(&checked, invocation.instruction_limit) {
                     Ok(()) => CliOutcome::success(Vec::new()),
                     Err(RunError::Stalled(span)) => execution_stalled(span, Vec::new()),
+                    Err(RunError::FalseAssumption(kind, span, message)) => {
+                        false_assumption(kind, span, message, Vec::new())
+                    }
                     Err(RunError::Aborted(span, reason)) => CliOutcome {
                         code: EXIT_SOURCE_ABORT,
                         notice: Some(Notice::new(format!("program aborted: {reason}"), span)),
@@ -2228,6 +2135,24 @@ fn execution_stalled(location: Span, output: Vec<u8>) -> CliOutcome {
     }
 }
 
+fn false_assumption(
+    kind: crate::mir::AssumptionKind,
+    span: Span,
+    message: String,
+    output: Vec<u8>,
+) -> CliOutcome {
+    CliOutcome {
+        code: EXIT_SOURCE_REJECTED,
+        diagnostics: vec![Diagnostic::new(
+            DiagnosticCode::Capability(CapabilityCode::FalseAssumption),
+            message,
+            span,
+        )
+        .with_evidence(Requirement::Assumption { kind }, CheckOutcome::Violated)],
+        ..CliOutcome::success(output)
+    }
+}
+
 fn execution_outcome((outcome, location): (ExecutionOutcome, Span)) -> CliOutcome {
     match outcome {
         ExecutionOutcome::Stalled { output, .. } => execution_stalled(location, output),
@@ -2253,17 +2178,22 @@ fn execution_outcome((outcome, location): (ExecutionOutcome, Span)) -> CliOutcom
         }
         ExecutionOutcome::ResourceViolation {
             violation, output, ..
-        } => CliOutcome {
-            code: EXIT_INTERNAL_DEFECT,
-            diagnostics: vec![Diagnostic::new(
-                DiagnosticCode::Internal(InternalCode::InvariantViolation),
-                format!("accepted program violated a concrete resource rule: {violation}"),
-                location,
-            )],
-            usage: None,
-            notice: None,
-            output,
-        },
+        } => {
+            if let crate::runtime::ResourceErrorKind::FalseAssumption { kind, span } =
+                violation.kind
+            {
+                return false_assumption(kind, span, violation.message, output);
+            }
+            CliOutcome {
+                code: EXIT_INTERNAL_DEFECT,
+                diagnostics: vec![Diagnostic::new(
+                    DiagnosticCode::Internal(InternalCode::InvariantViolation),
+                    format!("accepted program violated a concrete resource rule: {violation}"),
+                    location,
+                )],
+                ..CliOutcome::success(output)
+            }
+        }
         ExecutionOutcome::Incomplete { limit, output, .. } => CliOutcome {
             code: EXIT_USAGE_IO_RESOURCE_LIMIT,
             diagnostics: vec![Diagnostic::new(

@@ -428,6 +428,36 @@ and their transferred packages. Sections 6.5-6.9 specify these extensions.
 A capability variable denotes the state supplied by a call. A generic wrapper
 can carry that state as an opaque payload term.
 
+#### Local assumptions on array access
+
+An [explicit assumption](unsafe-assumptions.md) supplies one fact to a
+single `Copy`, `Move`, or `Borrow` operation. The function author must
+establish that fact on each execution that reaches the operation.
+The assumption cannot change the evaluation of the operands, the
+parameter contracts, or the remaining checks. The compiler derives
+the complete ordered summary as usual.
+
+- `assume_disjoint` establishes separation between the new selection and
+  each named live loan. It adds no relation between the named loans.
+  The checker compares every other competing loan independently.
+- `assume_initialized` establishes that the selected element of an
+  owned array holds a complete value at this access. The operation
+  preserves earlier vacancies. A move creates an additional vacancy.
+  The checker must know how to transfer the element independently of
+  any other member. The claim supplies no access rights.
+- `assume_target` selects one existing grant for a slice element or
+  subslice. The grant determines the parent, the physical selection, and
+  the access mode. The operation retains all other live dependencies.
+
+Nested claims apply to the same evaluated selection. The interpreter
+checks the innermost claim first. All claims must hold before the
+operation can take effect. Any resulting loan restricts the caller
+for its ordinary lifetime.
+
+The transfer must represent every concrete successor for which the
+claim holds. A false claim violates the trusted operation contract in
+[Section 11.12](#1112-termination-and-safety-statements).
+
 ### 4.3 Call-Site Evaluation
 
 A summary has the following general form:
@@ -3113,6 +3143,8 @@ a different acceptance verdict. Optimizations must preserve the specified result
 **Conditional memory safety.** Assume the local simulation and non-stuck lemmas,
 the family and call-boundary lemmas, the concurrent compatibility invariant and
 its preservation, and valid contracts for all trusted operations.
+In particular, each [local assumption on array access](#local-assumptions-on-array-access)
+must hold for the actual selection on every execution that reaches it.
 Let an initial concrete state be represented by an accepted abstract entry. If the
 completed summary has `Bad = false`, every reachable finite execution prefix
 preserves valid initialization states, ownership, loan validity, storage lifetime,

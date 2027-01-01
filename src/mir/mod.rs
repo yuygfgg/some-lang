@@ -6,6 +6,7 @@
 //!
 //! [`lower_program`] lowers source bodies into a [`DraftProgram`].
 
+mod assumption;
 pub mod body;
 pub(crate) mod call_results;
 pub mod draft;

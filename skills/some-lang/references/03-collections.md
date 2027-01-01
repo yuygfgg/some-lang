@@ -237,6 +237,14 @@ between readings in elements. Logical index 1 of `second` selects source
 index `1 + 1 * 2`. Use [`split_lanes_mut`](../../../std/slice/README.md#split_lanes_mut)
 to write both sensors through independent views of the same array.
 
+### When a layout hides the selected positions
+
+Prefer a direct comparison, `split_at`, or separate lanes when the layout
+permits it. A device can also supply a conversion from a sensor number
+to a physical index. The checker might not know that two calls to the
+conversion select different cells. [Chapter 3A](03a-selections.md) shows
+how to justify one access inside the function that knows the layout.
+
 ## 3.4 Byte Representation of Text
 
 `"café"` is a `&[u8]` pointing to static UTF-8 data with length 5. Slicing by bytes may split a character, such as the two bytes of `é`. Ordinary strings support `\n`, `\r`, `\t`, `\0`, `\"`, and `\\`. Raw literals such as `r#"a"b"#` preserve internal quotes and backslashes and may span lines. There are no character literals. To compare against a delimiter, use `"\n"[0]` or the decimal byte 10.
@@ -297,6 +305,9 @@ When comparing and printing, use `&(*row).key[..]` to borrow the bytes in the re
 
 **Checker limitation** If slices from two different dynamic arrays are stored in the same array, the current slice `s` may point to different storage regions during iteration. As long as every possible target is readable, the checker allows copying a value such as `s[0]`. However, taking a slice of `s` again, as in `&s[..]`, may still trigger `C001`. Call the processing function separately when the source is known, or store the text in a single byte array and record the start and end indices of each segment.
 
+If a branch identifies the backing array and the checker cannot recover
+that fact, see [Identifying the array behind a slice](03a-selections.md#3a3-identifying-the-array-behind-a-slice).
+
 **Exercise** Change `equal` to determine whether one byte string is a prefix of another. The empty prefix matches every input, and a prefix longer than the input returns `false` directly. When comparing, the loop bound should be the prefix length.
 
 ### Using a library collection
@@ -343,4 +354,4 @@ See `std/collections/maps.md` for text keys and borrowed queries. Use
 `Set<T>` to keep distinct items. Use `Deque<T>` for a queue or
 `BinaryHeap<T>` to process items by priority.
 
-[Previous chapter](02-ownership.md) · [Next chapter · Data Types and Error Handling](04-results.md) · [Contents](../SKILL.md)
+[Previous chapter](02-ownership.md) · [Optional chapter · Local Assumptions About Array Access](03a-selections.md) · [Next chapter · Data Types and Error Handling](04-results.md) · [Contents](../SKILL.md)

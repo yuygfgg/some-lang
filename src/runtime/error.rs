@@ -3,12 +3,20 @@
 use std::fmt;
 
 use crate::ids::{ProgramPoint, Span};
+use crate::mir::AssumptionKind;
 
 use super::value::ObservedValue;
 
 /// A deliberate resource failure detected by the concrete model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ResourceErrorKind {
+    /// The evaluated operands contradict a local unsafe claim.
+    FalseAssumption {
+        /// The relation that the source author promised.
+        kind: AssumptionKind,
+        /// The claim itself, including its anchor.
+        span: Span,
+    },
     /// The place names storage that was never initialized.
     UninitializedUse,
     /// The place names a value that was already moved out.
@@ -45,6 +53,7 @@ impl ResourceErrorKind {
     /// A stable short description.
     pub const fn message(self) -> &'static str {
         match self {
+            ResourceErrorKind::FalseAssumption { .. } => "false unsafe assumption",
             ResourceErrorKind::UninitializedUse => "use of uninitialized storage",
             ResourceErrorKind::UseAfterMove => "use of moved storage",
             ResourceErrorKind::StaleReference => "use of stale reference",

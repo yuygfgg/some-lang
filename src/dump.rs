@@ -791,6 +791,13 @@ fn dump_mir(program: &CompiledProgram, out: &mut dyn fmt::Write) -> fmt::Result 
                     format_span(operation.source.primary),
                     operation.kind
                 )?;
+                for claim in &operation.assumptions {
+                    write!(out, "        assumption {}", claim.kind.name())?;
+                    for anchor in &claim.anchors {
+                        write!(out, " anchor {anchor}")?;
+                    }
+                    writeln!(out, " span {}", format_span(claim.span))?;
+                }
             }
             writeln!(
                 out,
@@ -850,16 +857,20 @@ pub fn dump_analysis_named(
         writeln!(out, "    entry {:?}", key.entry)?;
         writeln!(out, "    bad-points:")?;
         for point in &data.bad_points {
-            writeln!(
-                out,
-                "      block {} operation {}: {}",
-                point.block,
-                point.operation,
-                data.bad_reasons
-                    .get(point)
-                    .map(|reason| reason.message.as_str())
-                    .unwrap_or("a callee failed its capability check")
-            )?;
+            let mut write_reason = |message: &str| {
+                writeln!(
+                    out,
+                    "      block {} operation {}: {}",
+                    point.block, point.operation, message
+                )
+            };
+            if let Some(reasons) = data.bad_reasons.get(point) {
+                for reason in reasons {
+                    write_reason(&reason.message)?;
+                }
+            } else {
+                write_reason("a callee failed its capability check")?;
+            }
         }
         writeln!(out, "    nodes:")?;
         data.nodes.visit(|point, state| {

@@ -111,8 +111,9 @@ pub struct ContextData {
     /// because a callee is Bad; in that case the propagation point is recorded
     /// here as well as the original callee point.
     pub bad_points: BTreeSet<ProgramPoint>,
-    /// Failures detected locally. A propagated Bad point has no local reason.
-    pub bad_reasons: BTreeMap<ProgramPoint, FailureReason>,
+    /// Distinct local failures in visit order. A propagated Bad point has no
+    /// local reason. Revisiting a point can expose a different requirement.
+    pub bad_reasons: BTreeMap<ProgramPoint, Vec<FailureReason>>,
     /// The context can abort without a continuing exit.
     pub may_abort: bool,
     /// Whether this invocation can suspend its current task.
@@ -160,7 +161,10 @@ impl ContextData {
         self.bad = true;
         self.bad_points.insert(point);
         if let Some(reason) = reason {
-            self.bad_reasons.entry(point).or_insert(reason);
+            let at_point = self.bad_reasons.entry(point).or_default();
+            if !at_point.contains(&reason) {
+                at_point.push(reason);
+            }
         }
         first
     }
@@ -583,6 +587,24 @@ mod tests {
             .unwrap();
         assert_ne!(left, right);
         assert_eq!(table.len(), 2);
+    }
+
+    #[test]
+    fn revisits_keep_distinct_evidence_without_changing_solver_status() {
+        use crate::diagnostic::CapabilityCode;
+
+        let key = ContextKey::new(BodyId::from_u32(0), Vec::new(), empty_state());
+        let mut context = ContextData::new(key);
+        let point = ProgramPoint::new(BlockId::from_u32(0), 0);
+        let first = FailureReason::new(CapabilityCode::MissingPermission, "unresolved target");
+        let second = FailureReason::new(CapabilityCode::ConflictingBorrow, "conflict");
+        assert!(context.record_bad(point, None));
+        assert!(!context.record_bad(point, Some(first.clone())));
+        assert!(!context.record_bad(point, Some(second.clone())));
+        assert!(!context.record_bad(point, Some(first.clone())));
+        assert_eq!(context.bad_reasons[&point], [first, second]);
+        assert_eq!(context.bad_points.len(), 1);
+        assert_eq!(context.fact_count(), 0);
     }
 
     #[test]

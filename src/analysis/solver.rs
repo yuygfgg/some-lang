@@ -26,13 +26,12 @@ use crate::analysis::prepare::{
 use crate::analysis::shape::{ContextShape, FieldStep, FrameValueSchema, ResultExit};
 use crate::analysis::state::{AbstractState, BaseState, MaySet, MustSet};
 use crate::analysis::transfer::{
-    diagnostics, transfer_intrinsic_call, transfer_operation, transfer_operation_in_context,
-    transfer_terminator, CheckedStep, FailureReason, FrameSuspension, IntrinsicCall,
-    UnsupportedFeature, UnsupportedOp,
+    diagnostics, transfer_intrinsic_call, transfer_operation_in_context, transfer_terminator,
+    CheckedStep, FailureReason, FrameSuspension, IntrinsicCall, UnsupportedFeature, UnsupportedOp,
 };
-use crate::diagnostic::CapabilityCode as Code;
+use crate::diagnostic::{CapabilityCode as Code, CheckEvidence, CheckOutcome, Requirement};
 use crate::ids::{
-    BlockId, BodyId, ContextId, FrameStateId, GenericParamId, IdCounter, ImplementationId,
+    BlockId, BodyId, ContextId, FrameStateId, GenericParamId, IdCounter, ImplementationId, LocalId,
     ProgramPoint, SlotId, WaiterId,
 };
 use crate::mir::{AggregateKind, CallTarget, OperationKind, TerminatorKind, TypedBody};
@@ -263,6 +262,7 @@ struct Solver<'a> {
     fact_visits: usize,
     worklist: VecDeque<ProgramPoint>,
     queued: BTreeSet<ProgramPoint>,
+    pending_targets: BTreeSet<ProgramPoint>,
 }
 
 impl<'a> Solver<'a> {
@@ -281,6 +281,7 @@ impl<'a> Solver<'a> {
             fact_visits: 0,
             worklist: VecDeque::new(),
             queued: BTreeSet::new(),
+            pending_targets: BTreeSet::new(),
         }
     }
 
@@ -299,6 +300,7 @@ impl<'a> Solver<'a> {
             self.process_point(point)?;
         }
 
+        self.bad |= !self.pending_targets.is_empty();
         if !self.bad && !self.may_abort {
             self.may_abort = (self.return_states.is_empty()
                 && self.suspension_states.is_empty()
@@ -380,7 +382,14 @@ impl<'a> Solver<'a> {
         point: ProgramPoint,
         input: AbstractState,
     ) -> Result<(), AnalysisFailure> {
-        match transfer_operation(self.shape, self.body, point, &input) {
+        let (step, pending) =
+            transfer_operation_in_context(self.shape, self.body, point, &input, None, None);
+        if pending.is_some() {
+            self.pending_targets.insert(point);
+        } else {
+            self.pending_targets.remove(&point);
+        }
+        match step {
             CheckedStep::Bad(_) => {
                 self.bad = true;
                 Ok(())
@@ -668,6 +677,9 @@ struct ProgramSolver<'a> {
     implementation_counter: IdCounter<ImplementationId>,
     shared_calls: shared::SharedCalls,
     deferred_intrinsic: Option<UnsupportedOp>,
+    /// Every visit sees the complete joined input. A missing candidate
+    /// is conclusive only when no more predecessors can arrive.
+    pending_targets: BTreeMap<(ContextId, ProgramPoint), FailureReason>,
     generator_contexts: BTreeMap<BodyId, BTreeSet<ContextId>>,
     generator_sites: BTreeMap<BodyId, BTreeSet<GeneratorSite>>,
     worklist: BTreeSet<(Reverse<ContextId>, usize, WorkItem)>,
@@ -770,6 +782,7 @@ impl<'a> ProgramSolver<'a> {
             implementation_counter: IdCounter::new(),
             shared_calls: shared::SharedCalls::default(),
             deferred_intrinsic: None,
+            pending_targets: BTreeMap::new(),
             generator_contexts: BTreeMap::new(),
             generator_sites: BTreeMap::new(),
             worklist: BTreeSet::new(),
@@ -1439,15 +1452,13 @@ impl<'a> ProgramSolver<'a> {
         }
     }
 
-    /// Whether every reachable base state still definitely owns a full value
-    /// at the callable slot. A vacant or moved callable is a resource error;
-    /// an owned but implementation-less slot remains genuinely unknown.
-    fn callable_slot_available(
-        &self,
+    /// Check presence and ownership before looking up implementations.
+    /// An empty target set for an available callable is a separate failure.
+    fn check_callable_slot(
         shape: &ContextShape,
         state: &AbstractState,
         slot: SlotId,
-    ) -> bool {
+    ) -> Result<(), CheckEvidence<LocalId>> {
         let field = shape.is_field_slot(slot);
         let mut reachable = false;
         for (_, base) in state.iter() {
@@ -1458,7 +1469,10 @@ impl<'a> ProgramSolver<'a> {
             if must.contains(&MustFact::vacant(slot))
                 || must.contains(&MustFact::field_vacant(slot))
             {
-                return false;
+                return Err(CheckEvidence::new(
+                    Requirement::Initialized,
+                    CheckOutcome::Violated,
+                ));
             }
             let full = if field {
                 must.contains(&MustFact::field_full(slot))
@@ -1478,11 +1492,26 @@ impl<'a> ProgramSolver<'a> {
                             == Some(super::shape::OwnershipConvention::OrdinaryValue)
                             && must.contains(&MustFact::field_full(slot)))
                 });
-            if !full || !owned {
-                return false;
+            if !full {
+                return Err(CheckEvidence::new(
+                    Requirement::Initialized,
+                    CheckOutcome::Unproven,
+                ));
+            }
+            if !owned {
+                return Err(CheckEvidence::new(
+                    Requirement::Ownership,
+                    CheckOutcome::Unproven,
+                ));
             }
         }
-        reachable
+        if !reachable {
+            return Err(CheckEvidence::new(
+                Requirement::Transfer,
+                CheckOutcome::Unsupported,
+            ));
+        }
+        Ok(())
     }
 
     fn implementations_on(
@@ -1629,8 +1658,12 @@ impl<'a> ProgramSolver<'a> {
         } else {
             let owner = &self.bodies[&body_id];
             if let Some(reason) = input.iter().find_map(|(_, base)| {
-                super::transfer::destructor_access_failure(shape, owner, point, base)
-                    .map(|message| FailureReason::new(Code::DestructorRestriction, message))
+                super::transfer::destructor_access_failure(shape, owner, point, base).map(
+                    |message| {
+                        FailureReason::new(Code::DestructorRestriction, message)
+                            .with_check(Requirement::Destructor, CheckOutcome::Unproven)
+                    },
+                )
             }) {
                 self.mark_bad_at(context, point, reason);
                 return Ok(());
@@ -1719,6 +1752,7 @@ impl<'a> ProgramSolver<'a> {
                             Code::InvalidTransfer,
                             "move required for a noncopyable closure environment",
                         )
+                        .with_check(Requirement::Copyable, CheckOutcome::Unproven)
                         .with_declaration(body, source)
                         .with_note(
                             "use `move` to transfer the closure and its captures to the new owner",
@@ -1727,9 +1761,9 @@ impl<'a> ProgramSolver<'a> {
                     return Ok(());
                 }
             }
-            let step = match operation.kind {
+            let (step, pending) = match operation.kind {
                 OperationKind::Cleanup { set, .. } if !self.prepared.destructors.is_empty() => {
-                    super::transfer::transfer_cleanup(
+                    let cleanup = super::transfer::transfer_cleanup(
                         shape,
                         body,
                         point,
@@ -1744,7 +1778,8 @@ impl<'a> ProgramSolver<'a> {
                                 Some((context, point)),
                             )
                         },
-                    )?
+                    )?;
+                    (cleanup, None)
                 }
                 _ => transfer_operation_in_context(
                     shape,
@@ -1755,6 +1790,11 @@ impl<'a> ProgramSolver<'a> {
                     self.contexts.get(context).map(|data| &data.nodes),
                 ),
             };
+            if let Some(reason) = pending {
+                self.pending_targets.insert((context, point), reason);
+            } else {
+                self.pending_targets.remove(&(context, point));
+            }
             (step, body)
         };
 
@@ -1766,6 +1806,7 @@ impl<'a> ProgramSolver<'a> {
                     Code::GeneratorBorrow,
                     "drop would destroy storage still borrowed by a suspended frame",
                 )
+                .with_check(Requirement::Generator, CheckOutcome::Unproven)
                 .with_loan(shape, owner, loan)
                 .with_note("finish or drop the generator before destroying the borrowed value"),
             );
@@ -1998,7 +2039,8 @@ impl<'a> ProgramSolver<'a> {
                 FailureReason::new(
                     Code::InvalidTransfer,
                     "call result requires a local carrier",
-                ),
+                )
+                .with_check(Requirement::Transfer, CheckOutcome::Unsupported),
             );
             return Ok(());
         }
@@ -2153,11 +2195,14 @@ impl<'a> ProgramSolver<'a> {
                     *callable_place,
                     callable_slot,
                 );
-                if !self.callable_slot_available(caller_shape, &input, callable_slot)
-                    || members.iter().flatten().any(|&member| {
-                        caller_shape.is_field_slot(member)
-                            && !self.callable_slot_available(caller_shape, &input, member)
-                    })
+                let fields = members
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&member| caller_shape.is_field_slot(member));
+                if let Err(evidence) = std::iter::once(callable_slot)
+                    .chain(fields)
+                    .try_for_each(|slot| Self::check_callable_slot(caller_shape, &input, slot))
                 {
                     let reason = diagnostics::callable_failure(
                         caller_shape,
@@ -2165,6 +2210,7 @@ impl<'a> ProgramSolver<'a> {
                         point,
                         *callable_place,
                         self.contexts.get(context).map(|data| &data.nodes),
+                        evidence,
                     );
                     self.mark_bad_at(context, point, reason);
                     return Ok(());
@@ -2253,6 +2299,7 @@ impl<'a> ProgramSolver<'a> {
                             context,
                             point,
                             FailureReason::new(Code::MissingPermission, "cannot call a mutating closure through an immutable binding")
+                                .with_check(Requirement::WritePermission, CheckOutcome::Violated)
                                 .with_declaration(caller, *callable_place)
                                 .with_note("mark the binding or parameter with `@` to allow the closure to update its captures"),
                         );
@@ -2395,7 +2442,8 @@ impl<'a> ProgramSolver<'a> {
                             let reason = FailureReason::new(
                                 Code::MissingPermission,
                                 "cannot distinguish the storage borrowed by the recursive arguments",
-                            );
+                            )
+                            .with_check(Requirement::Transfer, CheckOutcome::Unsupported);
                             self.mark_bad_at(context, point, reason);
                             return Ok(());
                         };
@@ -2438,7 +2486,8 @@ impl<'a> ProgramSolver<'a> {
                     FailureReason::new(
                         Code::ThreadSafety,
                         "a task group must stay in its parent task",
-                    ),
+                    )
+                    .with_check(Requirement::ThreadSafety, CheckOutcome::Unproven),
                 );
                 return Ok(());
             }
@@ -2454,7 +2503,8 @@ impl<'a> ProgramSolver<'a> {
                 self.mark_bad_at(
                     context,
                     point,
-                    FailureReason::new(Code::ThreadSafety, "the capture is thread-bound. Workers require Send for ownership and Sync for shared access"),
+                    FailureReason::new(Code::ThreadSafety, "the capture is thread-bound. Workers require Send for ownership and Sync for shared access")
+                        .with_check(Requirement::ThreadSafety, CheckOutcome::Unproven),
                 );
                 return Ok(());
             }
@@ -2700,7 +2750,8 @@ impl<'a> ProgramSolver<'a> {
                 FailureReason::new(
                     Code::InvalidTransfer,
                     "generator constructor destination has no slot",
-                ),
+                )
+                .with_check(Requirement::Transfer, CheckOutcome::Unsupported),
             );
             return Ok(());
         };
@@ -2884,7 +2935,8 @@ impl<'a> ProgramSolver<'a> {
                 FailureReason::new(
                     Code::InvalidTransfer,
                     "generator resume destination has no slot",
-                ),
+                )
+                .with_check(Requirement::Transfer, CheckOutcome::Unsupported),
             );
             return Ok(());
         };
@@ -2892,7 +2944,8 @@ impl<'a> ProgramSolver<'a> {
             self.mark_bad_at(
                 context,
                 point,
-                FailureReason::new(Code::InvalidTransfer, "generator resume frame has no slot"),
+                FailureReason::new(Code::InvalidTransfer, "generator resume frame has no slot")
+                    .with_check(Requirement::Transfer, CheckOutcome::Unsupported),
             );
             return Ok(());
         };
@@ -3073,7 +3126,8 @@ impl<'a> ProgramSolver<'a> {
                 FailureReason::new(
                     Code::InvalidTransfer,
                     "the generator suspensions disagree on the yielded value",
-                ),
+                )
+                .with_check(Requirement::Transfer, CheckOutcome::Unsupported),
             );
             return Ok(());
         }
@@ -3150,6 +3204,7 @@ impl<'a> ProgramSolver<'a> {
                     context,
                     point,
                     FailureReason::new(Code::GeneratorBorrow, "cannot resume this generator while a yielded value still borrows its frame")
+                        .with_check(Requirement::Generator, CheckOutcome::Unproven)
                         .with_loan(&caller_shape, &self.bodies[&caller_body], loan)
                         .with_note("finish using and drop the yielded value before calling `next` again"),
                 );
@@ -3158,6 +3213,14 @@ impl<'a> ProgramSolver<'a> {
 
             let mut released_may = may.clone();
             let mut released_must = must.clone();
+            // Each resume writes a fresh Option. A loop can reuse the
+            // result slot after moving fields out of the previous payload.
+            super::transfer::clear_field_tree(
+                &caller_shape,
+                &mut released_may,
+                &mut released_must,
+                destination_slot,
+            );
             let component = super::boundary::receiver_component(
                 base,
                 &caller_shape,
@@ -3683,25 +3746,6 @@ impl<'a> ProgramSolver<'a> {
     /// transport the roles handed to it by arguments; a caller group that was
     /// released before the call remains in the caller's coverage vocabulary and
     /// makes the returned recombined view incomplete.
-    /// A slot whose only remaining cardinality alternative is `Zero`.
-    fn slot_proven_empty(may: &MaySet, slot: crate::ids::SlotId) -> bool {
-        let mut zero = false;
-        let mut present = false;
-        for fact in may {
-            if let MayFact::Cardinality(candidate, class) = fact {
-                if *candidate != slot {
-                    continue;
-                }
-                match class {
-                    crate::analysis::facts::CardinalityClass::Zero => zero = true,
-                    crate::analysis::facts::CardinalityClass::One
-                    | crate::analysis::facts::CardinalityClass::Many => present = true,
-                }
-            }
-        }
-        zero && !present
-    }
-
     fn released_covered_group(
         shape: &ContextShape,
         state: &AbstractState,
@@ -3742,7 +3786,7 @@ impl<'a> ProgramSolver<'a> {
                     if mask.contains(role.raw())
                         && !must.contains(&MustFact::Full(*slot))
                         && !must.contains(&MustFact::FieldFull(*slot))
-                        && !Self::slot_proven_empty(may, *slot)
+                        && !super::transfer::slot_known_empty(may, *slot)
                     {
                         return true;
                     }
@@ -3845,7 +3889,8 @@ impl<'a> ProgramSolver<'a> {
                 self.mark_bad_at(
                     waiter.caller,
                     waiter.call_point,
-                    FailureReason::new(Code::ThreadSafety, "the worker would return a thread-bound value. Returning ownership requires Send and returning shared access requires Sync"),
+                    FailureReason::new(Code::ThreadSafety, "the worker would return a thread-bound value. Returning ownership requires Send and returning shared access requires Sync")
+                        .with_check(Requirement::ThreadSafety, CheckOutcome::Unproven),
                 );
                 return Ok(Vec::new());
             }
@@ -3970,6 +4015,10 @@ impl<'a> ProgramSolver<'a> {
                             FailureReason::new(
                                 Code::InvalidRowView,
                                 "callee returned a group while a covered caller group was released",
+                            )
+                            .with_check(
+                                crate::diagnostic::Requirement::RowsRetained,
+                                crate::diagnostic::CheckOutcome::Unproven,
                             ),
                         );
                         self.check_limits(caller_body_id, waiter.call_point)?;
@@ -4287,14 +4336,24 @@ impl<'a> ProgramSolver<'a> {
     }
 
     fn drain_worklist(&mut self) -> Result<(), AnalysisFailure> {
-        while let Some((_, _, item)) = self.worklist.pop_first() {
-            self.processed_items = self.processed_items.saturating_add(1);
-            match item {
-                WorkItem::Visit { context, point } => self.process_visit(context, point)?,
-                WorkItem::ApplyExit { waiter } => self.process_apply_exit(waiter)?,
+        loop {
+            while let Some((_, _, item)) = self.worklist.pop_first() {
+                self.processed_items = self.processed_items.saturating_add(1);
+                match item {
+                    WorkItem::Visit { context, point } => self.process_visit(context, point)?,
+                    WorkItem::ApplyExit { waiter } => self.process_apply_exit(waiter)?,
+                }
+            }
+            // A missing candidate withholds a continuing edge. Settle it at
+            // convergence, before classifying a silent context as divergent
+            // or publishing its summary. Reporting a failure can wake callers.
+            if self.pending_targets.is_empty() {
+                return Ok(());
+            }
+            for ((context, point), reason) in std::mem::take(&mut self.pending_targets) {
+                self.mark_bad_at(context, point, reason);
             }
         }
-        Ok(())
     }
 
     fn check_limits(&self, body: BodyId, point: ProgramPoint) -> Result<(), AnalysisFailure> {

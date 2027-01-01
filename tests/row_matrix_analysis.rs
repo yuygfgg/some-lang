@@ -53,6 +53,65 @@ fn split_take_append_and_recombine_are_accepted() {
 }
 
 #[test]
+fn recombine_after_writing_through_a_row_view_field() {
+    let source = r#"
+        struct Wrap<T> { base: T; }
+        fn main() -> void {
+            let @m = matrix_from_values(2, 1, [1, 3]);
+            let (top, bottom) = split_rows(matrix_rows(&mut m), 1);
+            let @a = Wrap { base: move top };
+            let b = Wrap { base: move bottom };
+            *element_mut(&mut a.base, 0, 0) += 1;
+            let @whole = recombine_rows(move a.base, move b.base);
+            if (row_count(&whole) != 2 || *element_mut(&mut whole, 0, 0) != 2) { abort(); }
+            if (*element_mut(&mut whole, 1, 0) != 3) { abort(); }
+        }
+    "#;
+    program::run("row_field.lang", source);
+    let missing = source.replace(
+        "let b = Wrap { base: move bottom };",
+        "let (lost, last) = split_rows(move bottom, 1);
+         drop lost;
+         let b = Wrap { base: move last };",
+    );
+    let errors = check_rejected("row_field_missing.lang", &missing);
+    assert_eq!(
+        errors[0].code,
+        DiagnosticCode::Capability(CapabilityCode::InvalidRowView)
+    );
+    let live = source
+        .replace(
+            "let @whole",
+            "let child = element_mut(&mut a.base, 0, 0); let @whole",
+        )
+        .replace("if (row_count", "drop child; if (row_count");
+    check_rejected("row_field_live_child.lang", &live);
+}
+
+#[test]
+fn a_reference_written_through_a_row_view_field_stays_with_the_matrix() {
+    let source = r#"
+        struct Wrap<T> { base: T; }
+        fn main() -> void {
+            let old = 1;
+            let @new = 2;
+            let @m = matrix_from_values(2, 1, [&old, &old]);
+            let (top, bottom) = split_rows(matrix_rows(&mut m), 1);
+            let @a = Wrap { base: move top };
+            *element_mut(&mut a.base, 0, 0) = &new;
+            let @whole = recombine_rows(move a.base, move bottom);
+            let value = *element_mut(&mut whole, 0, 0);
+            if (*value != 2) { abort(); }
+        }
+    "#;
+    program::run("row_field_reference.lang", source);
+    check_rejected(
+        "row_field_lender.lang",
+        &source.replace("let value =", "new = 3; let value ="),
+    );
+}
+
+#[test]
 fn two_group_element_writes_are_accepted() {
     check_ok(
         "row_matrix_two_groups.lang",

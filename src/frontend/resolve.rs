@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::diagnostic::{Diagnostic, DiagnosticCode, InternalCode, TypeCode};
+use crate::frontend::assumption::AssumptionKind;
 use crate::frontend::ast::{self, PatternKind};
 use crate::ids::{DefId, Span};
 use crate::types::definitions::Definitions;
@@ -906,6 +907,11 @@ impl ScopeStack {
                 self.resolve_expr(&binary.rhs)
             }
             ast::ExprKind::Call(call) => {
+                if let Some(kind) = self.assumption_kind(call) {
+                    // Only the ordinary access can capture values.
+                    let input = kind.operands(call, |inner| self.assumption_kind(inner))?;
+                    return self.resolve_expr(input.expression);
+                }
                 self.resolve_expr(&call.callee)?;
                 for argument in &call.args {
                     self.resolve_expr(&argument.expr)?;
@@ -995,6 +1001,23 @@ impl ScopeStack {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn assumption_kind(&self, call: &ast::CallExpr) -> Option<AssumptionKind> {
+        AssumptionKind::for_call(call, |name| self.lookup(name).is_some())
+    }
+
+    /// Look up an existing local without creating an implicit capture.
+    pub(crate) fn assumption_anchor(&self, name: &str) -> Option<BindingId> {
+        let (scope, NameEntry::Local(binding)) = self.lookup(name)? else {
+            return None;
+        };
+        if binding.kind == BindingKind::Capture
+            || self.closures.last().is_some_and(|f| scope < f.scope_index)
+        {
+            return None;
+        }
+        Some(binding.id)
     }
 
     fn lookup(&self, name: &str) -> Option<(usize, NameEntry)> {

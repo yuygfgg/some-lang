@@ -1,7 +1,7 @@
 //! Typed calls to SomeLang.Compiler.Bridge. Lean owns the implementation
 //! of each constructor, including the tags of nullary alternatives.
 
-use crate::mir::{BinaryOp, CleanupReason, UnaryOp};
+use crate::mir::{AssumptionKind, BinaryOp, CleanupReason, UnaryOp};
 use crate::types::{FloatType, IntType, RefMode};
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -50,6 +50,7 @@ pub enum FfiSignature {}
 pub enum External {}
 pub enum FfiParam {}
 pub enum Image {}
+pub enum Assumption {}
 pub enum Op {}
 pub enum Term {}
 pub enum Local {}
@@ -222,6 +223,14 @@ macro_rules! enumeration {
 enumeration!("float", FloatType { F32, F64 });
 enumeration!("mode", RefMode { Shared, Exclusive });
 enumeration!(
+    "assumption",
+    AssumptionKind {
+        Disjoint,
+        Target,
+        Initialized
+    }
+);
+enumeration!(
     "int",
     IntType {
         I8,
@@ -372,6 +381,9 @@ constructors! {
     frozen_slice(element: Owned<Ty>, fields: Owned<Fields>) -> Value;
     projection_slice(start: Owned<Option<Nat>>, end: Owned<Option<Nat>>) -> Projection;
     borrow(mode: Tag<RefMode>, src: Owned<Place>, dst: Owned<Place>) -> Op;
+    assumption(kind: Tag<AssumptionKind>, anchors: List<Nat>) -> Assumption;
+    assumed_borrow(claims: List<Assumption>, mode: Tag<RefMode>, src: Owned<Place>, dst: Owned<Place>) -> Op;
+    assumed_read(claims: List<Assumption>, take: u8, src: Owned<Place>, dst: Owned<Place>) -> Op;
     type_aggregate(layout: Owned<Nat>) -> Ty;
     layout_array(element: Owned<Ty>, length: Owned<Nat>) -> Layout;
     layout_tuple(fields: List<Ty>) -> Layout;
@@ -625,6 +637,7 @@ constructors! {
     continuation(frame: Owned<Frame>, dst: Owned<Nat>, next: Owned<Nat>) -> Frame;
     running(stack: List<Frame>, updates: List<Cell>, cells: List<Cell>) -> Snapshot;
     aborted(body: Owned<Nat>, block: Owned<Nat>, op: Owned<Nat>, why: Tag<AbortReasonKind>) -> Snapshot;
+    false_assumption(body: Owned<Nat>, block: Owned<Nat>, op: Owned<Nat>, kind: Tag<AssumptionKind>) -> Snapshot;
     normal_exit(value: Owned<Cell>, updates: List<Cell>, cells: List<Cell>) -> Snapshot;
     begin_compare(image: Owned<Image>, args: Owned<Arguments>) -> Cursor;
     inputs(cursor: Owned<Cursor>) -> ValueArray;
@@ -637,6 +650,13 @@ constructors! {
 pub enum Report {}
 
 impl Owned<Report> {
+    pub fn failed_assumption(&self, kind: AssumptionKind) -> bool {
+        extern "C" {
+            fn sl_report_failed_assumption(report: Owned<Report>, kind: Tag<AssumptionKind>) -> u8;
+        }
+        unsafe { sl_report_failed_assumption(self.share(), kind.into()) != 0 }
+    }
+
     pub fn code(&self) -> u8 {
         extern "C" {
             fn sl_report_code(report: Owned<Report>) -> u8;

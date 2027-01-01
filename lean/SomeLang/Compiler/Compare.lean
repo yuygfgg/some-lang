@@ -50,6 +50,7 @@ inductive Snapshot where
   | running (stack : List Frame) (updates : List Cell) (cells : Array Cell)
   | returned (value : Cell) (updates : List Cell) (cells : Array Cell)
   | aborted (point : Point) (reason : AbortReason)
+  | falseAssumption (point : Point) (kind : AssumptionKind)
   deriving Repr, BEq
 
 private structure Numbering where
@@ -114,6 +115,7 @@ private def inspect : Runtime.Status → Readback Snapshot
     return .returned result updates (← storage s)
   | .stopped (.failed point (.abort reason)) => pure (.aborted point reason)
   | .stopped (.failed point (.assertionFailed _)) => pure (.aborted point .proofAssertion)
+  | .stopped (.failed point (.falseAssumption kind)) => pure (.falseAssumption point kind)
   | .stopped (.failed _ error) => throw error
 
 def snapshot (status : Runtime.Status) : Except Fault Snapshot :=
@@ -147,6 +149,8 @@ def snapshot (status : Runtime.Status) : Except Fault Snapshot :=
   Snapshot.returned value updates cells.toArray
 @[export sl_aborted] def aborted (body block operation : Nat) (reason : AbortReason) :=
   Snapshot.aborted ⟨body, block, operation⟩ reason
+@[export sl_false_assumption] def falseAssumption (body block operation : Nat) (kind : AssumptionKind) :=
+  Snapshot.falseAssumption ⟨body, block, operation⟩ kind
 
 @[export sl_abort_ProofAssertion] def assertion := AbortReason.proofAssertion
 @[export sl_abort_SourceAbort] def sourceAbort := AbortReason.sourceAbort

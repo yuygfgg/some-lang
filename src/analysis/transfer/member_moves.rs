@@ -3,17 +3,110 @@
 //! write through the same grant restores the same path.
 use super::*;
 
+fn through_holder<'a>(
+    shape: &ContextShape,
+    body: &'a TypedBody,
+    source: PlaceId,
+    holder: SlotId,
+) -> Option<&'a [Projection]> {
+    let path = &body.places[source];
+    if shape.direct_local_slot(path.base) != Some(holder)
+        || shape.slot_convention(holder) != Some(OwnershipConvention::Reference)
+    {
+        return None;
+    }
+    path.projections.strip_prefix(&[Projection::Dereference])
+}
+
 pub(super) fn selected(
     shape: &ContextShape,
     body: &TypedBody,
     source: PlaceId,
     holder: SlotId,
 ) -> bool {
-    let path = &body.places[source];
-    shape.direct_local_slot(path.base) == Some(holder)
-        && shape.slot_convention(holder) == Some(OwnershipConvention::Reference)
-        && matches!(path.projections.as_slice(), [Projection::Dereference, tail @ ..]
-            if tail.iter().all(|s| structural_step(s).is_some()))
+    through_holder(shape, body, source, holder)
+        .is_some_and(|path| path.iter().all(|s| structural_step(s).is_some()))
+}
+
+/// A compound update can introduce a short reborrow of a scalar
+/// field. Follow the unique grant chain back to the selected member.
+fn element_grant(
+    shape: &ContextShape,
+    body: &TypedBody,
+    may: &MaySet,
+    grant: LoanRoleId,
+    target: SlotId,
+) -> Option<(LoanRoleId, ProgramPoint)> {
+    for loan in grant_chain(may, grant, target) {
+        if !may.contains(&MayFact::live_loan(loan))
+            || pending(may).any(|(_, pending, _, _)| pending == loan)
+        {
+            return None;
+        }
+        let (at, source) = local_borrow_site(shape, body, loan)?;
+        match body.places[source].projections.as_slice() {
+            [Projection::Index(_)] if shape.independent_place(source) => return Some((loan, at)),
+            [Projection::Dereference, fields @ ..]
+                if shape.scalar_projections.contains(&source)
+                    && fields.iter().all(|s| structural_step(s).is_some()) => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// A move of a disjoint sibling can make an owner partial without
+/// changing the element behind this grant. An inner index belongs to
+/// the selected element and cannot identify a vacancy in the owner.
+pub(super) fn covers_read(
+    shape: &ContextShape,
+    body: &TypedBody,
+    (may, must): (&MaySet, &MustSet),
+    place: PlaceId,
+    (target, holder): (SlotId, Option<SlotId>),
+) -> bool {
+    let Some(holder) = holder else { return false };
+    if !array_slot(shape, target) && !shape.is_element_slot(target) {
+        return false;
+    }
+    let Some(path) = through_holder(shape, body, place, holder) else {
+        return false;
+    };
+    if !shape.independent_place(place)
+        || !must.contains(&MustFact::full(holder))
+        || !slot_may_hold_value(must, target)
+    {
+        return false;
+    }
+    if let Some((array, index)) = shape.element_slot_index(target) {
+        if may.contains(&MayFact::family_member_moved(
+            array,
+            FamilyMemberKey::Constant(index),
+        )) {
+            return false;
+        }
+    }
+    let structural = path.iter().all(|s| structural_step(s).is_some());
+    let grants = loans_held_by(may, holder);
+    for &grant in &grants {
+        let Some((origin, at)) = element_grant(shape, body, may, grant, target) else {
+            return false;
+        };
+        // Structural moves have explicit restoration records. A nested
+        // array or box must stay complete throughout the grant.
+        if structural || shape.loan_mode(origin) == Some(RefMode::Shared) {
+            continue;
+        }
+        let Some(OperationKind::Borrow { destination, .. }) =
+            body.operation_at(at).map(|op| &op.kind)
+        else {
+            return false;
+        };
+        if !borrow_feeds_only(shape, body, at, *destination, GrantUse::PreserveMember) {
+            return false;
+        }
+    }
+    !grants.is_empty()
 }
 
 /// A move or explicit drop through a descriptor must leave a vacancy
@@ -214,6 +307,7 @@ pub(super) fn check_access(
                 Code::VacancyViolation,
                 "restore the moved field before using the borrowed member",
             )
+            .with_check(Requirement::Restoration, CheckOutcome::Unproven)
             .with_declaration(body, source)
         };
         let Some(holder) = shape.direct_local_slot(prior.base) else {

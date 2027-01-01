@@ -4,7 +4,10 @@
 
 use super::*;
 use crate::analysis::prepare::resolve_place_value_type;
-use crate::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode, ResourceLimitCode, TypeCode};
+use crate::diagnostic::{
+    CapabilityCode, CheckOutcome, Diagnostic, DiagnosticCode, Requirement, ResourceLimitCode,
+    TypeCode,
+};
 use crate::ids::{BlockId, IdOverflow, PlaceId};
 use crate::types::{Definitions, TypeInterner, TypeSubstitution};
 
@@ -55,7 +58,8 @@ pub(crate) fn expand_projected_calls(
                     DiagnosticCode::Capability(CapabilityCode::InvalidTransfer),
                     message,
                     source.primary,
-                )]
+                )
+                .with_evidence(Requirement::Transfer, CheckOutcome::Unsupported)]
             };
             // These offsets are stable within owned inline storage. Dynamic addresses
             // and reference authority require the explicit source assignment lowering.

@@ -8,7 +8,7 @@ use crate::lean::callable::{concrete, Environments};
 use crate::lean::layout::{LayoutPath, Layouts};
 use crate::mir::{
     AggregateKind, ArgumentConvention, BodyKind, CallTarget, Constant, LocalRole, NumericType,
-    Operand, OperationKind as Op, Projection, TerminatorKind as Term, TypedBody,
+    Operand, Operation, OperationKind as Op, Projection, TerminatorKind as Term, TypedBody,
 };
 use crate::runtime::RuntimeProgram;
 use crate::source::SourceMap;
@@ -633,7 +633,7 @@ impl Graph<'_> {
             let mut spans = Vec::new();
             for op in &block.operations {
                 ops.push(
-                    self.operation(body, &op.kind, bindings)
+                    self.operation(body, op, bindings)
                         .map_err(|e| self.at(op.source, &e))?,
                 );
                 spans.push(self.location(op.source));
@@ -712,11 +712,19 @@ impl Graph<'_> {
     fn operation(
         &self,
         body: &TypedBody,
-        op: &Op,
+        op: &Operation,
         bindings: &TypeSubstitution,
     ) -> Result<Owned<lean::Op>> {
         let place = |p| self.place(body, bindings, p);
-        Ok(match *op {
+        let claims = || {
+            list(op.assumptions.iter().map(|claim| {
+                lean::assumption(
+                    claim.kind.into(),
+                    list(claim.anchors.iter().map(|id| nat(id.index()))),
+                )
+            }))
+        };
+        Ok(match op.kind {
             Op::ProofStart { site, .. } => lean::proof_start(nat(site.index())),
             Op::ProofAssert { site, condition } => {
                 lean::proof_assert(nat(site.index()), self.operand(condition)?)
@@ -730,11 +738,22 @@ impl Graph<'_> {
             Op::Copy {
                 source,
                 destination,
-            } => lean::copy(place(source)?, place(destination)?),
-            Op::Move {
+            }
+            | Op::Move {
                 source,
                 destination,
-            } => lean::move_value(place(source)?, place(destination)?),
+            } => {
+                let take = matches!(op.kind, Op::Move { .. });
+                let src = place(source)?;
+                let dst = place(destination)?;
+                if !op.assumptions.is_empty() {
+                    lean::assumed_read(claims(), take.into(), src, dst)
+                } else if take {
+                    lean::move_value(src, dst)
+                } else {
+                    lean::copy(src, dst)
+                }
+            }
             Op::Unary {
                 op,
                 argument,
@@ -808,7 +827,13 @@ impl Graph<'_> {
                 source,
                 mode,
                 destination,
-            } => lean::borrow(mode.into(), place(source)?, place(destination)?),
+            } => {
+                if op.assumptions.is_empty() {
+                    lean::borrow(mode.into(), place(source)?, place(destination)?)
+                } else {
+                    lean::assumed_borrow(claims(), mode.into(), place(source)?, place(destination)?)
+                }
+            }
         })
     }
 

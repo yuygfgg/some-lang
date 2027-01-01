@@ -6,6 +6,9 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum RegionSite {
     Borrow(ProgramPoint),
+    /// A non-invariant selection can refute a claim in this iteration.
+    /// It cannot authorize an access across iterations.
+    Iteration(ProgramPoint),
     Prefix(ProgramPoint),
     Suffix(ProgramPoint),
     Take(ProgramPoint, LocalId),
@@ -14,7 +17,11 @@ pub(crate) enum RegionSite {
 impl RegionSite {
     fn point(self) -> ProgramPoint {
         match self {
-            Self::Borrow(at) | Self::Prefix(at) | Self::Suffix(at) | Self::Take(at, _) => at,
+            Self::Borrow(at)
+            | Self::Iteration(at)
+            | Self::Prefix(at)
+            | Self::Suffix(at)
+            | Self::Take(at, _) => at,
         }
     }
 }
@@ -76,6 +83,26 @@ impl Region {
             tests.push(other.start.lt(end));
         }
         Bool::and(&tests)
+    }
+
+    /// Both selections have passed their bounds checks. If one extends
+    /// to the end of this same sequence, the other one's explicit end
+    /// must fit. An out-of-range input cannot witness separation.
+    fn overlap_on_success(&self, current: &Place, previous: &Self, old: &Place) -> Option<Bool> {
+        let open = |step: &Projection| matches!(step, Projection::Subslice { end: None, .. });
+        let a = open(current.sequence_selection()?);
+        let b = open(old.sequence_selection()?);
+        // Explicit bounds already use the root's coordinates. An open
+        // end can use the other selection's bound only in the same view.
+        if current.base != old.base && (a || b) {
+            return None;
+        }
+        let end = match (a, b) {
+            (true, false) => previous.end.as_ref()?,
+            (false, true) => self.end.as_ref()?,
+            _ => return Some(self.overlap(previous)),
+        };
+        Some(Bool::and(&[self.start.lt(end), previous.start.lt(end)]))
     }
 }
 
@@ -162,6 +189,30 @@ impl Proof<'_> {
         })
     }
 
+    fn must_overlap(
+        &mut self,
+        reach: &Bool,
+        current: (&Place, &Region),
+        (site, previous): (RegionSite, &Region),
+    ) -> bool {
+        let Some(
+            OperationKind::Borrow { source, .. }
+            | OperationKind::Move { source, .. }
+            | OperationKind::Drop { target: source, .. },
+        ) = self.body.operation_at(site.point()).map(|op| &op.kind)
+        else {
+            return false;
+        };
+        let old = &self.body.places[*source];
+        let (place, region) = current;
+        let Some(overlap) = region.overlap_on_success(place, previous, old) else {
+            return false;
+        };
+        self.conflict_queries
+            .check(self.solver, &[reach.clone(), overlap.not()])
+            == SatResult::Unsat
+    }
+
     pub(super) fn access(
         &mut self,
         state: &mut State,
@@ -177,11 +228,43 @@ impl Proof<'_> {
         let Some(region) = self.region(state, place) else {
             return;
         };
+        let selection = matches!(
+            self.body.operation_at(point).map(|op| &op.kind),
+            Some(OperationKind::Borrow { source, .. }
+                | OperationKind::Move { source, .. }
+                | OperationKind::Copy { source, .. }
+                | OperationKind::Drop { target: source, reason: crate::mir::CleanupReason::AssignmentOverwrite })
+                if *source == id
+        );
         for (&site, previous) in &state.regions {
-            if previous.base != region.base || site.point() == point || self.queries.0 == 0 {
+            if previous.base != region.base || site.point() == point {
                 continue;
             }
-            if self.check(&[state.reach.clone(), region.overlap(previous)]) != SatResult::Unsat {
+            let conflict = selection
+                && (region.end.is_some() || previous.end.is_some())
+                && self.conflict_queries.0 > 0
+                && match site {
+                    RegionSite::Borrow(_) | RegionSite::Iteration(_) => true,
+                    RegionSite::Take(at, _) => {
+                        state.unrepaired.contains(&at)
+                            && matches!(place.projections.as_slice(), [Projection::Index(_)])
+                    }
+                    _ => false,
+                };
+            let prove = !matches!(site, RegionSite::Iteration(_)) && self.queries.0 > 0;
+            if !prove && !conflict {
+                continue;
+            }
+            if !prove
+                || self.check(&[state.reach.clone(), region.overlap(previous)]) != SatResult::Unsat
+            {
+                if conflict && self.must_overlap(&state.reach, (place, &region), (site, previous)) {
+                    if let RegionSite::Take(at, index) = site {
+                        self.result.vacant_elements.insert((point, id), (at, index));
+                    } else {
+                        self.result.overlapping.insert((site.point(), point, id));
+                    }
+                }
                 continue;
             }
             match site {
@@ -191,17 +274,26 @@ impl Proof<'_> {
                     if let [Projection::Index(b)] = place.projections.as_slice() {
                         if self.selections.contains(&a) && self.selections.contains(b) {
                             self.result.distinct_members.insert((a, *b));
+                            if let Some(position) = previous.start.as_u64() {
+                                self.result.excluded_positions.insert((*b, position));
+                            }
                         }
                     }
                 }
                 RegionSite::Borrow(_) | RegionSite::Prefix(_) | RegionSite::Suffix(_) => {
                     self.result.disjoint.insert((site, point, id));
                 }
+                RegionSite::Iteration(_) => unreachable!("no cross-iteration separation"),
             }
         }
         if let Some(site) = remember {
             if !cyclic || region.invariant(self.body, state, place) {
+                if let RegionSite::Take(origin, _) = site {
+                    state.unrepaired.insert(origin);
+                }
                 state.regions.insert(site, region);
+            } else if let RegionSite::Borrow(origin) = site {
+                state.regions.insert(RegionSite::Iteration(origin), region);
             }
         }
     }

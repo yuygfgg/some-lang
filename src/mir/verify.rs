@@ -30,7 +30,7 @@ use super::body::{
 };
 use super::frames::{FrameLayout, FrameLayouts};
 use super::place::{Operand, Place, Projection};
-use super::ConstantPool;
+use super::{Assumption, ConstantPool};
 
 mod cursor;
 mod proof;
@@ -485,6 +485,16 @@ impl<'a> VerifyContext<'a> {
         issues: &mut Vec<Issue>,
     ) {
         let source = operation.source;
+        if let Err((span, message)) = Assumption::validate_all(
+            &operation.assumptions,
+            &operation.kind,
+            &body.locals,
+            &body.places,
+            self.types,
+            self.definitions,
+        ) {
+            issues.push(Issue::new(SourceRef::new(span), message));
+        }
         match &operation.kind {
             OperationKind::ProofStart { .. } => {}
             OperationKind::ProofAssert { condition, .. } => {

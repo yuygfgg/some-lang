@@ -7,6 +7,61 @@ mod proofs;
 use proofs::{accept, cli, reject};
 
 #[test]
+fn a_reach_proof_evaluates_the_selected_cell_before_a_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let source = r#"
+        fn sum(i: usize, j: usize) -> i64 {
+            let a = [3, 7];
+            let first = move a[i];
+            let second = unsafe { assume_initialized(move a[j]) };
+            first + second
+        }
+        fn main() -> void {
+            let result = sum(0, 1);
+            #done;
+        }
+        prove { reach main#done; }
+    "#;
+    fs::write(dir.join("main.lang"), source).unwrap();
+    accept(cli(dir, &["proof", "init", "main.lang"]));
+    accept(cli(dir, &["check", "main.lang"]));
+    fs::write(
+        dir.join("main.lang"),
+        source.replace("sum(0, 1)", "sum(0, 0)"),
+    )
+    .unwrap();
+    reject(cli(dir, &["check", "main.lang"]), "P002", "falseAssumption");
+}
+
+#[test]
+fn a_reach_proof_checks_every_named_borrow_assumption() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let source = r#"
+        fn adjust(a: &mut [i64], i: usize, j: usize, k: usize) -> void {
+            let x = &a[i];
+            let y = &a[j];
+            let z = unsafe { assume_disjoint(x, y, &mut a[k]) };
+            *z += *x + *y;
+        }
+        fn main() -> void {
+            let @a = [1, 2, 3];
+            adjust(&mut a[..], 0, 0, 1);
+            #done;
+        }
+        prove { reach main#done; }
+    "#;
+    fs::write(dir.join("main.lang"), source).unwrap();
+    accept(cli(dir, &["proof", "init", "main.lang"]));
+    accept(cli(dir, &["check", "main.lang"]));
+    // Only the second named reference conflicts with the write. The same
+    // generated proof must fail when the claim no longer holds.
+    fs::write(dir.join("main.lang"), source.replace("0, 0, 1", "0, 1, 1")).unwrap();
+    reject(cli(dir, &["check", "main.lang"]), "P002", "falseAssumption");
+}
+
+#[test]
 fn expansion_preserves_the_module_that_owns_a_precondition() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();

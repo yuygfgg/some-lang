@@ -6,7 +6,8 @@ import SomeLang.Runtime.Extensions
 namespace SomeLang.Runtime
 
 def destination? : Op → Option Place
-  | .constant _ p | .copy _ p | .move _ p | .borrow _ _ p | .construct _ _ p
+  | .constant _ p | .copy _ p | .move _ p | .borrow _ _ p | .assumedBorrow _ _ _ p
+  | .assumedRead _ _ _ p | .construct _ _ p
   | .unary _ _ p | .binary _ _ _ p | .convert _ _ p => some p
   | _ => none
 
@@ -22,12 +23,20 @@ def operation (hooks : Hooks) (op : Op) : Eval Unit := do
     scheduleCleanup [id] [.retire id]
   | .checkPlace p => let _ ← resolve p
   | .constant v p => install (← resolve p) (← literal v)
-  | .copy p q => copyValue (← resolve p) (← resolve q)
-  | .move p q =>
-    moveValue (← resolve p) (← resolve q)
-    vacateTuple p
-  | .borrow mode p q =>
+  | .copy p q | .move p q | .assumedRead _ _ p q =>
     let src ← resolve p
+    if let .assumedRead claims .. := op then
+      for claim in claims do checkSelection claim.kind claim.anchors src
+    let dst ← resolve q
+    match op with
+    | .move .. | .assumedRead _ true .. =>
+      moveValue src dst
+      vacateTuple p
+    | _ => copyValue src dst
+  | .borrow mode p q | .assumedBorrow _ mode p q =>
+    let src ← resolve p
+    if let .assumedBorrow claims .. := op then
+      for claim in claims do checkSelection claim.kind claim.anchors src
     let dst ← resolve q
     install dst (.ref (← borrow src mode))
   | .construct tag args p => construct (← resolve p) tag args

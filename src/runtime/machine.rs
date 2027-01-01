@@ -729,6 +729,17 @@ impl<'a> Machine<'a> {
         body: &TypedBody,
         operation: &Operation,
     ) -> ExecResult<()> {
+        // Resolve the place once. A failed bound precedes any claim about
+        // the selected cells. A move checks the claim before taking them.
+        let selection = |machine: &mut Self, place| -> ExecResult<PlaceRef> {
+            let selected = machine.resolve_place(body, index, place)?;
+            if machine.resource_checks {
+                for claim in &operation.assumptions {
+                    machine.check_selection(index, claim, &selected)?;
+                }
+            }
+            Ok(selected)
+        };
         match &operation.kind {
             OperationKind::ProofStart { .. } => Ok(()),
             OperationKind::ProofAssert { condition, .. } => {
@@ -778,7 +789,7 @@ impl<'a> Machine<'a> {
                 source,
                 destination,
             } => {
-                let source = self.resolve_place(body, index, *source)?;
+                let source = selection(self, *source)?;
                 let destination_ref = self.resolve_place(body, index, *destination)?;
                 self.copy_place(&source, &destination_ref, operation.source.primary)
             }
@@ -787,7 +798,7 @@ impl<'a> Machine<'a> {
                 destination,
             } => {
                 let source_place = *source;
-                let source = self.resolve_place(body, index, source_place)?;
+                let source = selection(self, source_place)?;
                 let destination_ref = self.resolve_place(body, index, *destination)?;
                 self.move_place(&source, &destination_ref, operation.source.primary)?;
                 self.vacate_emptied_aggregate(index, body, source_place)
@@ -797,7 +808,7 @@ impl<'a> Machine<'a> {
                 mode,
                 destination,
             } => {
-                let source = self.resolve_place(body, index, *source)?;
+                let source = selection(self, *source)?;
                 let destination_ref = self.resolve_place(body, index, *destination)?;
                 self.borrow_place(&source, *mode, &destination_ref, operation.source.primary)
             }

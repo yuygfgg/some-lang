@@ -2,7 +2,7 @@
 //! Splits delegate two disjoint grants over the original element cells.
 
 use super::*;
-use crate::mir::CallArgument;
+use crate::mir::{Assumption, AssumptionKind, CallArgument};
 
 fn invalid(message: &str) -> InterpreterError {
     RuntimeError::new(RuntimeErrorKind::InvalidLayout, message).into()
@@ -143,6 +143,76 @@ impl SequenceRef {
 }
 
 impl Machine<'_> {
+    /// Inspect the selected cells without reading through the named loans.
+    pub(super) fn check_selection(
+        &self,
+        index: usize,
+        claim: &Assumption,
+        selected: &PlaceRef,
+    ) -> ExecResult<()> {
+        let invalid = || {
+            RuntimeError::new(
+                RuntimeErrorKind::TypeMismatch,
+                "invalid binding for an array selection assumption",
+            )
+        };
+        let violated = |message| {
+            ResourceError::new(
+                ResourceErrorKind::FalseAssumption {
+                    kind: claim.kind,
+                    span: claim.span,
+                },
+                message,
+            )
+        };
+        match (claim.kind, claim.anchors.as_ref()) {
+            (AssumptionKind::Initialized, []) => {
+                for cell in self.storage.access_footprint(selected.cell) {
+                    if self.storage.cell(cell).is_some_and(|c| !c.is_present()) {
+                        return Err(violated(
+                            "`assume_initialized` failed because the selected element is not fully initialized",
+                        ).into());
+                    }
+                }
+            }
+            (AssumptionKind::Disjoint, anchors) if !anchors.is_empty() => {
+                for &anchor in anchors {
+                    let cell = self.local_cell(index, anchor)?;
+                    let RuntimeValue::Reference(previous) = self.storage.value(cell)? else {
+                        return Err(invalid().into());
+                    };
+                    self.validate_reference(previous)?;
+                    // An empty slice keeps a descriptor but selects no cells.
+                    let cells = previous
+                        .elements
+                        .as_deref()
+                        .unwrap_or_else(|| std::slice::from_ref(&previous.target.cell));
+                    if cells.iter().any(|cell| selected.footprint.contains(cell)) {
+                        return Err(violated(
+                            "`assume_disjoint` failed because the selections overlap",
+                        )
+                        .into());
+                    }
+                }
+            }
+            (AssumptionKind::Target, &[anchor]) => {
+                let cell = self.local_cell(index, anchor)?;
+                let RuntimeValue::Array(owner) = self.storage.value(cell)? else {
+                    return Err(invalid().into());
+                };
+                // Moving a dynamic array handle preserves the backing allocation.
+                if owner.allocation != selected.allocation {
+                    return Err(violated(
+                        "`assume_target` failed because the slice comes from a different array",
+                    )
+                    .into());
+                }
+            }
+            _ => return Err(invalid().into()),
+        }
+        Ok(())
+    }
+
     pub(super) fn execute_sequence(
         &mut self,
         kind: IntrinsicKind,

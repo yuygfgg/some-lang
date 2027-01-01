@@ -611,7 +611,7 @@ impl Fragment {
             prev = range.end;
             parts.push(Origin {
                 range,
-                kind: span.map_or(OriginKind::Fresh(header), OriginKind::Copied),
+                kind: span.map_or(OriginKind::Fresh(header), OriginKind::Spliced),
             });
         }
         if prev < start + self.text.len() || parts.is_empty() {
@@ -631,7 +631,7 @@ impl Fragment {
         let parts = self.segments(0, header);
         if parts
             .iter()
-            .any(|part| !matches!(part.kind, OriginKind::Copied(_)))
+            .any(|part| !matches!(part.kind, OriginKind::Spliced(_)))
         {
             let id = sources
                 .add_expanded_file(
@@ -644,7 +644,7 @@ impl Fragment {
                 .into_iter()
                 .map(|o| {
                     let source = match o.kind {
-                        OriginKind::Copied(source) => source,
+                        OriginKind::Spliced(source) => source,
                         _ => Span::new(id, o.range.start as u32, o.range.end as u32),
                     };
                     (o.range, Some(source))

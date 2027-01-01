@@ -17,7 +17,7 @@ use crate::ids::{
     BlockId, BodyId, CleanupSetId, DefId, FrameStateId, PlaceId, ProgramPoint, ScopeId,
     SignatureId, SourceRef, SymbolId,
 };
-use crate::mir::body::{Body, OperationKind, SignatureTable};
+use crate::mir::body::{Assumption, Body, OperationKind, SignatureTable};
 use crate::mir::ConstantPool;
 use crate::types::infer::{FloatLiteralInfo, InferenceResult, RequestKey, TypeTerm};
 
@@ -28,23 +28,33 @@ pub struct DraftOperation {
     pub source: SourceRef,
     /// Either an already-concrete operation or a compact unresolved request.
     pub kind: DraftOpKind,
+    /// Claims on one access in evaluation order.
+    pub assumptions: Box<[Assumption]>,
 }
 
 impl DraftOperation {
     /// Construct a draft operation from an already-concrete operation.
-    pub const fn concrete(source: SourceRef, kind: OperationKind) -> Self {
+    pub fn concrete(source: SourceRef, kind: OperationKind) -> Self {
         Self {
             source,
             kind: DraftOpKind::Concrete(kind),
+            assumptions: Box::default(),
         }
     }
 
     /// Construct a draft operation from an unresolved request.
-    pub const fn unresolved(source: SourceRef, request: UnresolvedOp) -> Self {
+    pub fn unresolved(source: SourceRef, request: UnresolvedOp) -> Self {
         Self {
             source,
             kind: DraftOpKind::Unresolved(request),
+            assumptions: Box::default(),
         }
+    }
+
+    /// Keep the claims on their access while the value type is still unknown.
+    pub(crate) fn with_assumptions(mut self, claims: Box<[Assumption]>) -> Self {
+        self.assumptions = claims;
+        self
     }
 
     /// Borrow the concrete operation kind, when this operation is final.

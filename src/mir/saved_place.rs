@@ -7,7 +7,7 @@ use super::{
     ArgumentConvention, CallTarget, LocalRole, Operand, OperationKind, Place, Projection,
     TerminatorKind, TypedBody,
 };
-use crate::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
+use crate::diagnostic::{CapabilityCode, CheckOutcome, Diagnostic, DiagnosticCode, Requirement};
 use crate::ids::{BlockId, BodyId, LocalId, PlaceId, Span};
 use crate::types::{Definitions, RefMode, TypeInterner, TypeKind};
 
@@ -502,7 +502,8 @@ pub(super) fn check(
                 DiagnosticCode::Capability(CapabilityCode::InvalidatedDestination),
                 "the right-hand side may invalidate the assignment destination before the write",
                 span,
-            );
+            )
+            .with_evidence(Requirement::AddressStable, CheckOutcome::Unproven);
             if let Some(lhs) = assignment.lhs {
                 diagnostic = diagnostic.with_related(
                     lhs,

@@ -104,7 +104,7 @@ pub(crate) fn loan_origin(
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Access {
+pub(super) enum Access {
     Read,
     Move,
     Borrow(RefMode),
@@ -131,7 +131,7 @@ impl Access {
     }
 }
 
-fn borrow_conflict(
+pub(super) fn borrow_conflict(
     shape: &ContextShape,
     body: &TypedBody,
     loan: LoanRoleId,
@@ -196,6 +196,23 @@ impl Consumption {
             Self::Drop => "value dropped here",
         }
     }
+}
+
+/// A snapshot of the actual index identifies the operation even when
+/// the earlier access used a different, offset slice of the owner.
+pub(super) fn vacancy_origin(
+    body: &TypedBody,
+    point: ProgramPoint,
+) -> Option<(Span, &'static str)> {
+    let kind = match body.operation_at(point)?.kind {
+        OperationKind::Move { .. } => Consumption::Move,
+        OperationKind::Drop {
+            reason: CleanupReason::ExplicitDrop,
+            ..
+        } => Consumption::Drop,
+        _ => return None,
+    };
+    Some((body.source_span(point)?, kind.label()))
 }
 
 /// Follow reached predecessors back to a move or explicit drop, stopping at
@@ -303,6 +320,12 @@ impl Explanation<'_> {
         element: bool,
     ) -> FailureReason {
         let place = &self.body.places[id];
+        let witness = self
+            .shape
+            .proofs()
+            .vacant_elements
+            .get(&(self.point, id))
+            .and_then(|&(at, _)| vacancy_origin(self.body, at));
         let prior = prior_consumption(self.shape, self.body, self.point, place, self.history);
         let vacant = self.must.contains(&MustFact::vacant(slot))
             || self.must.contains(&MustFact::field_vacant(slot));
@@ -353,10 +376,15 @@ impl Explanation<'_> {
         FailureReason {
             code,
             message,
-            origin: prior
-                .and_then(|(point, kind)| Some((self.body.source_span(point)?, kind.label())))
+            origin: witness
+                .or_else(|| {
+                    prior.and_then(|(point, kind)| {
+                        Some((self.body.source_span(point)?, kind.label()))
+                    })
+                })
                 .or_else(|| declaration(self.body, place.base)),
             note: Some(note),
+            evidence: None,
             imported_loan: None,
         }
     }
@@ -381,6 +409,7 @@ impl Explanation<'_> {
                 message: format!("cannot {} this value because the reference or index does not identify a unique live target", access.verb()),
                 origin: declaration(body, place.base),
                 note: Some("use the value inside the branch where its target is known"),
+                evidence: None,
                 imported_loan: None,
             });
         };
@@ -401,14 +430,12 @@ impl Explanation<'_> {
             }
         }
         if !matches!(access, Access::Write | Access::EndScope) {
-            let family = element_family_base(shape, body, may, must, id).unwrap_or(slot);
             let exposes_elements = matches!(access, Access::Borrow(RefMode::Shared))
                 || (matches!(access, Access::Borrow(RefMode::Exclusive))
                     && place
                         .iter_projections()
                         .any(|p| matches!(p, Projection::Subslice { .. })));
-            let element = place_family_access_conflicts(shape, body, may, must, id)
-                || element_place_conflicts(shape, body, may, must, id, family)
+            let element = selected_vacancy(shape, body, may, must, id, slot).is_some()
                 || (exposes_elements
                     && selected_element_may_be_vacant(shape, must, may, slot, None)
                     && !subslice_excludes_holes(shape, must, may, place, slot, holder));
@@ -460,6 +487,7 @@ pub(super) fn cleanup_failure(
                 Code::VacancyViolation,
                 "the borrowed member still has a moved field at the end of this scope",
             )
+            .with_check(Requirement::Restoration, CheckOutcome::Unproven)
             .with_declaration(body, root)
             .with_note("restore the field through the same reference on every path");
         }
@@ -470,7 +498,8 @@ pub(super) fn cleanup_failure(
             return reason;
         }
         if let Some(loan) = conflicting_loan(shape, may, must, slot, holder, true) {
-            return borrow_conflict(shape, body, loan, Access::EndScope);
+            return borrow_conflict(shape, body, loan, Access::EndScope)
+                .with_check(Requirement::NoConflictingLoan, CheckOutcome::Unproven);
         }
     }
     FailureReason {
@@ -478,6 +507,7 @@ pub(super) fn cleanup_failure(
         message: "cannot destroy a value while an external borrow survives".into(),
         origin: body.place(root).and_then(|p| declaration(body, p.base)),
         note: Some("end the borrow before leaving this scope"),
+        evidence: None,
         imported_loan: None,
     }
 }
@@ -496,6 +526,7 @@ fn frame_drop_failure(
                 Code::VacancyViolation,
                 "the yielded reference leaves a generator value uninitialized",
             )
+            .with_check(Requirement::Restoration, CheckOutcome::Unproven)
             .with_loan(shape, body, loan)
             .with_note("restore the value through the reference before the borrow ends"),
         );
@@ -506,6 +537,7 @@ fn frame_drop_failure(
             Code::GeneratorBorrow,
             "cannot destroy a generator while a yielded value still borrows its frame",
         )
+        .with_check(Requirement::Generator, CheckOutcome::Unproven)
         .with_yielded_borrow(shape, body, may, loan)
         .with_note(
             "drop the yielded value and any references to it before destroying the generator",
@@ -612,6 +644,7 @@ pub(super) fn operation_failure(
                 message: "a reference may outlive the storage of this local".into(),
                 origin: declaration(body, local),
                 note: None,
+                evidence: None,
                 imported_loan: None,
             }
         }
@@ -656,6 +689,7 @@ pub(super) fn pinned_array() -> FailureReason {
         Code::ConflictingBorrow,
         "cannot change the array while its elements must stay at their current addresses",
     )
+    .with_check(Requirement::AddressStable, CheckOutcome::Unproven)
     .with_note("end references to the elements and any outstanding yielded views first")
 }
 
@@ -670,6 +704,7 @@ pub(super) fn missing_array_element(
         Code::PartialInitialization,
         "cannot remove an array element that may have been moved or dropped",
     )
+    .with_check(Requirement::Initialized, CheckOutcome::Unproven)
     .with_note("restore the missing element or remove a different, provably initialized index");
     let base = shape
         .direct_locals()
@@ -696,7 +731,8 @@ impl IntrinsicCall {
             Array => FailureReason::new(Code::InvalidTransfer, "cannot initialize the new array here"),
             Boxed => FailureReason::new(Code::InvalidTransfer, "cannot move an uninitialized or borrowed value into a box"),
             Unbox => FailureReason::new(Code::InvalidTransfer, "cannot unbox this value unless the payload is initialized and can move without invalidating references"),
-            MatrixFromValues => FailureReason::new(Code::ConflictingBorrow, "cannot move the array into a matrix while its elements may still be borrowed"),
+            MatrixFromValues => FailureReason::new(Code::ConflictingBorrow, "cannot move the array into a matrix while its elements may still be borrowed")
+                .with_note("end element and slice borrows before moving the elements into matrix storage"),
             MatrixRows => FailureReason::new(Code::MissingPermission, "`matrix_rows` needs exclusive access to one initialized matrix"),
             RowCount | ColumnCount => FailureReason::new(Code::MissingPermission, "cannot read the dimensions of an unavailable row view"),
             SplitRows => FailureReason::new(Code::InvalidRowView, "`split_rows` requires an owned row view with no outstanding element borrows"),
@@ -728,23 +764,26 @@ pub(crate) fn callable_failure(
     point: ProgramPoint,
     callable: PlaceId,
     history: Option<&PointStates>,
+    evidence: CheckEvidence<LocalId>,
 ) -> FailureReason {
     let place = &body.places[callable];
-    if let Some((span, kind)) = prior_consumption(shape, body, point, place, history)
+    let reason = if let Some((span, kind)) = prior_consumption(shape, body, point, place, history)
         .and_then(|(from, kind)| Some((body.source_span(from)?, kind)))
     {
-        return FailureReason::new(
+        FailureReason::new(
             kind.code(),
             "cannot call a function value that may have been moved or dropped",
         )
         .with_origin(span, kind.label())
-        .with_note("call the function before consuming it or call it through its new owner");
-    }
-    FailureReason::new(
-        Code::UninitializedValue,
-        "this function value must be initialized and owned before it can be called",
-    )
-    .with_declaration(body, callable)
+        .with_note("call the function before consuming it or call it through its new owner")
+    } else {
+        FailureReason::new(
+            Code::UninitializedValue,
+            "this function value must be initialized and owned before it can be called",
+        )
+        .with_declaration(body, callable)
+    };
+    reason.with_check(evidence.requirement, evidence.outcome)
 }
 
 pub(crate) fn restoration_failure(
@@ -754,6 +793,7 @@ pub(crate) fn restoration_failure(
     label: ExitLabel,
 ) -> FailureReason {
     let mut reason = FailureReason::new(Code::VacancyViolation, "the function returned without restoring the borrowed target")
+        .with_check(Requirement::Restoration, CheckOutcome::Unproven)
         .with_note(match label {
             ExitLabel::Err => "restore the borrowed value on the `Err` path too, unless the parameter and argument both permit vacancy",
             ExitLabel::Ok => "restore every borrowed value before returning `Ok`, including those passed as `vacant`",
@@ -783,7 +823,11 @@ pub(crate) fn call_failure(
     let mut visible_arguments = arguments
         .iter()
         .filter(|a| a.convention != crate::mir::ArgumentConvention::CallableEnvironment);
-    let (slot, code) = match error.feature {
+    let boundary_failure = |requirement, outcome| {
+        FailureReason::new(Code::InvalidTransfer, error.feature.to_string())
+            .with_check(requirement, outcome)
+    };
+    let (slot, code, requirement, outcome) = match error.feature {
         MissingVacancyOptIn { index } | VacancyNotPermitted { index } => {
             let mut reason = if matches!(error.feature, MissingVacancyOptIn { .. }) {
                 FailureReason::new(Code::VacancyViolation, format!("argument {} must be marked `vacant` because the function may leave it uninitialized on error", index + 1))
@@ -799,17 +843,57 @@ pub(crate) fn call_failure(
             {
                 reason = reason.with_origin(local.source.primary, "argument supplied here");
             }
-            return reason;
+            return reason.with_check(Requirement::VacancyContract, CheckOutcome::Violated);
         }
         BorrowedCallable { loan } => {
-            return borrow_conflict(shape, body, loan, Access::Borrow(RefMode::Exclusive));
+            return borrow_conflict(shape, body, loan, Access::Borrow(RefMode::Exclusive))
+                .with_check(Requirement::NoConflictingLoan, CheckOutcome::Unproven);
         }
-        MissingFull { slot } => (slot, Code::UninitializedValue),
-        MissingAuthority { slot } => (slot, Code::InvalidTransfer),
-        MissingReferenceTarget { slot } | MissingRead { slot } | MissingWrite { slot } => {
-            (slot, Code::MissingPermission)
+        MissingFull { slot } => (
+            slot,
+            Code::UninitializedValue,
+            Requirement::Initialized,
+            CheckOutcome::Unproven,
+        ),
+        MissingAuthority { slot } => (
+            slot,
+            Code::InvalidTransfer,
+            Requirement::Ownership,
+            CheckOutcome::Unproven,
+        ),
+        MissingReferenceTarget { slot } => (
+            slot,
+            Code::MissingPermission,
+            Requirement::LiveDescriptor,
+            CheckOutcome::Unresolved,
+        ),
+        MissingRead { slot } => (
+            slot,
+            Code::MissingPermission,
+            Requirement::ReadPermission,
+            CheckOutcome::Unproven,
+        ),
+        MissingWrite { slot } => (
+            slot,
+            Code::MissingPermission,
+            Requirement::WritePermission,
+            CheckOutcome::Unproven,
+        ),
+        ArityMismatch { .. } | TypeArgumentArityMismatch { .. } => {
+            return boundary_failure(Requirement::CallSignature, CheckOutcome::Violated);
         }
-        _ => return FailureReason::new(Code::InvalidTransfer, error.feature.to_string()),
+        UnknownLocal { .. } | UnknownPlace { .. } => {
+            return boundary_failure(Requirement::Transfer, CheckOutcome::Unresolved);
+        }
+        AmbiguousCallableTarget => {
+            return boundary_failure(Requirement::Capture, CheckOutcome::Unresolved);
+        }
+        UnsupportedConstant { .. }
+        | UnsupportedCallableEnvironment
+        | UnsupportedCallPoint
+        | UnreachableCaller => {
+            return boundary_failure(Requirement::Transfer, CheckOutcome::Unsupported);
+        }
     };
     for (index, argument) in visible_arguments.enumerate() {
         let Some(local) = argument.operand.as_local() else {
@@ -842,7 +926,7 @@ pub(crate) fn call_failure(
             reason =
                 reason.with_note("initialize the entire value before passing it to this function");
         }
-        return reason;
+        return reason.with_check(requirement, outcome);
     }
-    FailureReason::new(code, error.feature.to_string())
+    FailureReason::new(code, error.feature.to_string()).with_check(requirement, outcome)
 }

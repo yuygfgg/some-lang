@@ -35,7 +35,7 @@ use super::draft::{DraftBody, DraftOpKind, DraftProgram, UnresolvedOp};
 use super::frames::{FrameLayout, FrameLayouts, FrameSlot, FrameState};
 use super::place::{Place, Projection};
 use super::verify::VerifyContext;
-use super::ConstantPool;
+use super::{Assumption, ConstantPool};
 
 /// Structural classification for each finalization diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,11 +461,22 @@ fn finalize_body(
         for (index, operation) in block.operations.iter().enumerate() {
             let operation_index = u32::try_from(index).unwrap_or(u32::MAX);
             let point = ProgramPoint::new(block_id, operation_index);
+            let start = operations.len();
             match &operation.kind {
                 DraftOpKind::Concrete(kind) => {
                     operations.push(Operation::new(operation.source, kind.clone()));
                 }
                 DraftOpKind::Unresolved(request) => {
+                    if !operation.assumptions.is_empty()
+                        && !matches!(request, UnresolvedOp::ReadPlace { .. })
+                    {
+                        diagnostics.push(Diagnostic::new(
+                            DiagnosticCode::Internal(InternalCode::InvariantViolation),
+                            "only a place read can carry an assumption through inference",
+                            operation.source.primary,
+                        ));
+                        continue;
+                    }
                     if let Err(MaterializeError::Unbound(variable)) = resolve_request(
                         request,
                         requests,
@@ -489,6 +500,35 @@ fn finalize_body(
                             diagnostics.push_recovery(unresolved_type_diagnostic(span, variable));
                         }
                     }
+                }
+            }
+            // An implicit read must pass its ordinary copyability check.
+            // A failed read emits a diagnostic and no operation.
+            if !operation.assumptions.is_empty() {
+                let [typed] = &mut operations[start..] else {
+                    if operations.len() != start {
+                        diagnostics.push(Diagnostic::new(
+                            DiagnosticCode::Internal(InternalCode::InvariantViolation),
+                            "the assumed access must produce a single operation",
+                            operation.source.primary,
+                        ));
+                    }
+                    continue;
+                };
+                match Assumption::validate_all(
+                    &operation.assumptions,
+                    &typed.kind,
+                    &typed_locals,
+                    &places,
+                    Some(types),
+                    Some(definitions),
+                ) {
+                    Ok(()) => typed.assumptions = operation.assumptions.clone(),
+                    Err((span, message)) => diagnostics.push(Diagnostic::new(
+                        DiagnosticCode::Type(TypeCode::Mismatch),
+                        message,
+                        span,
+                    )),
                 }
             }
         }

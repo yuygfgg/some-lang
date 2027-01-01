@@ -17,6 +17,29 @@ fn rejects(source: &str, code: CapabilityCode) {
 }
 
 #[test]
+fn an_explicit_field_drop_through_an_element_grant_requires_repair() {
+    let source = r#"
+        struct R { x: i64; y: i64; }
+        fn edit(j: usize) -> void {
+            let @values = [R { x: 1, y: 4 }, R { x: 3, y: 6 }];
+            let item = &mut values[j];
+            drop (*item).x;
+            let other = (*item).y;
+            (*item).x = other + 1;
+            if ((*item).x != other + 1) { abort(); }
+        }
+        fn main() -> void { edit(0); edit(1); }
+    "#;
+    program::run("restore_dropped_field.lang", source);
+    for wrong in ["", "(*item).y = other + 1;", "drop (*item).x;"] {
+        rejects(
+            &source.replace("(*item).x = other + 1;", wrong),
+            CapabilityCode::VacancyViolation,
+        );
+    }
+}
+
+#[test]
 fn copying_an_optional_reference_keeps_the_callers_member_path() {
     let source = r#"
 struct Item { r: Option<&i64>; }
@@ -392,4 +415,103 @@ fn main() -> void {
             CapabilityCode::VacancyViolation,
         );
     }
+}
+
+#[test]
+fn a_conditional_field_move_through_an_element_reference_must_be_repaired() {
+    for (declaration, value, field) in [
+        ("let @a =", "R { x: 7, y: 9 }", "(*item).x"),
+        ("let @a: [R; 2] =", "R { x: 7, y: 9 }", "(*item).x"),
+        ("let @a =", "boxed(R { x: 7, y: 9 })", "(**item).x"),
+        (
+            "let @a: [Box<R>; 2] =",
+            "boxed(R { x: 7, y: 9 })",
+            "(**item).x",
+        ),
+        (
+            "let @a =",
+            "[R { x: 7, y: 9 }, R { x: 11, y: 13 }]",
+            "(*item)[0].x",
+        ),
+        (
+            "let @a: [Array<R>; 2] =",
+            "[R { x: 7, y: 9 }, R { x: 11, y: 13 }]",
+            "(*item)[0].x",
+        ),
+        ("let @a =", "(7, 10)", "(*item).0"),
+        ("let @a: [(i64, i64); 2] =", "(7, 10)", "(*item).0"),
+    ] {
+        for vacate in ["let old = move {field};", "drop {field};"] {
+            for access in [
+                "let value = {field};",
+                "let value = &{field}; drop value;",
+                "drop {field};",
+            ] {
+                let vacate = vacate.replace("{field}", field);
+                let access = access.replace("{field}", field);
+                let source = format!(
+                    "struct R {{ x: i64; y: i64; }}
+                     fn edit(i: usize) -> void {{
+                         {declaration} [{value}, {value}];
+                         let item = &mut a[1];
+                         if (i == 0) {{ {vacate} }}
+                         {access}
+                     }}
+                     fn main() -> void {{ edit(0); edit(1); }}"
+                );
+                rejects(&source, CapabilityCode::PartialInitialization);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_possible_field_vacancy_preserves_other_fields_and_accepts_repair() {
+    let repaired = r#"
+        struct R { x: i64; y: i64; }
+        fn edit(i: usize) -> i64 {
+            let @a = [R { x: 1, y: 4 }, R { x: 3, y: 6 }];
+            let item = &mut a[1];
+            if (i == 0) {
+                let old = move (*item).x;
+                (*item).x = old;
+            }
+            (*item).x + (*item).y
+        }
+        fn main() -> void {
+            if (edit(0) != 9 || edit(1) != 9) { abort(); }
+        }
+    "#;
+    program::run("conditional_field_repair.lang", repaired);
+
+    let sibling = r#"
+        struct R { x: i64; y: i64; }
+        fn edit(i: usize) -> i64 {
+            let @a = [R { x: 1, y: 4 }, R { x: 3, y: 6 }];
+            let item = &mut a[1];
+            if (i == 0) { let old = move (*item).x; }
+            (*item).y
+        }
+        fn main() -> void {
+            if (edit(0) != 6 || edit(1) != 6) { abort(); }
+        }
+    "#;
+    program::run("conditional_field_sibling.lang", sibling);
+
+    let early_return = r#"
+        struct R { x: i64; y: i64; }
+        fn edit(i: usize) -> i64 {
+            let @a = [R { x: 1, y: 4 }, R { x: 3, y: 6 }];
+            let item = &mut a[1];
+            if (i == 0) {
+                let old = move (*item).x;
+                return old;
+            }
+            (*item).x
+        }
+        fn main() -> void {
+            if (edit(0) != 3 || edit(1) != 3) { abort(); }
+        }
+    "#;
+    program::run("conditional_field_return.lang", early_return);
 }
