@@ -646,6 +646,44 @@ fn main() -> void {
 }
 
 #[test]
+fn a_length_wrapper_must_not_read_or_expose_a_missing_element() {
+    let source = r#"
+        fn size(xs: &[i64]) -> usize { len(xs) }
+        fn count(xs: &[i64]) -> usize { size(xs) }
+        fn main() -> void {
+            let @a = [1, 2, 3];
+            let x = move a[1];
+            if (count(&a[..]) != 3) { abort(); }
+            drop x;
+        }
+    "#;
+    accepts_and_runs("hole_length.lang", source);
+    accepts_and_runs(
+        "hole_reborrow.lang",
+        &source.replace("size(xs)", "size(&*xs)"),
+    );
+    let by_array = source
+        .replace(
+            "fn count(xs: &[i64]) -> usize { size(xs) }",
+            "fn count(xs: &Array<i64>) -> usize { size(&(*xs)[..]) }",
+        )
+        .replace("count(&a[..])", "count(&a)");
+    accepts_and_runs("hole_array.lang", &by_array);
+    rejects(
+        "hole_after_length.lang",
+        &source.replace("drop x;", "drop x; let _ = a[1];"),
+    );
+    for read in [
+        "let _ = xs[1]; len(xs)",
+        "let alias = xs; let _ = alias[1]; len(xs)",
+        "let _ = &xs[1]; len(xs)",
+    ] {
+        let errors = rejects("hole_read.lang", &source.replace("len(xs)", read));
+        assert_eq!(errors[0].code.code(), "C007");
+    }
+}
+
+#[test]
 fn componentwise_initialization_allows_the_guarded_field_move() {
     assert_eq!(
         accepts_and_runs(

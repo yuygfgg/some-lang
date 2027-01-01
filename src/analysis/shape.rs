@@ -21,9 +21,9 @@ use crate::analysis::partitions::{ObservationLabel, PartitionKey};
 use crate::analysis::query::ExitObligation;
 use crate::analysis::state::{AbstractState, BaseState, MaySet, MustSet, RoleMask};
 use crate::ids::{
-    AllocationRoleId, BlockId, BodyId, DomainPortId, FieldId, FrameStateId, LoanOriginId,
-    LoanRoleId, LocalId, PlaceId, ProgramPoint, SelectionId, SlotId, StorageOriginId,
-    StorageRoleId, TypeId, VariantId,
+    AllocationRoleId, BodyId, DomainPortId, FieldId, FrameStateId, LoanOriginId, LoanRoleId,
+    LocalId, PlaceId, ProgramPoint, SelectionId, SlotId, StorageOriginId, StorageRoleId, TypeId,
+    VariantId,
 };
 use crate::mir::{CleanupSet, CleanupSetTable, Place, Projection, TypedBody};
 use crate::types::prelude::IntrinsicKind;
@@ -1069,8 +1069,7 @@ pub struct ContextShape {
     variant_position_by_local: BTreeMap<LocalId, usize>,
     pub(super) boolean_slots: BTreeSet<SlotId>,
     pub(super) boolean_literals: BTreeMap<crate::ids::ConstantId, bool>,
-    /// A fresh length or row count proves the array or row view empty on one edge.
-    pub(super) empty_edges: BTreeMap<BlockId, (SlotId, bool)>,
+    pub(super) counts: super::prepare::CountFacts,
     pub(super) constant_locals: BTreeMap<LocalId, u64>,
     /// Index values copied directly from a parameter in this body.
     pub(super) index_parameters: BTreeMap<LocalId, usize>,
@@ -2382,6 +2381,13 @@ impl ContextShape {
     /// `while (true)`. It is not a loop-counter or arithmetic theorem.
     pub fn branch_constant(&self, local: LocalId) -> Option<bool> {
         self.layout.branch_constants.get(&local).copied()
+    }
+
+    pub(super) fn known_boolean(&self, operand: crate::mir::Operand) -> Option<bool> {
+        match operand {
+            crate::mir::Operand::Local(local) => self.branch_constant(local),
+            crate::mir::Operand::Constant(id) => self.boolean_literals.get(&id).copied(),
+        }
     }
 
     /// Record the reference mode of a loan role imported across a call

@@ -1292,7 +1292,7 @@ fn prepare_layouts(
         .foreign_callbacks
         .iter()
         .any(|&id| specializations.states(id).is_some());
-    for body in bodies.into_values() {
+    for &body in bodies.values() {
         let refine = has_callbacks || specializations.states(body.id).is_some();
         match prepare_body_layout(
             body,
@@ -1333,6 +1333,7 @@ fn prepare_layouts(
             }
         }
     }
+    prepared.prepare_counts(&bodies, &program.constants);
     prepared.set_cleanup_sets(build_cleanup_sets(
         program.bodies.iter(),
         &program.frame_layouts,

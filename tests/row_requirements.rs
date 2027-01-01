@@ -251,8 +251,50 @@ fn a_fresh_row_count_proves_emptiness_only_on_the_matching_edge() {
         fn main() -> void { assemble(2); assemble(1); }
     "#;
     program::run("empty_tail.lang", source);
-    let equality = source.replace("!= 0) { return; }", "== 0) {} else { return; }");
-    program::run("empty_tail_equal.lang", &equality);
+    let guard = "if (row_count(&tail) != 0) { return; }";
+    for check in [
+        "if (row_count(&tail) == 0) {} else { return; }",
+        "if (0 != row_count(&tail)) { return; }",
+        "if (1 <= row_count(&tail)) { return; }",
+        "if (row_count(&tail) < 1) {} else { return; }",
+        "let n = row_count(&tail); let copy = n; if (copy > 0) { return; }",
+        "let view = &tail; let empty = 0 == row_count(view); if (!empty) { return; }",
+        "let n = if (k == 1) { row_count(&tail) } else { row_count(&tail) }; if (n != 0) { return; }",
+    ] {
+        program::run("empty_tail.lang", &source.replace(guard, check));
+    }
+    let helpers = r#"
+        fn empty<T>(unused: &RowView<T>, rows: &RowView<T>) -> bool {
+            let size = count(&*rows);
+            size == 0
+        }
+        fn count<T>(rows: &RowView<T>) -> usize { row_count(rows) }
+        fn choose<T>(flag: bool, x: &RowView<T>, y: &RowView<T>) -> usize {
+            if (flag) { return count(x); }
+            count(y)
+        }
+        fn reset(n: &mut usize) -> void { *n = 0; }
+    "#;
+    let wrapped = format!("{helpers}{source}");
+    for check in [
+        "if (count(&tail) != 0) { return; }",
+        "if (!empty(&b, &tail)) { return; }",
+        "if (false == empty(&b, &tail)) { return; }",
+    ] {
+        program::run("count_wrapper.lang", &wrapped.replace(guard, check));
+    }
+    for check in [
+        "if (!empty(&tail, &b)) { return; }",
+        "if (choose(k == 1, &tail, &b) != 0) { return; }",
+        "let @n = count(&tail); reset(&mut n); if (n != 0) { return; }",
+        "let @n = count(&tail); n = 0; if (n != 0) { return; }",
+        "let n = if (k == 1) { count(&tail) } else { count(&b) }; if (n != 0) { return; }",
+        "if (count(&tail) == 1) {} else { return; }",
+    ] {
+        let errors =
+            program::capability_rejection("wrong_origin.lang", &wrapped.replace(guard, check));
+        assert_eq!(errors[0].code.code(), "C013");
+    }
     for guard in [
         "row_count(&tail) == 0",
         "row_count(&b) == 0",
@@ -309,7 +351,13 @@ fn appending_rows_invalidates_an_earlier_zero_count() {
             "if (row_count(&extra) != 0) { return; }",
         )
         .replace("if (count != 0) { return; }", "");
-    for input in [source, &guarded] {
+    let saved_test = source
+        .replace(
+            "let count = row_count(&extra);",
+            "let empty = row_count(&extra) == 0;",
+        )
+        .replace("if (count != 0)", "if (!empty)");
+    for input in [source, &guarded, &saved_test] {
         let errors = program::capability_rejection("appended_rows.lang", input);
         assert_eq!(errors[0].code.code(), "C013");
     }

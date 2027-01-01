@@ -1849,7 +1849,7 @@ fn array_elements_pinned(
     })
 }
 
-fn sequence_metadata_readable(
+pub(super) fn sequence_metadata_readable(
     shape: &ContextShape,
     may: &MaySet,
     must: &MustSet,
@@ -4776,6 +4776,23 @@ pub(super) fn record_member_parameters(
     }
 }
 
+/// Prove that this parameter can be passed even when the array has holes.
+pub(super) fn reads_only_length(shape: &ContextShape, body: &TypedBody, input: usize) -> bool {
+    body.iter_locals()
+        .filter(|(_, d)| d.role == crate::mir::LocalRole::Parameter)
+        .nth(input)
+        .is_some_and(|(local, _)| grant_feeds_only(shape, body, local, None, GrantUse::Length))
+}
+
+pub(super) fn length_only_borrow(
+    shape: &ContextShape,
+    body: &TypedBody,
+    point: ProgramPoint,
+    destination: PlaceId,
+) -> bool {
+    borrow_feeds_only(shape, body, point, destination, GrantUse::Length)
+}
+
 /// Follow copies and moves of a temporary grant. Reject escapes and writes
 /// through the grant other than the selected operation.
 fn borrow_feeds_only(
@@ -4902,6 +4919,19 @@ fn grant_feeds_only(
                     OperationKind::Borrow {
                         source,
                         destination,
+                        mode: RefMode::Shared,
+                    } if matches!(expected, GrantUse::Length)
+                        && body.places[*source].base == local
+                        && body.places[*source].is_whole_reborrow() =>
+                    {
+                        let Some(next) = direct(*destination) else {
+                            return false;
+                        };
+                        pending.push(next);
+                    }
+                    OperationKind::Borrow {
+                        source,
+                        destination,
                         ..
                     } if body.place(*source).is_some_and(|p| p.base == local) => {
                         if !matches!(expected, GrantUse::DelegateMember)
@@ -4945,6 +4975,15 @@ fn grant_feeds_only(
                     _ => {}
                 }
             }
+            if matches!(expected, GrantUse::Length) {
+                let mut reads_view = false;
+                crate::mir::visit_terminator_places(&block.terminator.kind, &mut |id| {
+                    reads_view |= body.places[id].base == local;
+                });
+                if reads_view {
+                    return false;
+                }
+            }
             match &block.terminator.kind {
                 TerminatorKind::Call {
                     target, arguments, ..
@@ -4959,11 +4998,10 @@ fn grant_feeds_only(
                         }
                     }
                     let term = ProgramPoint::new(block_id, block.operations.len() as u32);
-                    let allowed = match (&expected, shape.intrinsic_kind(term)) {
-                        (GrantUse::Length, Some(IntrinsicKind::Len))
-                        | (GrantUse::ArrayEdit, Some(IntrinsicKind::Push)) => true,
-                        // Removing or clearing a field through a coarse grant
-                        // cannot discharge any of the owner's loans or tasks.
+                    let input = match (&expected, shape.intrinsic_kind(term)) {
+                        (GrantUse::Length, _) => shape.length_input(term),
+                        (GrantUse::ArrayEdit, Some(IntrinsicKind::Push)) => Some(0),
+                        // A coarse array edit must preserve all loans and tasks.
                         (
                             GrantUse::ArrayEdit,
                             Some(
@@ -4974,14 +5012,14 @@ fn grant_feeds_only(
                         ) => shape
                             .direct_local_slot(local)
                             .and_then(|slot| shape.array_referents.get(&slot))
-                            .is_some_and(|referent| referent.independent),
-                        _ => false,
+                            .filter(|referent| referent.independent)
+                            .map(|_| 0),
+                        _ => None,
                     };
-                    if !allowed
-                        || arguments[0].operand != Operand::Local(local)
-                        || arguments[1..]
-                            .iter()
-                            .any(|arg| arg.operand == Operand::Local(local))
+                    if arguments
+                        .iter()
+                        .enumerate()
+                        .any(|(i, arg)| arg.operand == Operand::Local(local) && Some(i) != input)
                     {
                         return false;
                     }
@@ -5376,7 +5414,7 @@ pub(super) fn forward_control(
         visits += no.fact_count();
         exhaust_cursor(shape, body, member, &mut no);
     }
-    if let Some(&(root, empty_when)) = shape.empty_edges.get(&point.block) {
+    if let Some((root, empty_when)) = shape.empty_edge(point.block) {
         let empty = if empty_when { &mut yes } else { &mut no };
         visits += empty.fact_count();
         for base in empty.values_mut() {
@@ -5525,14 +5563,14 @@ pub(super) fn branch_arms(
     key: &PartitionKey,
     base: &BaseState,
 ) -> [bool; 2] {
-    let known = match condition {
-        Operand::Local(local) => shape
-            .branch_constant(local)
-            .or_else(|| bool_fact(base.must()?, shape.direct_local_slot(local)?)),
-        Operand::Constant(id) => shape.boolean_literals.get(&id).copied(),
-    };
+    let known = shape.known_boolean(condition).or_else(|| {
+        bool_fact(
+            base.must()?,
+            shape.direct_local_slot(condition.as_local()?)?,
+        )
+    });
     let known = known.or_else(|| {
-        let &(array, empty_when) = shape.empty_edges.get(&point.block)?;
+        let (array, empty_when) = shape.empty_edge(point.block)?;
         base.must()?
             .contains(&MustFact::EmptyArray(array))
             .then_some(empty_when)
@@ -10675,9 +10713,7 @@ fn borrow(
             region = shape.field_parent(slot);
         }
     }
-    // A view that flows directly into `len` observes only sequence metadata.
-    // It may be formed over an array with element holes because it can never
-    // read an element, but the array itself must still be present.
+    // A length query needs a live descriptor even if some elements are missing.
     let members = subtree_slots(shape, target);
     let has_holes = members
         .iter()
@@ -10686,23 +10722,20 @@ fn borrow(
         && body.place(source).is_some_and(|place| {
             subslice_excludes_holes(shape, must, may, place, target, source_base)
         });
-    let length_only =
-        has_holes && borrow_feeds_only(shape, body, point, destination_place, GrantUse::Length);
-    // A whole-value borrow also exposes nested callable captures. A
-    // length query only needs the array handle, and a callback call checks
-    // the selected receiver separately at the call boundary.
-    if !environment_destination
+    let missing_capture = !environment_destination
         && members.iter().any(|&member| {
             shape.env_field_slots(member).iter().any(|&capture| {
                 may.contains(&MayFact::initialization(capture, InitAlternative::Vacant))
             })
-        })
-        && !borrow_feeds_only(shape, body, point, destination_place, GrantUse::Length)
-    {
+        });
+    let length_only =
+        (has_holes || missing_capture) && length_only_borrow(shape, body, point, destination_place);
+    if missing_capture && !length_only {
         return Err(Rejection::unproven(Requirement::Capture));
     }
-    let length_only_present =
-        length_only && sequence_metadata_readable(shape, may, must, target, source_base);
+    let length_only_present = has_holes
+        && length_only
+        && sequence_metadata_readable(shape, may, must, target, source_base);
     let target_full = if target_is_field {
         if shape.field_children(target).is_empty() {
             field_is_full(shape, must, target)

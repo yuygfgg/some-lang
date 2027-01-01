@@ -1057,7 +1057,7 @@ impl<'a> ProgramSolver<'a> {
                 })?;
                 // A recursive activation needs fresh roles, but must admit
                 // the same callable layouts as the primary activation.
-                let layout = prepare_body_layout(
+                let mut layout = prepare_body_layout(
                     owner,
                     self.types,
                     self.definitions,
@@ -1067,6 +1067,7 @@ impl<'a> ProgramSolver<'a> {
                     primary.shape.closure_candidates.clone(),
                 )
                 .map_err(|error| prepare_failure(error, body))?;
+                layout.shape.counts.clone_from(&primary.shape.counts);
                 // Helpers can receive references to this activation's locals.
                 // Cache hits refresh their foreign schema before each call.
                 let schema = std::sync::Arc::make_mut(&mut self.field_schema);
@@ -1434,12 +1435,7 @@ impl<'a> ProgramSolver<'a> {
                 };
                 if !must.contains(&MustFact::full(field))
                     && *fresh.get_or_init(|| {
-                        super::prepare::fresh_indexed_call(
-                            &self.bodies[&caller.body],
-                            shape,
-                            self.definitions,
-                            point,
-                        )
+                        super::prepare::fresh_indexed_call(&self.bodies[&caller.body], shape, point)
                     })
                 {
                     may.remove(&MayFact::initialization(

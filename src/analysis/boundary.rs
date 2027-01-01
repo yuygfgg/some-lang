@@ -76,7 +76,7 @@ pub struct CallMapping {
     pub target_offsets: BTreeMap<SlotId, Option<u64>>,
     /// Absolute ranges of shared slice loans carried into this activation.
     pub shared_slices: BTreeMap<LoanRoleId, (u64, u64)>,
-    /// Read-only views whose backing array has holes outside the view.
+    /// Shared views that cannot read the missing elements of a partial array.
     pub partial_shared_views: BTreeSet<SlotId>,
     /// Caller targets passed through an explicit `vacant` argument.
     pub vacant_targets: BTreeSet<SlotId>,
@@ -2084,7 +2084,13 @@ pub fn enter_call_with_suspended(
                 if !target_definitely_full(caller_shape, caller_state, *target) {
                     let ranges = (mode == RefMode::Shared)
                         .then(|| {
-                            shared_slice_ranges(caller_shape, caller_state, argument_slot, *target)
+                            partial_view_ranges(
+                                caller_shape,
+                                caller_state,
+                                argument_slot,
+                                *target,
+                                caller_shape.length_input(point) == Some(index),
+                            )
                         })
                         .flatten();
                     if let Some(ranges) = ranges {
@@ -4430,18 +4436,27 @@ fn translate_view_coordinates(
     });
 }
 
-/// Known shared subslices that exclude every hole in the target.
-fn shared_slice_ranges(
+/// Check a shared view of a partial array in every partition. A length
+/// query reads only the descriptor and needs no element range.
+fn partial_view_ranges(
     shape: &ContextShape,
     state: &AbstractState,
     holder: SlotId,
     target: SlotId,
+    length_only: bool,
 ) -> Option<BTreeMap<LoanRoleId, (u64, u64)>> {
     let mut ranges = BTreeMap::new();
     for (_, base) in state.iter() {
         let BaseState::Reachable { may, must } = base else {
             continue;
         };
+        if length_only {
+            if !super::transfer::sequence_metadata_readable(shape, may, must, target, Some(holder))
+            {
+                return None;
+            }
+            continue;
+        }
         let mut covered = false;
         for fact in may {
             let MayFact::HeldBy(loan, slot, _) = fact else {

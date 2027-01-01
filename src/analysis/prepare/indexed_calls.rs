@@ -5,7 +5,6 @@ use crate::mir::{visit::reaches_without, BinaryOp, Operand};
 pub(in crate::analysis) fn fresh_indexed_call(
     body: &TypedBody,
     shape: &ContextShape,
-    defs: &Definitions,
     point: ProgramPoint,
 ) -> bool {
     let Some(TerminatorKind::Call {
@@ -44,7 +43,7 @@ pub(in crate::analysis) fn fresh_indexed_call(
         }
         let mut used = false;
         crate::mir::visit_terminator_operands(term, &mut |op| used |= op.as_local() == Some(array));
-        for op in &data.operations {
+        for (index, op) in data.operations.iter().enumerate() {
             crate::mir::visit_operands(&op.kind, &mut |op| used |= op.as_local() == Some(array));
             match op.kind {
                 OperationKind::Store { destination, .. } if destination == array => return false,
@@ -55,38 +54,41 @@ pub(in crate::analysis) fn fresh_indexed_call(
                     destination,
                     mode,
                 } if body.places[source].base == array => {
+                    if mode == RefMode::Shared {
+                        let borrow = ProgramPoint::new(block, index as u32);
+                        if !crate::analysis::transfer::length_only_borrow(
+                            shape,
+                            body,
+                            borrow,
+                            destination,
+                        ) {
+                            return false;
+                        }
+                        continue;
+                    }
                     let TerminatorKind::Call {
-                        target, arguments, ..
+                        target: CallTarget::Callable(callee),
+                        arguments,
+                        ..
                     } = term
                     else {
                         return false;
                     };
-                    if arguments.first().and_then(|a| a.operand.as_local())
-                        != direct_local_of_place(body, destination)
+                    if *callee != source
+                        || arguments.first().and_then(|a| a.operand.as_local())
+                            != direct_local_of_place(body, destination)
                     {
                         return false;
                     }
-                    match target {
-                        CallTarget::Intrinsic(id)
-                            if mode == RefMode::Shared
-                                && defs
-                                    .intrinsic(*id)
-                                    .is_some_and(|d| d.intrinsic_kind == IntrinsicKind::Len) => {}
-                        CallTarget::Callable(callee) if *callee == source => {
-                            let [Projection::Index(_), other @ ..] =
-                                body.places[source].projections.as_slice()
-                            else {
-                                return false;
-                            };
-                            if block != point.block
-                                && (!fields(other)
-                                    || path.starts_with(other)
-                                    || other.starts_with(path))
-                            {
-                                return false;
-                            }
-                        }
-                        _ => return false,
+                    let [Projection::Index(_), other @ ..] =
+                        body.places[source].projections.as_slice()
+                    else {
+                        return false;
+                    };
+                    if block != point.block
+                        && (!fields(other) || path.starts_with(other) || other.starts_with(path))
+                    {
+                        return false;
                     }
                 }
                 _ => crate::mir::visit_places(&op.kind, &mut |id| {

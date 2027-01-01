@@ -85,6 +85,21 @@ impl Place {
         self.projections.is_empty()
     }
 
+    /// A reborrow of the entire referent preserves its logical extent.
+    pub(crate) fn is_whole_reborrow(&self) -> bool {
+        matches!(
+            self.projections.as_slice(),
+            [Projection::Dereference]
+                | [
+                    Projection::Dereference,
+                    Projection::Subslice {
+                        start: None,
+                        end: None
+                    }
+                ]
+        )
+    }
+
     /// One evaluated selection from a sequence local or its referent.
     /// Nested projections need an additional source identity.
     pub(crate) fn sequence_selection(&self) -> Option<&Projection> {

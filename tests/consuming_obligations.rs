@@ -164,6 +164,42 @@ fn main() -> void {
 }
 "#;
     program::run("drain.lang", source);
+    let helpers = r#"
+fn empty<T>(xs: &Array<T>) -> bool { 0 == size(&(*xs)[..]) }
+fn size<T>(xs: &[T]) -> usize { len(xs) }
+"#;
+    let wrapped = format!("{helpers}{source}");
+    for (test, loop_test) in [
+        ("0 == len(&jobs[..])", "0 < len(&jobs[..])"),
+        ("size(&jobs[..]) == 0", "size(&jobs[..]) != 0"),
+        ("empty(&jobs)", "!empty(&jobs)"),
+    ] {
+        let input = wrapped
+            .replace("len(&jobs[..]) == 0", test)
+            .replace("len(&jobs[..]) != 0", loop_test);
+        program::run("counted_drain.lang", &input);
+    }
+    for invalid in [
+        wrapped.replace("len(&jobs[..]) == 0", "size(&jobs[..0]) == 0"),
+        wrapped.replace(
+            "len(&jobs[..]) == 0",
+            "__strided_len(__strided(&jobs[..], 2, 2)) == 0",
+        ),
+        wrapped.replace(
+            "if (len(&jobs[..]) == 0)",
+            "let (_, rest) = __split_lane(__lanes_mut(&mut jobs[..], 1));
+             if (__lane_count(&*rest) == 0)",
+        ),
+        wrapped
+            .replace("len(&jobs[..]) == 0", "empty(&jobs)")
+            .replace("0 == size(&(*xs)[..])", "0 == size(&(*xs)[..0])"),
+        wrapped.replace(
+            "if (len(&jobs[..]) == 0)",
+            "let done = empty(&jobs); push(&mut jobs, Job { worker: spawn(|| 3) }); if (done)",
+        ),
+    ] {
+        reject(&invalid, CapabilityCode::UnjoinedTask);
+    }
     for invalid in [
         source.replace("jobs[..]) == 0", "jobs[..0]) == 0"),
         source.replace("== 0", "!= 0"),

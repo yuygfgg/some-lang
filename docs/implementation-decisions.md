@@ -380,10 +380,26 @@ retains the lenders of references written into the cell.
 The checker counts rows independently of the number of columns. A
 [split or append](../tests/row_requirements.rs) records whether each group
 can have zero, one, or more rows. An unknown count includes all three
-possibilities. A branch that directly compares `row_count(&rows)` with
-zero can establish emptiness on one edge. An empty group carries no
-missing rows when it ends. Discarding a possibly nonempty group still
-prevents recombination.
+possibilities. Discarding a possibly nonempty group prevents recombination.
+An empty group carries no missing rows when it ends.
+
+The [count analysis](../src/analysis/prepare/counts.rs) tracks the source
+of `row_count` and `len` through local copies and zero tests. A direct
+function call can return a count or an emptiness test when all reachable
+returns measure the same shared input. At a join, all incoming paths must
+agree on the source. Replacing or exclusively borrowing the owner invalidates
+earlier observations. Loop headers and generator suspensions also discard
+observations.
+
+A zero row count proves that the measured view has no rows. A zero length
+proves that an array is empty if the slice covers the entire array.
+An empty subslice does not release the caller from joining the
+[remaining tasks](../tests/consuming_obligations.rs).
+
+Before a function can measure a [partially initialized array](../tests/transfer_holes_and_loans.rs),
+the checker verifies that each use of the shared input reads only the
+length. A function that returns the length can still read an element
+before it returns.
 
 The [array access checks](unsafe-assumptions.md) keep the selected
 element separate from the state of the complete array. A move records

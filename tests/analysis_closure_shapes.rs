@@ -38,7 +38,13 @@ fn run(@rows: Array<Row>) -> i64 {
 fn main() -> void { if (run([row(1), row(2)]) != 9) { abort(); } }
 "#;
     program::run("fresh_row.lang", source);
+    let wrapped = format!(
+        "fn size<T>(xs: &[T]) -> usize {{ len(xs) }}\n{}",
+        source.replace("len(&rows[..])", "size(&rows[..])")
+    );
+    program::run("counted_rows.lang", &wrapped);
     for bad in [
+        wrapped.replace("finish();", "finish(); total += rows[i].commands.finish();"),
         source.replace("rows[i].commands.finish()", "rows[0].commands.finish()"),
         source.replace("finish();", "finish(); total += rows[i].commands.finish();"),
         source

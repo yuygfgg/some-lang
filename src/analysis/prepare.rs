@@ -8,7 +8,9 @@
 //! preserving every prepared role identity.
 
 mod captures;
+mod counts;
 mod indexed_calls;
+pub(super) use counts::CountFacts;
 pub(super) use indexed_calls::fresh_indexed_call;
 
 pub(crate) use captures::{reachable_closures, ClosureCandidates};
@@ -471,32 +473,29 @@ impl PreparedBodyShape {
             if !reached.insert(id) {
                 continue;
             }
-            let block = &body.blocks[id];
-            let point = ProgramPoint::terminator(id, block.operations.len() as u32);
-            if self.shape.intrinsic_kind(point) == Some(IntrinsicKind::Abort) {
-                continue;
-            }
-            let term = &block.terminator.kind;
-            if let TerminatorKind::Branch {
-                condition,
-                then_block,
-                else_block,
-            } = term
-            {
-                let known = match condition {
-                    crate::mir::Operand::Local(local) => self.shape.branch_constant(*local),
-                    crate::mir::Operand::Constant(id) => {
-                        self.shape.boolean_literals.get(id).copied()
-                    }
-                };
-                if let Some(value) = known {
-                    pending.push(if value { *then_block } else { *else_block });
-                    continue;
-                }
-            }
-            pending.extend(crate::mir::successors(term));
+            pending.extend(self.possible_successors(body, id));
         }
         reached
+    }
+
+    fn possible_successors(&self, body: &TypedBody, id: BlockId) -> Vec<BlockId> {
+        let block = &body.blocks[id];
+        let point = ProgramPoint::terminator(id, block.operations.len() as u32);
+        if self.shape.intrinsic_kind(point) == Some(IntrinsicKind::Abort) {
+            return Vec::new();
+        }
+        let term = &block.terminator.kind;
+        if let TerminatorKind::Branch {
+            condition,
+            then_block,
+            else_block,
+        } = *term
+        {
+            if let Some(value) = self.shape.known_boolean(condition) {
+                return vec![if value { then_block } else { else_block }];
+            }
+        }
+        crate::mir::successors(term)
     }
 
     /// The reserved internal self-loan roles, when this is a generator body.
@@ -1374,111 +1373,6 @@ fn analyze_local_constants(
             return values;
         }
     }
-}
-
-/// Recognize a fresh zero test of `len(&array[..])` or `row_count(&rows)`.
-/// The comparison must immediately follow the call, with no alternate entry
-/// or mutation. A column count says nothing about the number of rows.
-fn empty_count_edges(body: &TypedBody, shape: &ContextShape) -> BTreeMap<BlockId, (SlotId, bool)> {
-    use crate::mir::{BinaryOp, CleanupReason, Operand};
-    let mut edges = BTreeMap::new();
-    for (&point, &kind) in shape.intrinsic_kinds() {
-        if !matches!(kind, IntrinsicKind::Len | IntrinsicKind::RowCount) {
-            continue;
-        }
-        let block = &body.blocks[point.block];
-        let TerminatorKind::Call {
-            destination,
-            arguments,
-            continuation,
-            ..
-        } = &block.terminator.kind
-        else {
-            continue;
-        };
-        let Some(OperationKind::Borrow {
-            source,
-            mode: RefMode::Shared,
-            destination: view,
-        }) = block.operations.last().map(|op| &op.kind)
-        else {
-            continue;
-        };
-        let Some(view) = direct_local_of_place(body, *view) else {
-            continue;
-        };
-        let sequence = &body.places[*source];
-        let Some(root) = shape.direct_local_slot(sequence.base) else {
-            continue;
-        };
-        let whole = match (kind, sequence.projections.as_slice()) {
-            (
-                IntrinsicKind::Len,
-                [Projection::Subslice {
-                    start: None,
-                    end: None,
-                }],
-            ) => shape.is_owned_array_slot(root),
-            (IntrinsicKind::RowCount, []) => shape.is_row_view_slot(root),
-            _ => false,
-        };
-        if !whole || arguments.first().and_then(|a| a.operand.as_local()) != Some(view) {
-            continue;
-        }
-        let test = &body.blocks[*continuation];
-        let TerminatorKind::Branch {
-            condition: Operand::Local(condition),
-            ..
-        } = test.terminator.kind
-        else {
-            continue;
-        };
-        let [drop_zero, zero, drop_result, cmp] = test.operations.as_slice() else {
-            continue;
-        };
-        let OperationKind::Constant {
-            destination: literal,
-            ..
-        } = zero.kind
-        else {
-            continue;
-        };
-        let OperationKind::Binary {
-            op: op @ (BinaryOp::Eq | BinaryOp::Ne),
-            left: Operand::Local(lhs),
-            right: Operand::Local(rhs),
-            destination: result,
-        } = cmp.kind
-        else {
-            continue;
-        };
-        let overwrite = |target| OperationKind::Drop {
-            target,
-            reason: CleanupReason::AssignmentOverwrite,
-        };
-        if drop_zero.kind == overwrite(literal)
-            && drop_result.kind == overwrite(result)
-            && direct_local_of_place(body, *destination) == Some(lhs)
-            && direct_local_of_place(body, literal) == Some(rhs)
-            && direct_local_of_place(body, result) == Some(condition)
-            && lhs != rhs
-            && shape.constant_local(rhs) == Some(0)
-            && *continuation != body.entry
-        {
-            edges.insert(*continuation, (root, op == BinaryOp::Eq));
-        }
-    }
-    if !edges.is_empty() {
-        let mut seen = BTreeSet::new();
-        for (_, block) in body.iter_blocks() {
-            for target in crate::mir::successors(&block.terminator.kind) {
-                if !seen.insert(target) {
-                    edges.remove(&target);
-                }
-            }
-        }
-    }
-    edges
 }
 
 /// A write that may determine a statically known owned-array length.
@@ -3947,7 +3841,7 @@ pub fn prepare_body_shape_with_constants(
     allocator: &mut RoleAllocator,
 ) -> Result<PreparedBodyShape, PrepareError> {
     let session = crate::mir::symbolic::ProofSession::default();
-    let layout = prepare_body_layout(
+    let mut layout = prepare_body_layout(
         body,
         types,
         definitions,
@@ -3957,6 +3851,7 @@ pub fn prepare_body_shape_with_constants(
         std::sync::Arc::new(ClosureCandidates::all(definitions)),
     )?;
     if let Some(pool) = constants {
+        counts::prepare_single(body, &mut layout, pool);
         layout.shape.prepare_proofs(&session, body, types, pool);
     }
     Ok(layout)
@@ -4784,7 +4679,6 @@ pub(crate) fn prepare_body_layout(
         .parameter_clears_children(parameter_clears_children)
         .cleanup_sets(cleanups);
     let mut shape = finish_shape(builder, &local_types, return_slot, definitions, types);
-    shape.empty_edges = empty_count_edges(body, &shape);
     shape.selected_row_loans = selected_row_loans;
     shape.array_payload_borrows = shape
         .borrows()
