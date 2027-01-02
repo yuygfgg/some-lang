@@ -65,23 +65,19 @@ def closes (g : MVarId) (tac : TSyntax `tactic) : TacticM Bool :=
   attempt m!"{tac}" do
     let [] ← evalTacticAt tac g | failure
 
--- Respect an explicit backend, including "none". Without a selection,
--- prefer the solver that can supply CPC and Alethe certificates.
+-- Keep the default independent of PATH. An explicit backend still takes precedence.
 private def solverConfig (ms : Nat) : CoreM Crush.Config := do
-  let opts ← getOptions
+  let opts := crush.backend.setIfNotSet (← getOptions) .cvc5
+  let opts := crush.timeout.setIfNotSet opts 2
   let cfg ← Crush.Config.ofOptionsChecked opts
-  let backend ← if opts.contains `crush.backend then pure cfg.backend
-    else if ← Crush.Solver.backendAvailable .cvc5 then pure .cvc5
-    else pure .z3
   -- Crush can emit a universal defining equation even after rewriting
   -- its uses. Let cvc5 eliminate such definitions before instantiation.
-  let additionalArgs := if backend == .cvc5 && !opts.contains `crush.additionalArgs then
+  let additionalArgs := if cfg.backend == .cvc5 && !opts.contains `crush.additionalArgs then
       #["--macros-quant", "--macros-quant-mode=ground"]
     else cfg.additionalArgs
-  let limit := if opts.contains `crush.timeout then cfg.timeout else 2
   let seconds := (ms + 999) / 1000
   return { cfg with
-    backend, additionalArgs, timeout := if limit == 0 then seconds else min limit seconds
+    additionalArgs, timeout := if cfg.timeout == 0 then seconds else min cfg.timeout seconds
     trust := .reconstruct, trustBvDecide := false
     trustNativeDecide := Audit.nativeDecideEnabled &&
       opts.getBool `crush.reconstruct.trustNativeDecide true }

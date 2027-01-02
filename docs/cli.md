@@ -24,18 +24,18 @@ Both builds bundle the standard library. The interpreter-only build
 requires no LLVM installation. The interpreter needs Clang for C bindings,
 including the standard output used by `@(fmt::println)`.
 
-Both compiler builds link the Z3 development library (4.13.3 or later).
-Install `pkg-config` and check that `pkg-config --modversion z3` reports the
-installed version. If Z3 is in a custom prefix, add the directory that
-contains `z3.pc` to `PKG_CONFIG_PATH`. The compiler uses Z3 during analysis.
-Generated programs have no Z3 dependency from these checks.
+Put [cvc5](https://github.com/cvc5/cvc5/releases/tag/cvc5-1.5.0) on `PATH`.
+Run `cvc5 --version` to check the installation. The tested version is 1.5.0.
+Both compiler builds run cvc5 as a separate process to check Boolean and
+integer constraints, even in projects that disable Lean proofs. The compiler
+needs no solver development libraries. Generated programs do not need cvc5.
+See the [automatic scalar rules](semantics.md#automatic-scalar-analysis)
+for the expressions and control flow that the checker uses.
 
-For SMT proofs, put [cvc5](https://github.com/cvc5/cvc5/releases/tag/cvc5-1.5.0)
-on `PATH`. Check the installation with `cvc5 --version`. The tested
-version is 1.5.0. If `some_auto` cannot find cvc5, it tries the Z3
-executable (4.15.4 or later). Only cvc5 supports CPC and Alethe replay
-in this integration. Local proof rules work without either executable.
-An unresolved proof blocks compilation.
+The Lean tactic `some_auto` also uses cvc5 by default. Lean checks the
+proofs that the tactic reconstructs from solver results. If cvc5 is
+missing, the tactic does not switch solvers. Local proof rules still
+work. An unresolved proof blocks compilation.
 See [solver selection and limits](../lean/README.md#automatic-proof-search).
 
 The native backend needs LLVM 23.1 development files, LLVM command-line
@@ -476,16 +476,27 @@ An abort skips destructors and preserves output already written.
 See [how to read a diagnostic](../skills/some-lang/references/13-projects.md#134-locating-errors-from-diagnostics)
 to trace a failure to its source.
 
-`R001` reports a preparation limit. During MIR lowering, the compiler
-allows 40 million work units for speculative type inference per function
-body. Each probe counts the constraints, variables, requests and types
-in its snapshot. Explicit types on local bindings can reduce the number
-of probes. The final type check has a separate budget.
+The compiler sets no time or query limit for automatic scalar analysis.
+It waits for cvc5 to answer each required query. If the checker cannot
+start cvc5, it reports `I002` and exits with code 2. An unknown result,
+a broken connection or an invalid reply produces `I004` and exit code 4.
+A failed search for a diagnostic example leaves the source error unchanged.
 
-`R002` reports an ownership analysis limit. Each analysis allows up to
-192 million stored facts, 1.536 billion fact visits and 8 million work items
-by default. The solver counts a run of consecutive guarantees once in
-the stored history. Each fact that a transfer reads counts as one visit.
+By default, type inference and ownership analysis run until the worklists
+are empty or the facts stop changing. The compiler does not limit the
+number of inference steps, visits to a fact or scalar path histories.
+The compiler library accepts explicit work limits for callers that need them.
+
+`R001` reports a preparation limit. The compiler checks structural limits
+such as nesting depth and inline layout size before it builds the program.
+
+`R002` reports an ownership analysis limit. By default, each analysis
+can store up to 192 million facts, one million contexts and one million
+waiters. A consecutive run of guarantees counts once in the stored history.
+
+`R003` reports a partition limit. One program point can have up to one
+million distinct ownership states by default. This includes states that
+distinguish feasible branch outcomes.
 
 `R004` reports an execution limit. Both interpreters allow 500,000
 instructions per run by default. Check for an unintended loop before

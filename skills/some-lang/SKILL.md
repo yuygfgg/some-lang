@@ -26,6 +26,7 @@ If the device sends data continuously through a pipe, the scope of the statistic
 
 1. [Your First Program](references/01-start.md) — Define functions, process data with branches and loops, and return multiple statistics through a tuple.
 2. [Ownership and Borrowing](references/02-ownership.md) — Compare how moves, clones, and borrows affect the caller, and analyze when resources are released.
+    - [2A Which Conditions Can the Checker Use?](references/02a-conditions.md) — Trace which paths initialize a binding, keep a borrow live or select different array elements.
 3. [Arrays, Slices, and Text](references/03-collections.md) — Access subranges of an array, partition writable regions, and count text occurrences.
     - [3A Local Assumptions About Array Access](references/03a-selections.md) — Check a layout invariant before you justify one access inside an `unsafe` block.
 4. [Data Types and Error Handling](references/04-results.md) — Represent data with structs and enums, and distinguish absence, success, and failure through pattern matching.

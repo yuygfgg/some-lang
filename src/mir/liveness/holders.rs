@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::Places;
+use super::{Failure, Places};
 use crate::ids::{LocalId, PlaceId};
 use crate::mir::saved_place::borrowed_locals;
 use crate::mir::{
@@ -30,7 +30,11 @@ pub(super) struct Holders {
 }
 
 impl Holders {
-    pub(super) fn new(body: &mut TypedBody, defs: &Definitions, types: &TypeInterner) -> Self {
+    pub(super) fn new(
+        body: &mut TypedBody,
+        defs: &Definitions,
+        types: &TypeInterner,
+    ) -> Result<Self, Failure> {
         let mut roots: BTreeMap<_, _> = body
             .iter_places()
             .filter_map(|(id, p)| p.is_direct().then_some((p.base, id)))
@@ -96,11 +100,11 @@ impl Holders {
                 }
             }
         }
-        holders.index_fields(body, defs, types, &exposed);
+        holders.index_fields(body, defs, types, &exposed)?;
         if !exposed.is_empty() {
             holders.trace_aliases(body, defs, types, exposed);
         }
-        holders
+        Ok(holders)
     }
 
     /// Only an unaliased binding supports independent inline cleanup.
@@ -111,7 +115,7 @@ impl Holders {
         defs: &Definitions,
         types: &TypeInterner,
         exposed: &Locals,
-    ) {
+    ) -> Result<(), Failure> {
         let existing: BTreeMap<_, _> = body
             .iter_places()
             .filter(|(_, p)| p.projections.len() == 1 && self.roots.contains_key(&p.base))
@@ -125,36 +129,38 @@ impl Holders {
             {
                 continue;
             }
-            let mut field = |step: Projection, ty| {
+            let mut field = |step: Projection, ty| -> Result<(), Failure> {
                 if !matches!(types.get(ty), Some(TypeKind::Reference { .. })) {
-                    return;
+                    return Ok(());
                 }
                 let place = Place::new(base, vec![step.clone()]);
-                // If no new place can be allocated, retain whole-value cleanup.
-                if let Some(id) = existing
-                    .get(&place)
-                    .copied()
-                    .or_else(|| body.places.alloc(place).ok())
-                {
-                    self.fields.entry(base).or_default().insert(step, id);
-                }
+                let id = match existing.get(&place) {
+                    Some(&id) => id,
+                    None => body
+                        .places
+                        .alloc(place)
+                        .map_err(|e| Failure::Limit(e.to_string()))?,
+                };
+                self.fields.entry(base).or_default().insert(step, id);
+                Ok(())
             };
             match types.get(decl.ty) {
                 Some(TypeKind::Tuple(items)) => {
                     for (i, &ty) in items.iter().enumerate() {
-                        field(Projection::TupleField(i as u32), ty);
+                        field(Projection::TupleField(i as u32), ty)?;
                     }
                 }
                 Some(TypeKind::Nominal { definition, .. }) => {
                     if let Some(fields) = defs.type_def(*definition).and_then(|def| def.fields()) {
                         for item in fields {
-                            field(Projection::Field(item.id), item.ty);
+                            field(Projection::Field(item.id), item.ty)?;
                         }
                     }
                 }
                 _ => {}
             }
         }
+        Ok(())
     }
 
     /// Keep a descriptor alive through uses of its address. If the address
@@ -247,7 +253,6 @@ impl Holders {
         }
 
         let mut pinned = Locals::new();
-        let mut budget = 8192;
         for (&holder, direct) in &aliases {
             let mut pending: Vec<_> = direct.iter().copied().collect();
             let mut lenders = Locals::new();
@@ -255,12 +260,6 @@ impl Holders {
                 if !lenders.insert(id) {
                     continue;
                 }
-                if budget == 0 {
-                    self.roots.retain(|id, _| !exposed.contains(id));
-                    self.lenders.clear();
-                    return;
-                }
-                budget -= 1;
                 if let Some(parents) = aliases.get(&id) {
                     pending.extend(parents);
                 }

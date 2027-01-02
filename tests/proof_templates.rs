@@ -87,6 +87,36 @@ fn main() -> void {}"#;
 }
 
 #[test]
+#[cfg(unix)]
+fn some_auto_does_not_switch_solvers_when_cvc5_is_missing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("Search.lean"),
+        "import SomeLang\nexample (p : Prop) : p := by some_auto\n",
+    )
+    .unwrap();
+    let solver = dir.join("z3");
+    fs::write(&solver, "#!/bin/sh\n: > \"$0.called\"\nexit 1\n").unwrap();
+    fs::set_permissions(&solver, fs::Permissions::from_mode(0o700)).unwrap();
+    let check = || {
+        let output = proofs::configured(dir, &["check", "Search.lean"], |cmd| {
+            cmd.env("PATH", dir);
+        });
+        reject(output, "P002", "some_auto could not prove the goal");
+    };
+    check();
+    assert!(!dir.join("z3.called").exists());
+
+    // The same goal must reach the solver when cvc5 is available.
+    fs::rename(solver, dir.join("cvc5")).unwrap();
+    check();
+    assert!(dir.join("cvc5.called").exists());
+}
+
+#[test]
 fn cvc5_replays_one_guard_for_the_whole_induction_step() {
     if std::process::Command::new("cvc5")
         .arg("--version")

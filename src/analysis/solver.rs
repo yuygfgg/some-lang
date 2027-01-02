@@ -140,7 +140,7 @@ impl std::error::Error for AnalysisError {}
 /// Why tabulation did not produce a complete result.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AnalysisFailure {
-    /// The concrete type arguments exceed a prepared layout bound.
+    /// A body could not be prepared for this analysis.
     Preparation { body: BodyId, error: PrepareError },
     /// A configured limit was exceeded.
     Incomplete(AnalysisIncomplete),
@@ -502,10 +502,8 @@ impl<'a> Solver<'a> {
         point: ProgramPoint,
         incoming: AbstractState,
     ) -> Result<(), AnalysisFailure> {
-        let incoming = incoming.enter_block(point, &self.shape.proofs().paths);
-        let changed = self
-            .node_states
-            .join_at(point, incoming, self.limits.max_partition_entries);
+        let incoming = incoming.enter_block(point, &self.shape.scalar_facts().paths);
+        let changed = self.node_states.join_at(point, incoming);
         if changed && self.queued.insert(point) {
             self.worklist.push_back(point);
         }
@@ -651,7 +649,7 @@ impl StateUsage {
 }
 
 struct ProgramSolver<'a> {
-    proofs: crate::mir::symbolic::ProofSession,
+    scalar_session: crate::mir::symbolic::Session,
     usage: StateUsage,
     bodies: &'a BTreeMap<BodyId, TypedBody>,
     prepared: &'a PreparedBodyShapeTable,
@@ -763,7 +761,7 @@ impl<'a> ProgramSolver<'a> {
             types,
             limits,
             contexts: ContextTable::new(),
-            proofs: Default::default(),
+            scalar_session: Default::default(),
             usage: StateUsage::default(),
             waiters: WaiterTable::new(),
             roots: Vec::new(),
@@ -1007,7 +1005,8 @@ impl<'a> ProgramSolver<'a> {
         if let Some(pool) = self.constants {
             prepared
                 .shape
-                .prepare_proofs(&self.proofs, &self.bodies[&body], self.types, pool);
+                .prepare_scalar_facts(&self.scalar_session, &self.bodies[&body], self.types, pool)
+                .map_err(|error| prepare_failure(error, body))?;
         }
         let shape = prepared
             .instantiate_with_fields(
@@ -1063,7 +1062,7 @@ impl<'a> ProgramSolver<'a> {
                     self.definitions,
                     self.constants,
                     &mut self.field_allocator,
-                    Some(&self.proofs),
+                    Some(&self.scalar_session),
                     primary.shape.closure_candidates.clone(),
                 )
                 .map_err(|error| prepare_failure(error, body))?;
@@ -4094,7 +4093,8 @@ impl<'a> ProgramSolver<'a> {
         if incoming.is_unreachable() {
             return Ok(());
         }
-        let incoming = incoming.enter_block(point, &self.context_shapes[&context].proofs().paths);
+        let incoming =
+            incoming.enter_block(point, &self.context_shapes[&context].scalar_facts().paths);
         let incoming = self.partition_callables(context, point, incoming)?;
         let body = self.body_of(context);
         let Some(data) = self.contexts.get_mut(context) else {
@@ -4102,9 +4102,7 @@ impl<'a> ProgramSolver<'a> {
         };
         let old_facts = data.nodes.fact_count();
         let old_entries = data.nodes.entries_at(point);
-        let changed = data
-            .nodes
-            .join_at(point, incoming, self.limits.max_partition_entries);
+        let changed = data.nodes.join_at(point, incoming);
         self.usage.replace_entries(
             old_entries,
             data.nodes.entries_at(point).expect("joined point"),
@@ -5646,8 +5644,8 @@ fn closed_loop_blocks(
                 for (key, base) in input.iter() {
                     let [yes, no] =
                         super::transfer::branch_arms(shape, point, *condition, key, base);
-                    reachable[0] |= yes;
-                    reachable[1] |= no;
+                    reachable[0] |= yes.is_some();
+                    reachable[1] |= no.is_some();
                     if reachable == [true; 2] {
                         break;
                     }
@@ -5782,7 +5780,8 @@ fn prepare_failure(error: PrepareError, body: BodyId) -> AnalysisFailure {
         PrepareError::IdOverflow { .. }
         | PrepareError::InlineArrayTooLarge { .. }
         | PrepareError::UnresolvedCapture
-        | PrepareError::EnvironmentTooLarge => AnalysisFailure::Preparation { body, error },
+        | PrepareError::EnvironmentTooLarge
+        | PrepareError::Symbolic(_) => AnalysisFailure::Preparation { body, error },
         _ => AnalysisFailure::Internal(AnalysisError::new(error.to_string(), Some(body), None)),
     }
 }

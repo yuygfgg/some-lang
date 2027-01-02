@@ -962,14 +962,18 @@ fn selection_must_name_a_reachable_partition() {
 
 #[test]
 fn complementary_conditions_select_one_complete_history_per_execution() {
+    // Two different lenders require two resource histories. A plain
+    // integer needs only the initialization predicate at its read.
     let checked = checked(
         "complementary.lang",
         "import /fmt/raw as out;
         fn example(n: i64) -> void {
-            let @x: i64;
-            if (n > 1) { x = 1; }
-            if (n <= 1) { x = 2; }
-            out::write_i64(x);
+            let first = 1;
+            let second = 2;
+            let @x: &i64;
+            if (n > 1) { x = &first; }
+            if (n <= 1) { x = &second; }
+            out::write_i64(*x);
         }
         fn main() -> void { example(2); example(0); }",
     );

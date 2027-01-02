@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod holders;
-use super::symbolic::{branch_paths, GuardMask, Paths};
+use super::symbolic::{branch_paths, Failure, Guard, Paths};
 use super::{
     successors, visit_operands, visit_terminator_operands, CallTarget, CleanupReason,
     CleanupSetTable, ConstantPool, Operation, OperationKind, TerminatorKind, TypedBody,
@@ -246,7 +246,7 @@ fn graph(body: &TypedBody, holders: &Holders, cleanups: &CleanupSetTable) -> Gra
 
 /// Use a separate liveness equation for each reachable set of branch
 /// outcomes. A plain CFG has just one such node per block.
-type NodeId = (BlockId, GuardMask);
+type NodeId = (BlockId, Guard);
 
 #[derive(Default)]
 struct Node {
@@ -262,9 +262,9 @@ struct Liveness {
 
 type Solution = BTreeMap<BlockId, Liveness>;
 
-/// Build the reachable part of the product graph. Bound the number of
-/// additional nodes independently of the ordinary CFG.
-fn solve(body: &TypedBody, graph: &Graph, paths: &Paths) -> Option<Solution> {
+/// Each reachable block and history pair has one node. Live sets
+/// grow monotonically over the finite set of holders in this body.
+fn solve(body: &TypedBody, graph: &Graph, paths: &Paths) -> Solution {
     let entry = (body.entry, 0);
     let mut nodes = BTreeMap::from([(entry, Node::default())]);
     let mut todo = vec![entry];
@@ -293,9 +293,6 @@ fn solve(body: &TypedBody, graph: &Graph, paths: &Paths) -> Option<Solution> {
                 connect(next, None);
             }
         }
-        if nodes.len() > graph.len() + 2048 {
-            return None;
-        }
     }
 
     // A use on any path through the next iteration keeps the current value
@@ -303,21 +300,19 @@ fn solve(body: &TypedBody, graph: &Graph, paths: &Paths) -> Option<Solution> {
     let mut pending: VecDeque<_> = nodes.keys().rev().copied().collect();
     let mut queued: BTreeSet<_> = nodes.keys().copied().collect();
     let mut solution = Solution::new();
-    // If an unusually large graph exhausts this pass, use plain CFG
-    // liveness or keep the original lexical cleanup.
-    let mut budget = 2_000_000usize;
     while let Some(key @ (id, _)) = pending.pop_front() {
         queued.remove(&key);
         let node = &nodes[&key];
-        budget = budget.checked_sub(node.live_out.len() + graph[&id].events.len() + 1)?;
         let mut live = node.live_out.clone();
         for event in graph[&id].events.iter().rev() {
             event.propagate(&mut live);
         }
         if !live.is_empty() {
             for pred in node.predecessors.clone() {
-                budget = budget.checked_sub(live.len())?;
-                let out = &mut nodes.get_mut(&pred)?.live_out;
+                let out = &mut nodes
+                    .get_mut(&pred)
+                    .expect("reachable predecessor")
+                    .live_out;
                 let size = out.len();
                 out.extend(&live);
                 if size != out.len() && queued.insert(pred) {
@@ -330,9 +325,13 @@ fn solve(body: &TypedBody, graph: &Graph, paths: &Paths) -> Option<Solution> {
     // A physical drop runs in every branch context that reaches its block.
     // It is legal only if none of those contexts needs the old value.
     for ((id, _), node) in nodes {
-        solution.get_mut(&id)?.live_out.extend(node.live_out);
+        solution
+            .get_mut(&id)
+            .expect("visited block")
+            .live_out
+            .extend(node.live_out);
     }
-    Some(solution)
+    solution
 }
 
 type Drops = BTreeMap<BlockId, BTreeMap<usize, Places>>;
@@ -347,7 +346,6 @@ fn field_present_on_entry(
     block: BlockId,
     root: PlaceId,
     field: PlaceId,
-    budget: &mut usize,
 ) -> bool {
     if block == entry {
         return false;
@@ -359,11 +357,6 @@ fn field_present_on_entry(
             continue;
         }
         let info = &graph[&id];
-        let Some(left) = budget.checked_sub(info.events.len() + info.predecessors.len() + 1) else {
-            *budget = 0;
-            return false;
-        };
-        *budget = left;
         let last = info
             .events
             .iter()
@@ -391,16 +384,14 @@ pub(super) fn end_dead_loans(
     types: &TypeInterner,
     constants: &ConstantPool,
     cleanups: &CleanupSetTable,
-    proofs: &super::symbolic::ProofSession,
-) {
-    let holders = Holders::new(body, defs, types);
+    scalar_session: &super::symbolic::Session,
+) -> Result<(), Failure> {
+    let holders = Holders::new(body, defs, types)?;
     if holders.roots.is_empty() {
-        return;
+        return Ok(());
     }
     let graph = graph(body, &holders, cleanups);
-    let Some(mut solution) = solve(body, &graph, &Paths::default()) else {
-        return;
-    };
+    let mut solution = solve(body, &graph, &Paths::default());
     let crosses_branch = solution.iter().any(|(id, live)| {
         !live.live_out.is_empty()
             && matches!(
@@ -409,11 +400,9 @@ pub(super) fn end_dead_loans(
             )
     });
     if crosses_branch {
-        let paths = branch_paths(proofs, body, types, constants, cleanups);
+        let paths = branch_paths(scalar_session, body, types, constants, cleanups)?;
         if paths != Paths::default() {
-            if let Some(refined) = solve(body, &graph, &paths) {
-                solution = refined;
-            }
+            solution = solve(body, &graph, &paths);
         }
     }
 
@@ -469,7 +458,6 @@ pub(super) fn end_dead_loans(
             }
         }
     }
-    let mut budget = 65_536;
     for (id, field) in projected_entries {
         let base = body.places[field].base;
         let root = holders.roots[&base];
@@ -477,15 +465,7 @@ pub(super) fn end_dead_loans(
         // A live sibling can still prove that the parent exists on all edges.
         let present = holders.fields[&base].values().any(|&witness| {
             (field == witness || solution[&id].live_in.contains(&witness))
-                && field_present_on_entry(
-                    &graph,
-                    &drops,
-                    body.entry,
-                    id,
-                    root,
-                    witness,
-                    &mut budget,
-                )
+                && field_present_on_entry(&graph, &drops, body.entry, id, root, witness)
         });
         if !present {
             drops
@@ -518,4 +498,5 @@ pub(super) fn end_dead_loans(
             }
         }
     }
+    Ok(())
 }

@@ -33,6 +33,7 @@ use crate::ids::{
     LoanOriginId, LoanRoleId, LocalId, PlaceId, ProgramPoint, SelectionId, SignatureId, SlotId,
     StorageOriginId, StorageRoleId, TypeId, VariantId,
 };
+pub use crate::mir::symbolic::Failure as SymbolicFailure;
 use crate::mir::{
     build_cleanup_sets, AggregateKind, BodyKind, CallTarget, CleanupSetTable, Constant,
     ConstantPool, FrameLayouts, LocalRole, OperationKind, Place, Projection, TerminatorKind,
@@ -98,6 +99,8 @@ pub enum PrepareError {
     EnvironmentTooLarge,
     /// An instantiation falls outside a narrowed callable layout.
     UnresolvedCapture,
+    /// The scalar analysis could not decide a required query.
+    Symbolic(SymbolicFailure),
 }
 
 impl PrepareError {
@@ -140,6 +143,7 @@ impl fmt::Display for PrepareError {
             PrepareError::EnvironmentTooLarge => {
                 f.write_str("closure capture fields exceed the inline storage preparation limit")
             }
+            PrepareError::Symbolic(error) => error.fmt(f),
         }
     }
 }
@@ -3840,7 +3844,7 @@ pub fn prepare_body_shape_with_constants(
     constants: Option<&ConstantPool>,
     allocator: &mut RoleAllocator,
 ) -> Result<PreparedBodyShape, PrepareError> {
-    let session = crate::mir::symbolic::ProofSession::default();
+    let session = crate::mir::symbolic::Session::default();
     let mut layout = prepare_body_layout(
         body,
         types,
@@ -3852,7 +3856,9 @@ pub fn prepare_body_shape_with_constants(
     )?;
     if let Some(pool) = constants {
         counts::prepare_single(body, &mut layout, pool);
-        layout.shape.prepare_proofs(&session, body, types, pool);
+        layout
+            .shape
+            .prepare_scalar_facts(&session, body, types, pool)?;
     }
     Ok(layout)
 }
@@ -3865,7 +3871,7 @@ pub(crate) fn prepare_body_layout(
     definitions: &Definitions,
     constants: Option<&ConstantPool>,
     allocator: &mut RoleAllocator,
-    session: Option<&crate::mir::symbolic::ProofSession>,
+    session: Option<&crate::mir::symbolic::Session>,
     closures: std::sync::Arc<ClosureCandidates>,
 ) -> Result<PreparedBodyShape, PrepareError> {
     // The constant pool lives for the entire program. A returned literal
@@ -4052,7 +4058,8 @@ pub(crate) fn prepare_body_layout(
             pool,
             &cleanups,
             index_candidates(body, definitions, &constant_indices),
-        );
+        )
+        .map_err(PrepareError::Symbolic)?;
         for (local, index) in indices {
             constant_indices.insert(local, index);
             builder = builder.constant_local(local, index);
@@ -4658,10 +4665,13 @@ pub(crate) fn prepare_body_layout(
         }
     }
     let parameter_clears_children = parameter_clears_children(body, definitions, &parameter_slots);
-    let (moves, yield_sequence) = constants
-        .map(|constants| super::guarded_moves::prove(body, constants, &cleanups, &constant_indices))
-        .unwrap_or_default();
-    builder.shape.guarded_moves = moves;
+    let counters = match (constants, session) {
+        (Some(pool), Some(_)) => {
+            super::guarded_moves::analyze(body, pool, &cleanups, &constant_indices)
+        }
+        _ => Default::default(),
+    };
+    builder.shape.guarded_moves = counters.moves;
     if body.kind == BodyKind::Function {
         builder.shape.plain_locals = body
             .iter_locals()
@@ -4719,7 +4729,7 @@ pub(crate) fn prepare_body_layout(
                 .map(|loan| (loan, ArrayBorrow::default())),
         )
         .collect();
-    shape.yield_sequence = yield_sequence;
+    shape.yield_sequence = counters.sequence;
     shape.origins = build_origin_metadata(body.id, &shape, &borrow_origins, &mut roles)?.into();
 
     roles.finish();

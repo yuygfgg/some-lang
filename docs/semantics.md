@@ -1975,12 +1975,136 @@ branch swaps them and the other leaves them in place. The join can retain that
 `x` and `y` are separate because both branches establish that fact. Their source
 identities can remain unknown.
 
-Condition facts refer to the tested value. Assignment updates that value and
-invalidates the old relation. Joins use the condition and variant relationships
-defined by the capability rules; other computed conditions remain unknown.
-
 Field projection selects one component. An unknown choice between fields combines
 their possible dependencies.
+
+#### Automatic scalar analysis
+
+One set of rules applies to all programs, including programs with no Lean
+proofs. The checker uses scalar facts to answer specific ownership questions
+in the current function. It can exclude an impossible control-flow edge,
+end a borrow before a write, or distinguish two selections of one array.
+The caller supplies no hints. [Chapter 2A](../skills/some-lang/references/02a-conditions.md)
+works through the conditions at a read, a write and a borrow.
+
+**Values.** Each integer or Boolean parameter starts with an unknown value
+of its declared type. A local binding keeps the value of its initializer.
+A copy keeps the same value. A direct assignment gives the destination
+the value of the right operand. For example, after `let old = i; i += 1;`,
+the relation `i == old + 1` holds wherever the addition succeeded.
+
+The checker uses the following relations.
+
+| Source operation | Information available after evaluation |
+| --- | --- |
+| Integer literal, unary sign, addition, subtraction | The corresponding mathematical integer expression |
+| Multiplication with a constant integer operand | The constant times the other operand |
+| Integer conversion | The same integer within the target type's range |
+| Integer comparisons | Equality, inequality and order of the two values |
+| Boolean equality, inequality, `!`, `&&`, `\|\|` | The Boolean result with the source evaluation order |
+| Other integer or Boolean result, including an ordinary call or a projected load | A fresh value of the result type |
+
+An integer literal is a constant. Copies and arithmetic on constants can
+also supply a constant. A test such as `i == 3` constrains the value of
+`i`. The test does not turn `i * j` into multiplication by a constant.
+
+The checker uses the full signed or unsigned range of each integer type.
+An operation that would abort cannot contribute an out-of-range result to
+the next operation. The checker tests whether an operation can overflow
+before it uses the successful result. These rules preserve the order of
+intermediate checks. In particular, simplifying the final sum cannot
+remove an earlier overflow.
+
+A fresh value has an identity. If `z` holds the result of `i * j` for two
+unknown integers, `z == 0` and `z != 0` still cover every case. Two separate
+evaluations of the product supply no such relation. The same rule applies
+to division, remainder, shifts and bit operations. Each floating-point
+comparison supplies a fresh Boolean. Bind that Boolean to reuse it.
+
+**Control flow.** A true edge supplies the condition. A false edge supplies
+its negation. Nested tests accumulate the facts on the path to the access.
+Only paths that continue past a `return`, `break`, `continue` or abort can
+contribute facts at a subsequent operation.
+
+In a condition, `a && b` evaluates `b` only on the true edge of `a`.
+The expression `a || b` evaluates `b` only on the false edge. Negation
+exchanges the two destinations. Thus the call to `use_value` below sees
+the same conditions in both forms, including the effects of evaluating
+the operands in order.
+
+```text
+if (a && b) { use_value(); }
+if (a) { if (b) { use_value(); } }
+```
+
+At a join, a binding retains a common definition. Different definitions
+give the binding a fresh value. A conditional expression supplies the
+value of the selected arm. Consider these two declarations.
+
+```text
+let x = if (ready) { 1 } else { 2 };
+let @y = 2;
+if (ready) { y = 1; }
+```
+
+After the join, the checker can relate `x == 1` to `ready`. It can use
+`y == 1` and `y != 1` as complementary tests of the same value, but it
+cannot recover `ready` from `y == 1`. The checker tracks initialization
+separately. Two assignments under complementary conditions can initialize
+a binding even when they assign different numbers.
+
+**Effects.** An exclusive borrow of a local permits a new value at that
+location. The checker stops using the old definition for subsequent reads
+of that local. Copies made before the borrow retain their values. Later
+borrows cannot change earlier evaluations. An operation on unrelated
+storage preserves the current facts.
+
+The checker does not expand an ordinary function body to find a relation
+between its scalar arguments and its result. A direct comparison `i != j`
+can distinguish two array elements. A call to a helper that returns
+`i != j` supplies an unknown Boolean. Saving that Boolean lets later tests
+use the same result. The ordinary call rules still transport permissions,
+known Boolean arguments, selected indices and the origins of counts.
+
+Each loop header starts a new region. The condition supplies facts for
+the current iteration. The checker does not infer arithmetic invariants
+from previous iterations. The resource fixed point in Section 9.2 still
+accounts for loans, vacancies and obligations that cross an iteration.
+
+The resource checker also tracks small counters for three specific
+questions. Can a loop move a field while it is vacant? Can a read of a
+fixed array element see a vacancy? Which suspension follows each resume
+of a generator? This rule applies to direct fields and elements of
+unaliased, named owners. It follows Boolean literals, integer literals from
+0 through 127, copies, direct assignments, addition, `==` and `<`.
+It treats sums of 128 or more as one range. If a test has two possible
+outcomes, both paths must satisfy the access check. The checker records
+an exact suspension sequence only for a single terminating path with
+known branch outcomes and no calls. These counters supply no general
+arithmetic facts outside the loop.
+
+**Decisions.** The checker uses facts at the operation that needs them.
+
+| Operation | What the scalar facts can establish |
+| --- | --- |
+| Branch | An arm is unreachable when no input satisfies the path and the arm's condition. |
+| Read | Every path to the read initializes the binding. |
+| Last use of a reference | No continuing path needs the old reference. The compiler can release its loan. |
+| Checked integer operation | All inputs that reach the operation fit the result type after evaluation. The operation cannot add an overflow to the function's abort summary. |
+| Index, slice bound, `remove` or `split_at` position | All paths give the evaluated position the same value. The checker can use a fixed position. |
+| Borrow, move or later access | The evaluated half-open intervals in the same sequence are disjoint. A later change to the index cannot move an existing loan or vacancy. |
+| [Local assumption](unsafe-assumptions.md) | If the selections must overlap or the element must be vacant, the checker can refute the claim. |
+
+A possible overlap alone does not refute an explicit assumption. The
+author remains responsible for the claim. A separation result cannot
+remove the runtime bounds check or authorize relocation of the owner.
+
+If the available facts do not establish a required permission, the
+checker reports the failed ownership check. A tool failure or exhausted
+analysis resource stops compilation with a separate diagnostic. A
+[diagnostic counterexample](../skills/some-lang/references/13-projects.md#checking-a-possible-counterexample)
+can illustrate a rejected path. The search for an example has no effect on
+acceptance.
 
 ### 9.2 Loops and Recursive Summaries
 

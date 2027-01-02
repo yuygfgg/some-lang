@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use crate::analysis::facts::{GroupRoleId, MayFact, MustFact, RestorationContractId};
 use crate::analysis::partitions::{ObservationLabel, PartitionKey};
+use crate::analysis::prepare::PrepareError;
 use crate::analysis::query::ExitObligation;
 use crate::analysis::state::{AbstractState, BaseState, MaySet, MustSet, RoleMask};
 use crate::ids::{
@@ -1014,9 +1015,9 @@ pub struct ContextShape {
     matrix_domain_loans: BTreeSet<LoanRoleId>,
     pub(super) row_view_types: BTreeSet<TypeId>,
     pub(super) selected_row_loans: BTreeSet<LoanRoleId>,
-    /// Each body shares scalar proofs across all type instantiations. The
-    /// layout needs index values early. Other proofs wait for the first call.
-    proofs: Arc<std::sync::OnceLock<crate::mir::symbolic::Proofs>>,
+    /// Each body shares scalar facts across all type instantiations. The
+    /// layout needs index values early. Other facts wait for the first call.
+    scalar_facts: Arc<std::sync::OnceLock<crate::mir::symbolic::Facts>>,
     pub(super) guarded_moves: BTreeSet<ProgramPoint>,
     pub(super) plain_locals: BTreeSet<LocalId>,
     /// Scalar projections reached through a descriptor or an owned box.
@@ -1081,15 +1082,15 @@ pub struct ContextShape {
 }
 
 impl ContextShape {
-    pub(super) fn prepare_proofs(
+    pub(super) fn prepare_scalar_facts(
         &self,
-        session: &crate::mir::symbolic::ProofSession,
+        session: &crate::mir::symbolic::Session,
         body: &TypedBody,
         types: &crate::types::TypeInterner,
         pool: &crate::mir::ConstantPool,
-    ) {
-        self.proofs.get_or_init(|| {
-            crate::mir::symbolic::prepare(
+    ) -> Result<(), PrepareError> {
+        if self.scalar_facts.get().is_none() {
+            let scalar_facts = crate::mir::symbolic::prepare(
                 session,
                 body,
                 types,
@@ -1097,14 +1098,17 @@ impl ContextShape {
                 self.cleanup_sets(),
                 self.intrinsic_kinds(),
             )
-        });
+            .map_err(PrepareError::Symbolic)?;
+            self.scalar_facts.get_or_init(|| scalar_facts);
+        }
+        Ok(())
     }
 
-    pub(super) fn proofs(&self) -> &crate::mir::symbolic::Proofs {
+    pub(super) fn scalar_facts(&self) -> &crate::mir::symbolic::Facts {
         // Standalone transfers can use a manually built shape.
-        static EMPTY: std::sync::LazyLock<crate::mir::symbolic::Proofs> =
+        static EMPTY: std::sync::LazyLock<crate::mir::symbolic::Facts> =
             std::sync::LazyLock::new(Default::default);
-        self.proofs.get().unwrap_or(&EMPTY)
+        self.scalar_facts.get().unwrap_or(&EMPTY)
     }
 
     /// Keep the prepared layout and rebuild the entry facts for a substitution.

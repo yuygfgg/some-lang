@@ -5,7 +5,7 @@ pub mod program;
 
 use program::checked as accepts;
 use some_lang::diagnostic::DiagnosticCode;
-use some_lang::driver::{classify_diagnostics, compile_source, EXIT_USAGE_IO_RESOURCE_LIMIT};
+use some_lang::driver::compile_source;
 
 fn rejects(name: &str, source: &str) {
     let diagnostics = compile_source(name, source).expect_err("expected a source rejection");
@@ -190,27 +190,10 @@ fn top_level_never_parameter_controls_are_unchanged() {
 }
 
 #[test]
-fn inference_constraint_limit_is_a_resource_limit() {
+fn a_large_array_literal_does_not_exhaust_default_type_inference() {
     let elements = vec!["1"; 50_000].join(", ");
     let source = format!("fn main() -> void {{ let a: Array<i64> = [{elements}]; drop a; }}");
-    let diagnostics =
-        compile_source("fix2_constraint_limit.lang", &source).expect_err("expected incomplete");
-    assert!(
-        diagnostics
-            .iter()
-            .any(|diagnostic| matches!(diagnostic.code, DiagnosticCode::ResourceLimit(_))),
-        "{diagnostics:?}"
-    );
-    assert!(
-        diagnostics
-            .iter()
-            .all(|diagnostic| !matches!(diagnostic.code, DiagnosticCode::Type(_))),
-        "{diagnostics:?}"
-    );
-    assert_eq!(
-        classify_diagnostics(&diagnostics),
-        EXIT_USAGE_IO_RESOURCE_LIMIT
-    );
+    compile_source("large_array.lang", &source).expect("all element constraints are solvable");
 }
 
 #[test]

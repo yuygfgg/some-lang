@@ -227,30 +227,11 @@ suggested input `n = 0` shows the gap in `classify`.
 
 To cover every integer, change the second condition to `n >= 0`.
 
-Some arguments do affect the check inside a function. For example, the
-compiler can track a known Boolean argument across a call.
-
-```some-lang
-import /fmt as fmt;
-
-fn report(ready: bool) -> i64 {
-    let @value: i64;
-    if (ready) { value = 1; }
-    value
-}
-
-fn main() -> void {
-    let result = report(true);
-    @(fmt::println) { result };
-}
-```
-
-```output
-1
-```
-
-Here the compiler knows that the assignment runs. Change `report(true)`
-to `report(false)` to see C004 with `ready = false`.
+A counterexample describes a path that the checker considers possible.
+If you cannot reproduce it, compare the values at each test. See
+[Chapter 2A](02a-conditions.md) for the effects of calls, assignments
+and branches. The compiler can report an error even when it cannot
+suggest an input.
 
 ### Common Diagnostics
 

@@ -173,7 +173,6 @@ pub struct PointStates {
     // Valid only for the current cursor, never for a replayed state.
     dependencies: Option<Dependencies>,
     max_entries: usize,
-    widened_guards: BTreeSet<ProgramPoint>,
 }
 
 impl PartialEq for PointStates {
@@ -388,29 +387,14 @@ impl PointStates {
         self.records.get(&point).map(|record| record.entries)
     }
 
-    /// Drop optional branch distinctions before charging the partition
-    /// budget. Keep the coarser domain on all later visits to this point.
-    /// Required tag, frame and callable labels always retain their positions.
-    pub(super) fn join_at(
-        &mut self,
-        point: ProgramPoint,
-        incoming: AbstractState,
-        limit: usize,
-    ) -> bool {
+    /// Resource limits apply to the complete partition, including branch
+    /// histories. The caller reports an incomplete analysis on exhaustion.
+    pub(super) fn join_at(&mut self, point: ProgramPoint, incoming: AbstractState) -> bool {
         let previous = self.load(&point);
-        let mut joined = match &previous {
+        let joined = match &previous {
             Some(prior) => prior.join(&incoming),
             None => incoming,
         };
-        // Keep the optional path product small even with a large budget
-        // for required tags and callable identities.
-        const MAX_GUARDED_ENTRIES: usize = 32;
-        if joined.entry_count() > limit.min(MAX_GUARDED_ENTRIES) {
-            self.widened_guards.insert(point);
-        }
-        if self.widened_guards.contains(&point) {
-            joined = joined.forget_guards();
-        }
         let changed = previous.is_none_or(|prior| !joined.leq(&prior));
         self.insert(point, joined);
         changed

@@ -1,110 +1,157 @@
-//! Path-sensitive initialization proofs for field moves in loops.
+//! Track initialized members and generator suspensions for small counters.
+//! States with the same counters share one set of definite initializations.
+//! This finite domain never sends a loop invariant to the scalar solver.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ids::{BlockId, FrameStateId, LocalId, PlaceId, ProgramPoint};
+use super::shape::FieldStep;
+use crate::ids::{FrameStateId, LocalId, PlaceId, ProgramPoint};
+use crate::mir::visit::cyclic_blocks;
 use crate::mir::{
-    successors, visit_operands, visit_terminator_operands, AggregateKind, BinaryOp, Constant,
-    ConstantPool, Operand, OperationKind, Place, Projection, TerminatorKind, TypedBody,
+    flow_order, successors, visit_operands, visit_terminator_operands, AggregateKind, BinaryOp,
+    BodyKind, CleanupReason, CleanupSetTable, Constant, ConstantPool, LocalRole, Operand,
+    OperationKind, Place, Projection, TerminatorKind, TypedBody,
 };
+use crate::types::RefMode;
+
+// The exact values 0 through 127 fit every integer type. A sum at or
+// above this boundary represents all larger nonnegative integers.
+const LARGE: u8 = 128;
+
+/// A comparison needs two values that the current domain groups together.
+struct Refine;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Value {
-    // Values at the upper bound represent all larger nonnegative integers.
-    Number(u64),
+    Number(u8),
     WholeRecord,
 }
 
-#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+type Member = (LocalId, FieldStep);
+type Members = BTreeSet<Member>;
+type Values = BTreeMap<LocalId, Value>;
+
+#[derive(Clone, Default)]
 struct State {
-    values: BTreeMap<LocalId, Value>,
-    present: bool,
+    values: Values,
+    present: Members,
 }
 
-struct Proof<'a> {
+#[derive(Default)]
+pub(super) struct Facts {
+    pub moves: BTreeSet<ProgramPoint>,
+    pub sequence: Option<Vec<FrameStateId>>,
+}
+
+struct Flow<'a> {
     body: &'a TypedBody,
     constants: &'a ConstantPool,
-    cleanups: &'a crate::mir::CleanupSetTable,
-    aliased: BTreeSet<LocalId>,
-    upper: u64,
+    cleanups: &'a CleanupSetTable,
     indices: &'a BTreeMap<LocalId, u64>,
+    reads: BTreeMap<ProgramPoint, Member>,
+    members: BTreeMap<LocalId, Members>,
+    /// All numbers at or above this value occupy one class.
+    threshold: u8,
 }
 
-impl Proof<'_> {
-    fn constant(&self, id: crate::ids::ConstantId) -> Option<Value> {
-        match self.constants.get(id)? {
-            Constant::Bool(value) => Some(Value::Number(u64::from(*value))),
-            // These bit patterns are nonnegative in every supported integer type.
-            Constant::Int { bits, .. } if *bits <= i8::MAX as u128 => {
-                Some(Value::Number((*bits as u64).min(self.upper)))
-            }
-            _ => None,
-        }
-    }
-
+impl Flow<'_> {
     fn operand(&self, state: &State, operand: Operand) -> Option<Value> {
         match operand {
-            Operand::Constant(id) => self.constant(id),
             Operand::Local(local) => state.values.get(&local).copied(),
+            Operand::Constant(id) => match self.constants.get(id)? {
+                Constant::Bool(b) => Some(Value::Number(u8::from(*b))),
+                Constant::Int { bits, .. } if *bits < u128::from(LARGE) => {
+                    Some(Value::Number((*bits as u8).min(self.threshold)))
+                }
+                _ => None,
+            },
         }
     }
 
-    fn binary(&self, state: &State, op: BinaryOp, left: Operand, right: Operand) -> Option<Value> {
-        let (Value::Number(a), Value::Number(b)) =
-            (self.operand(state, left)?, self.operand(state, right)?)
+    fn binary(
+        &self,
+        state: &State,
+        op: BinaryOp,
+        left: Operand,
+        right: Operand,
+    ) -> Result<Option<Value>, Refine> {
+        let Some((Value::Number(a), Value::Number(b))) =
+            self.operand(state, left).zip(self.operand(state, right))
         else {
-            return None;
+            return Ok(None);
         };
         let value = match op {
-            BinaryOp::Add => a.saturating_add(b).min(self.upper),
-            _ if a == self.upper && b == self.upper => return None,
-            BinaryOp::Eq => u64::from(a == b),
-            BinaryOp::Lt => u64::from(a < b),
-            _ => return None,
+            BinaryOp::Add => a.saturating_add(b).min(self.threshold),
+            BinaryOp::Eq | BinaryOp::Lt if a == self.threshold && b == self.threshold => {
+                if self.threshold == LARGE {
+                    return Ok(None);
+                }
+                return Err(Refine);
+            }
+            BinaryOp::Eq => u8::from(a == b),
+            BinaryOp::Lt => u8::from(a < b),
+            _ => return Ok(None),
         };
-        Some(Value::Number(value))
+        Ok(Some(Value::Number(value)))
     }
 
-    fn write(&self, state: &mut State, field: Option<&Place>, place: &Place, value: Option<Value>) {
+    fn member(&self, place: &Place) -> Option<Member> {
+        let step = match place.projections.as_slice() {
+            [Projection::Field(id)] => FieldStep::Field(*id),
+            [Projection::TupleField(i)] => FieldStep::Tuple(*i),
+            [Projection::Index(i)] => FieldStep::Element(*self.indices.get(i)?),
+            _ => return None,
+        };
+        Some((place.base, step))
+    }
+
+    fn write(&self, state: &mut State, place: &Place, value: Option<Value>) {
         state.values.remove(&place.base);
-        if place.is_direct() && !self.aliased.contains(&place.base) {
+        if place.is_direct() {
             if let Some(value) = value {
                 state.values.insert(place.base, value);
             }
         }
-        if let Some(field) = field.filter(|field| field.base == place.base) {
-            let same_element = match (place.projections.as_slice(), field.projections.as_slice()) {
-                ([Projection::Index(a)], [Projection::Index(b)]) => self
-                    .indices
-                    .get(a)
-                    .is_some_and(|i| self.indices.get(b) == Some(i)),
-                _ => false,
-            };
-            if place == field || same_element {
-                state.present = true;
-            } else if place.is_direct() {
-                state.present = value == Some(Value::WholeRecord);
+        let Some(members) = self.members.get(&place.base) else {
+            return;
+        };
+        if place.is_direct() {
+            state.present.retain(|(base, _)| *base != place.base);
+            if value == Some(Value::WholeRecord) {
+                state.present.extend(members);
+            }
+        } else if let Some(member) = self.member(place) {
+            if members.contains(&member) {
+                state.present.insert(member);
             }
         }
     }
 
-    fn take(&self, state: &mut State, field: Option<&Place>, place: &Place) {
+    fn take(&self, state: &mut State, place: &Place) {
         state.values.remove(&place.base);
-        let Some(field) = field else { return };
-        if place.base == field.base
-            && (matches!(field.projections.as_slice(), [Projection::Index(_)])
-                || place.projections.starts_with(&field.projections)
-                || field.projections.starts_with(&place.projections))
-        {
-            state.present = false;
+        if !self.members.contains_key(&place.base) {
+            return;
+        }
+        // A nested extraction also makes the enclosing field incomplete.
+        // An array extraction can use a different index on each iteration.
+        match place.projections.first() {
+            Some(Projection::Field(id)) => {
+                state.present.remove(&(place.base, FieldStep::Field(*id)));
+            }
+            Some(Projection::TupleField(i)) => {
+                state.present.remove(&(place.base, FieldStep::Tuple(*i)));
+            }
+            _ => state.present.retain(|(base, _)| *base != place.base),
         }
     }
 
-    fn operation(&self, state: &mut State, field: Option<&Place>, op: &OperationKind) {
+    fn operation(&self, state: &mut State, op: &OperationKind) -> Result<(), Refine> {
         use OperationKind::*;
         let place = |id: PlaceId| self.body.place(id).expect("verified place");
         let (dest, value) = match *op {
-            Constant { value, destination } => (destination, self.constant(value)),
+            Constant { value, destination } => {
+                (destination, self.operand(state, Operand::Constant(value)))
+            }
             Copy {
                 source,
                 destination,
@@ -119,7 +166,7 @@ impl Proof<'_> {
                     .then(|| state.values.get(&src.base).copied())
                     .flatten();
                 if matches!(op, Move { .. }) {
-                    self.take(state, field, src);
+                    self.take(state, src);
                 }
                 (destination, value)
             }
@@ -128,7 +175,7 @@ impl Proof<'_> {
                 left,
                 right,
                 destination,
-            } => (destination, self.binary(state, op, left, right)),
+            } => (destination, self.binary(state, op, left, right)?),
             Construct {
                 ref kind,
                 destination,
@@ -138,7 +185,7 @@ impl Proof<'_> {
                     .then_some(Value::WholeRecord);
                 visit_operands(op, &mut |operand| {
                     if let Operand::Local(local) = *operand {
-                        self.take(state, field, &Place::direct(local));
+                        self.take(state, &Place::direct(local));
                     }
                 });
                 (destination, value)
@@ -149,235 +196,226 @@ impl Proof<'_> {
             } => {
                 let value = self.operand(state, incoming);
                 if let Operand::Local(local) = incoming {
-                    self.take(state, field, &Place::direct(local));
+                    self.take(state, &Place::direct(local));
                 }
-                self.write(state, field, &Place::direct(destination), value);
-                return;
+                self.write(state, &Place::direct(destination), value);
+                return Ok(());
             }
-            Borrow { destination, .. }
-            | Unary { destination, .. }
-            | Convert { destination, .. } => (destination, None),
+            Borrow {
+                source,
+                mode,
+                destination,
+            } => {
+                // A scalar can change through an exclusive reference from
+                // this point on. Earlier counter tests remain valid.
+                if mode == RefMode::Exclusive {
+                    self.take(state, place(source));
+                }
+                (destination, None)
+            }
+            Unary { destination, .. } | Convert { destination, .. } => (destination, None),
             Drop { target, .. } => {
-                self.take(state, field, place(target));
-                return;
+                self.take(state, place(target));
+                return Ok(());
             }
-            ProofStart { .. } | ProofAssert { .. } | CheckPlace(_) => return,
+            ProofStart { .. } | ProofAssert { .. } | CheckPlace(_) => return Ok(()),
             StorageLive(local) | StorageDead(local) => {
-                self.take(state, field, &Place::direct(local));
-                return;
+                self.take(state, &Place::direct(local));
+                return Ok(());
             }
             Cleanup { set, .. } => {
                 if let Some(cleanup) = self.cleanups.get(set) {
                     for root in &cleanup.roots {
-                        self.take(state, field, place(*root));
+                        self.take(state, place(*root));
                     }
                 } else {
                     *state = State::default();
                 }
-                return;
+                return Ok(());
             }
         };
-        self.write(state, field, place(dest), value);
+        self.write(state, place(dest), value);
+        Ok(())
     }
 
-    fn proves(&self, point: ProgramPoint, field: &Place, budget: &mut usize) -> bool {
-        let field = Some(field);
-        let mut pending = vec![(self.body.entry, State::default())];
-        let mut seen = BTreeSet::new();
-        let mut reached = false;
-        while let Some((id, mut state)) = pending.pop() {
-            if !seen.insert((id, state.clone())) {
-                continue;
-            }
-            let block = self.body.block(id).expect("verified block");
-            let Some(left) = budget.checked_sub(block.operations.len() + state.values.len() + 1)
-            else {
-                *budget = 0;
-                return false;
-            };
-            *budget = left;
-            for (index, operation) in block.operations.iter().enumerate() {
-                if id == point.block && index == point.operation as usize {
-                    reached = true;
-                    if !state.present {
-                        return false;
+    /// A field move needs a counter only if it can repeat. An indexed
+    /// read can need a repair only if some operation can make a hole.
+    /// Leave aliased aggregates to the ordinary loan and vacancy rules.
+    fn collect(&mut self) {
+        use OperationKind::*;
+        let mut aliased = BTreeSet::new();
+        let mut holes = BTreeSet::new();
+        let mut fields = false;
+        for (id, block) in self.body.iter_blocks() {
+            for (i, op) in block.operations.iter().enumerate() {
+                let source = match op.kind {
+                    Borrow { source, .. } => {
+                        aliased.insert(self.body.places[source].base);
+                        continue;
                     }
-                }
-                self.operation(&mut state, field, &operation.kind);
-            }
-            let term = &block.terminator.kind;
-            if let TerminatorKind::Branch {
-                condition,
-                then_block,
-                else_block,
-            } = term
-            {
-                if let Some(Value::Number(value)) = self.operand(&state, *condition) {
-                    pending.push((if value == 0 { *else_block } else { *then_block }, state));
+                    Move { source, .. }
+                    | Copy { source, .. }
+                    | Drop {
+                        target: source,
+                        reason: CleanupReason::ExplicitDrop,
+                    } => &self.body.places[source],
+                    _ => continue,
+                };
+                // Destructuring evaluates its temporary anew each time.
+                // Only a named owner can carry a hole into a later visit.
+                if !matches!(
+                    self.body.locals[source.base].role,
+                    LocalRole::Binding | LocalRole::Parameter
+                ) {
                     continue;
                 }
-            }
-            if matches!(
-                term,
-                TerminatorKind::Call { .. } | TerminatorKind::Suspend { .. }
-            ) {
-                visit_terminator_operands(term, &mut |operand| {
-                    if let Operand::Local(local) = *operand {
-                        self.take(&mut state, field, &Place::direct(local));
-                    }
-                });
-            }
-            if let TerminatorKind::Call { destination, .. } = term {
-                self.write(
-                    &mut state,
-                    field,
-                    self.body.place(*destination).expect("verified call"),
-                    None,
-                );
-            }
-            for successor in successors(term) {
-                pending.push((successor, state.clone()));
+                if !matches!(op.kind, Copy { .. })
+                    && matches!(source.projections.first(), Some(Projection::Index(_)))
+                {
+                    holes.insert(source.base);
+                }
+                let Some(member) = self.member(source) else {
+                    continue;
+                };
+                match (&op.kind, member.1) {
+                    (Move { .. }, FieldStep::Field(_) | FieldStep::Tuple(_)) => fields = true,
+                    (Copy { .. }, FieldStep::Element(_)) => {}
+                    _ => continue,
+                }
+                self.reads.insert(ProgramPoint::new(id, i as u32), member);
             }
         }
-        reached
+        let cyclic = if fields {
+            let (order, _) = flow_order(self.body);
+            cyclic_blocks(self.body, &order)
+        } else {
+            BTreeSet::new()
+        };
+        self.reads.retain(|point, (base, step)| {
+            !aliased.contains(base)
+                && match step {
+                    FieldStep::Element(_) => holes.contains(base),
+                    _ => cyclic.contains(&point.block),
+                }
+        });
+        for &member in self.reads.values() {
+            self.members.entry(member.0).or_default().insert(member);
+        }
     }
 
-    /// Trace scalar control flow only while every branch has one known outcome.
-    fn yield_sequence(&self) -> Option<Vec<FrameStateId>> {
-        let mut state = State::default();
-        let mut id = self.body.entry;
-        let mut budget = 4096_usize;
-        let mut yields = Vec::new();
-        loop {
-            let block = self.body.block(id)?;
-            budget = budget.checked_sub(block.operations.len() + 1)?;
-            for operation in &block.operations {
-                self.operation(&mut state, None, &operation.kind);
+    /// Intersect presence at identical counter states. Revisit a block
+    /// only if another path has removed a guarantee. A generator has an
+    /// exact sequence only while the walk follows one terminating path.
+    fn run(&self) -> Result<Facts, Refine> {
+        use std::collections::btree_map::Entry;
+        let mut reads = self.reads.clone();
+        let mut seen = BTreeMap::new();
+        let mut pending = vec![(self.body.entry, State::default())];
+        let mut sequence = (self.body.kind == BodyKind::Generator).then(Vec::new);
+        while let Some((id, mut state)) = pending.pop() {
+            if reads.is_empty() && sequence.is_none() {
+                break;
             }
-            id = match &block.terminator.kind {
-                TerminatorKind::Goto(target) => *target,
+            let block = &self.body.blocks[id];
+            match seen.entry((id, state.values.clone())) {
+                Entry::Vacant(v) => {
+                    v.insert(state.present.clone());
+                }
+                Entry::Occupied(mut o) => {
+                    sequence = None;
+                    let common = o.get_mut();
+                    let old = common.len();
+                    common.retain(|m| state.present.contains(m));
+                    if old == common.len() {
+                        continue;
+                    }
+                    state.present.clone_from(common);
+                }
+            }
+            for (i, op) in block.operations.iter().enumerate() {
+                let point = ProgramPoint::new(id, i as u32);
+                // A use is valid on every path unless some visit finds
+                // the member vacant. An unreachable use has no such visit.
+                if let Entry::Occupied(read) = reads.entry(point) {
+                    if !state.present.contains(read.get()) {
+                        read.remove();
+                    }
+                }
+                self.operation(&mut state, &op.kind)?;
+            }
+            let term = &block.terminator.kind;
+            match *term {
                 TerminatorKind::Branch {
                     condition,
                     then_block,
                     else_block,
                 } => {
-                    let Value::Number(value) = self.operand(&state, *condition)? else {
-                        return None;
-                    };
-                    if value == 0 {
-                        *else_block
-                    } else {
-                        *then_block
+                    if let Some(Value::Number(value)) = self.operand(&state, condition) {
+                        pending.push((if value == 0 { else_block } else { then_block }, state));
+                        continue;
                     }
+                    sequence = None;
                 }
                 TerminatorKind::Suspend {
                     state: label,
                     yielded,
-                    continuation,
+                    ..
                 } => {
-                    if yields.len() == 32 {
-                        return None;
+                    if let Some(order) = &mut sequence {
+                        order.push(label);
                     }
-                    yields.push(*label);
                     if let Operand::Local(local) = yielded {
-                        state.values.remove(local);
+                        self.take(&mut state, &Place::direct(local));
                     }
-                    *continuation
                 }
-                TerminatorKind::CompleteGenerator | TerminatorKind::Return => {
-                    return Some(yields);
+                TerminatorKind::Call { destination, .. } => {
+                    sequence = None;
+                    visit_terminator_operands(term, &mut |operand| {
+                        if let Operand::Local(local) = *operand {
+                            self.take(&mut state, &Place::direct(local));
+                        }
+                    });
+                    self.write(&mut state, &self.body.places[destination], None);
                 }
-                _ => return None,
-            };
+                TerminatorKind::Goto(_)
+                | TerminatorKind::CompleteGenerator
+                | TerminatorKind::Return => {}
+                _ => sequence = None,
+            }
+            for target in successors(term) {
+                pending.push((target, state.clone()));
+            }
         }
+        Ok(Facts {
+            moves: reads.into_keys().collect(),
+            sequence,
+        })
     }
 }
 
-/// Keep only definite proofs. The ordinary ownership analysis handles every
-/// point for which the optional refinement runs out of precision or work.
-pub(super) fn prove(
+pub(super) fn analyze(
     body: &TypedBody,
     constants: &ConstantPool,
-    cleanups: &crate::mir::CleanupSetTable,
+    cleanups: &CleanupSetTable,
     indices: &BTreeMap<LocalId, u64>,
-) -> (BTreeSet<ProgramPoint>, Option<Vec<FrameStateId>>) {
-    let mut predecessors = BTreeMap::<BlockId, Vec<BlockId>>::new();
-    let mut aliased = BTreeSet::new();
-    let mut candidates = Vec::new();
-    let mut upper = 2;
-    for (id, block) in body.iter_blocks() {
-        for successor in successors(&block.terminator.kind) {
-            predecessors.entry(successor).or_default().push(id);
-        }
-        for (index, operation) in block.operations.iter().enumerate() {
-            match operation.kind {
-                OperationKind::Borrow { source, .. } => {
-                    if let Some(place) = body.place(source) {
-                        aliased.insert(place.base);
-                    }
-                }
-                OperationKind::Move { source, .. } => {
-                    if let Some(place) = body.place(source) {
-                        if matches!(
-                            place.projections.as_slice(),
-                            [Projection::Field(_) | Projection::TupleField(_)]
-                        ) {
-                            candidates.push((ProgramPoint::new(id, index as u32), place));
-                        }
-                    }
-                }
-                OperationKind::Copy { source, .. } => {
-                    if let Some(place) = body.place(source) {
-                        if matches!(place.projections.as_slice(), [Projection::Index(local)] if indices.contains_key(local))
-                        {
-                            candidates.push((ProgramPoint::new(id, index as u32), place));
-                        }
-                    }
-                }
-                OperationKind::Constant { value, .. } => {
-                    if let Some(Constant::Int { bits, .. }) = constants.get(value) {
-                        if *bits <= i8::MAX as u128 {
-                            upper = upper.max(*bits as u64 + 1);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let proof = Proof {
+) -> Facts {
+    let mut flow = Flow {
         body,
         constants,
         cleanups,
-        aliased,
-        upper,
         indices,
+        reads: BTreeMap::new(),
+        members: BTreeMap::new(),
+        threshold: 1,
     };
-    let mut budget = 65536;
-    let mut result = BTreeSet::new();
-    for (point, field) in candidates {
-        if budget == 0 || proof.aliased.contains(&field.base) {
-            continue;
-        }
-        let indexed = matches!(field.projections.as_slice(), [Projection::Index(_)]);
-        let mut pending = predecessors.get(&point.block).cloned().unwrap_or_default();
-        let mut seen = BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if id == point.block
-                || (indexed && predecessors.get(&id).is_some_and(|preds| preds.len() > 1))
-            {
-                if proof.proves(point, field, &mut budget) {
-                    result.insert(point);
-                }
-                break;
-            }
-            if seen.insert(id) {
-                pending.extend(predecessors.get(&id).into_iter().flatten().copied());
-            }
+    flow.collect();
+    // Nonnegative sums preserve the distinction between zero and positive.
+    // Refine only when equality or order could distinguish two members of
+    // the same class. Discard every tentative decision before restarting.
+    loop {
+        match flow.run() {
+            Ok(facts) => return facts,
+            Err(Refine) => flow.threshold *= 2,
         }
     }
-    let sequence = (body.kind == crate::mir::BodyKind::Generator)
-        .then(|| proof.yield_sequence())
-        .flatten();
-    (result, sequence)
 }

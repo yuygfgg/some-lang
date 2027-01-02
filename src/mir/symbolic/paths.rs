@@ -1,264 +1,290 @@
-//! Record only branch outcomes that exclude a later control-flow edge.
+//! A finite transition table for the feasible outcomes of related tests.
+//!
+//! Each history denotes a conjunction of evaluated branch outcomes. We
+//! extend only histories that reach the test and only with feasible arms.
+//! An unobserved branch leaves the history unchanged. Both consumers walk
+//! the same table without retaining expressions or a solver.
 
 use super::*;
+use terms::Id;
 
-const MAX_HISTORY: usize = 4;
-type Outcome = (BlockId, bool);
-pub(crate) type GuardMask = u16;
-
-/// Reserve a bit for an individual outcome only when a proof needs it.
-/// Proving an exclusion for one arm does not require tracking the other.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct Edge {
-    record: GuardMask,
-    /// Each mask is a sufficient conjunction. The empty mask rules out
-    /// this edge independently of any earlier choice.
-    excludes: Vec<GuardMask>,
-}
+/// A body-local index. Zero denotes the empty history.
+pub(crate) type Guard = usize;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Paths {
-    branches: BTreeMap<BlockId, [Edge; 2]>,
+    transitions: BTreeMap<(BlockId, Guard), [Option<Guard>; 2]>,
     entries: BTreeSet<BlockId>,
-    bits: u32,
 }
 
 impl Paths {
-    pub(super) fn set_entries(&mut self, entry: BlockId, headers: BTreeSet<BlockId>) {
-        if self.bits > 0 {
-            self.entries = headers;
-            self.entries.insert(entry);
-        }
-    }
-
-    fn exclude(&mut self, (block, taken): Outcome, required: &[Outcome]) {
-        let missing = required
-            .iter()
-            .filter(|&&(id, arm)| self.record(id, arm) == 0)
-            .count() as u32;
-        if self.bits + missing > GuardMask::BITS {
-            return;
-        }
-        let mut mask = 0;
-        for &(id, arm) in required {
-            let flag = &mut self.branches.entry(id).or_default()[arm as usize].record;
-            if *flag == 0 {
-                *flag = 1 << self.bits;
-                self.bits += 1;
-            }
-            mask |= *flag;
-        }
-        self.branches.entry(block).or_default()[taken as usize]
-            .excludes
-            .push(mask);
-    }
-
-    /// Outcomes can still distinguish obligations after their last test.
-    /// Forget them only at an activation or loop entry. In particular, a
-    /// conditional borrow must keep the presence of its lender until release.
     pub(crate) fn resets(&self, block: BlockId) -> bool {
         self.entries.contains(&block)
     }
 
-    /// Apply one edge of the finite branch automaton. Only branch terminators
-    /// record outcomes. Other edges can still forget a previous outcome.
+    pub(crate) fn branch(&self, block: BlockId, taken: bool, guard: Guard) -> Option<Guard> {
+        self.transitions
+            .get(&(block, guard))
+            .map_or(Some(guard), |pair| pair[taken as usize])
+    }
+
     pub(crate) fn successor(
         &self,
         block: BlockId,
         taken: Option<bool>,
         target: BlockId,
-        mut guards: GuardMask,
-    ) -> Option<GuardMask> {
-        if let Some(taken) = taken {
-            if !self.allows(block, taken, guards) {
-                return None;
-            }
-            guards |= self.record(block, taken);
-        }
-        Some(if self.resets(target) { 0 } else { guards })
-    }
-
-    pub(crate) fn allows(&self, block: BlockId, taken: bool, guards: GuardMask) -> bool {
-        self.branches.get(&block).is_none_or(|pair| {
-            pair[taken as usize]
-                .excludes
-                .iter()
-                .all(|&mask| guards & mask != mask)
-        })
-    }
-
-    pub(crate) fn record(&self, block: BlockId, taken: bool) -> GuardMask {
-        self.branches
-            .get(&block)
-            .map_or(0, |pair| pair[taken as usize].record)
+        guard: Guard,
+    ) -> Option<Guard> {
+        let guard = match taken {
+            Some(taken) => self.branch(block, taken, guard)?,
+            None => guard,
+        };
+        Some(if self.resets(target) { 0 } else { guard })
     }
 }
 
 pub(super) struct Branch {
-    edges: [Bool; 2],
-    inputs: BTreeSet<String>,
-    joined: Vec<BlockId>,
+    test: Bool,
+    reach: Bool,
+    inputs: BTreeSet<Id>,
+    record: bool,
 }
 
-impl Proof<'_> {
+/// A conditional action can leave different permissions at a later join.
+/// Plain scalar updates already have value versions. They only affect
+/// ownership if the local can be vacant or borrowed. An expression temporary
+/// alone (for example a tag passed straight to a call) needs no history.
+#[derive(Default)]
+pub(super) struct Observations {
+    pub blocks: BTreeSet<BlockId>,
+    pub scalars: BTreeSet<LocalId>,
+}
+
+impl Observations {
+    pub fn collect(body: &TypedBody, types: &TypeInterner) -> Self {
+        use crate::mir::{
+            visit_operands, visit_terminator_operands, BindingMutability, CleanupReason,
+        };
+        use OperationKind::*;
+
+        // A direct, copy-only scalar needs just its initialization predicate.
+        // A move, a borrow, or a call that takes the local itself requires
+        // the ordinary resource state, including all holders and dependencies.
+        let mut scalars = BTreeSet::new();
+        let mut resources = BTreeSet::new();
+        for (id, decl) in body.iter_locals() {
+            if !matches!(
+                types.get(decl.ty),
+                Some(TypeKind::Bool | TypeKind::Integer(_) | TypeKind::Float(_) | TypeKind::Void)
+            ) {
+                resources.insert(id);
+            } else if decl.role == LocalRole::Binding
+                && decl.binding_mutability == BindingMutability::VacantMutable
+            {
+                scalars.insert(id);
+            }
+        }
+        for (_, block) in body.iter_blocks() {
+            visit_terminator_operands(&block.terminator.kind, &mut |op| {
+                resources.extend(op.as_local());
+            });
+            for operation in &block.operations {
+                visit_operands(&operation.kind, &mut |op| {
+                    resources.extend(op.as_local());
+                });
+                match operation.kind {
+                    Move { source, .. }
+                    | Borrow { source, .. }
+                    | Drop {
+                        target: source,
+                        reason: CleanupReason::ExplicitDrop,
+                    } => {
+                        resources.insert(body.places[source].base);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        resources.retain(|&id| body.locals[id].role != LocalRole::Temporary);
+        scalars.retain(|id| !resources.contains(id));
+        let blocks = body
+            .iter_blocks()
+            .filter_map(|(id, block)| {
+                let visible = block.operations.iter().any(|op| match op.kind {
+                    Borrow { .. } => true,
+                    Store { destination, .. } => resources.contains(&destination),
+                    _ => {
+                        let mut used = false;
+                        visit_places(&op.kind, &mut |p| {
+                            used |= resources.contains(&body.places[p].base)
+                        });
+                        used
+                    }
+                });
+                visible.then_some(id)
+            })
+            .collect();
+        Self { blocks, scalars }
+    }
+}
+
+/// Only an effect on a path that reaches a join can make the two states
+/// differ there. In particular, an early return cannot affect a later join.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Outcomes {
+    arms: [bool; 2],
+    observed: bool,
+}
+
+impl Outcomes {
+    pub fn one(arm: usize) -> Self {
+        Self {
+            arms: [arm == 0, arm == 1],
+            observed: false,
+        }
+    }
+
+    fn joined(self) -> bool {
+        self.arms == [true; 2]
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.arms[0] |= other.arms[0];
+        self.arms[1] |= other.arms[1];
+        self.observed |= other.observed;
+    }
+}
+
+impl State {
+    /// The two arms of a short-circuit test can both reach the same
+    /// operation without all paths going through it. For `a || b`, both
+    /// values of `a` reach the true block, but the false continuation is
+    /// still pending. Only close an unobserved decision at its full join.
+    pub(super) fn observe(&mut self, visible: bool, pending: &BTreeMap<BlockId, State>) {
+        self.outcomes.retain(|source, outcomes| {
+            if outcomes.joined()
+                && !outcomes.observed
+                && !pending.values().any(|s| s.outcomes.contains_key(source))
+            {
+                return false;
+            }
+            outcomes.observed |= visible;
+            true
+        });
+    }
+}
+
+impl Analysis<'_> {
     pub(super) fn branch(
         &mut self,
         state: &mut State,
         block: BlockId,
         condition: Operand,
     ) -> [Bool; 2] {
+        let t = &self.terms;
         let test = match self.operand(state, condition) {
             Some(Value::Predicate(b)) => b,
-            _ => Bool::fresh_const("test"),
+            _ => t.predicate(),
         };
-        let edges = [
-            Bool::and(&[&state.reach, &test.not()]),
-            Bool::and(&[&state.reach, &test]),
-        ];
-        if matches!(self.purpose, Purpose::Indices) {
-            return edges;
-        }
-        // A fresh Boolean independent of the incoming path can go either
-        // way. Keep its outcomes for comparisons with subsequent tests.
-        if !test.is_const()
-            || test.as_bool().is_some()
-            || inputs(&state.reach).contains(&test.decl().name())
-        {
-            for (i, edge) in edges.iter().enumerate() {
-                if self
-                    .branch_queries
-                    .check(self.solver, std::slice::from_ref(edge))
-                    == SatResult::Unsat
-                {
-                    self.result.paths.exclude((block, i != 0), &[]);
-                    return edges;
+        let reach = state.reach;
+        if !matches!(self.purpose, Purpose::Indices) {
+            let inputs = t.inputs(test.0);
+            // A joined test can matter through other comparisons, including
+            // dominating ones. Follow the transitive closure of shared inputs.
+            let mut related = inputs.clone();
+            loop {
+                let before = related.len();
+                for (&id, outcomes) in &state.outcomes {
+                    let earlier = self.branches.get_mut(&id).expect("preceding branch");
+                    if !related.is_disjoint(&earlier.inputs) {
+                        related.extend(&earlier.inputs);
+                        earlier.record |= outcomes.joined() && outcomes.observed;
+                    }
+                }
+                if before == related.len() {
+                    break;
                 }
             }
+            self.branches.insert(
+                block,
+                Branch {
+                    test,
+                    reach,
+                    inputs,
+                    record: false,
+                },
+            );
         }
-        self.branches.insert(
-            block,
-            Branch {
-                edges: edges.clone(),
-                inputs: inputs(&test),
-                joined: state
-                    .outcomes
-                    .iter()
-                    .rev()
-                    .filter_map(|(&id, &outcomes)| {
-                        (outcomes == 3 && self.branches.contains_key(&id)).then_some(id)
-                    })
-                    .collect(),
-            },
-        );
-        edges
+        [t.and(reach, t.not(test)), t.and(reach, test)]
     }
 
-    /// Reserve bits only after proving an exclusion. Missing or forgotten
-    /// bits can never supply evidence for an exclusion.
-    fn check_history(&mut self, block: BlockId, history: &[Outcome]) {
-        let paths = &mut self.result.paths;
-        let guards = history
-            .iter()
-            .fold(0, |bits, &(id, taken)| bits | paths.record(id, taken));
-        if history
-            .iter()
-            .any(|&(id, taken)| !paths.allows(id, taken, guards))
-        {
-            return;
-        }
-        for taken in [false, true] {
-            if !paths.allows(block, taken, guards) {
+    /// Histories are private to one invocation and one loop iteration.
+    /// Save only a transition that excludes an arm or distinguishes its
+    /// successors. Every retained distinction has the same lifetime as the
+    /// resource state that depends on it, even after the final test.
+    pub(super) fn paths(
+        &mut self,
+        order: &[BlockId],
+        headers: BTreeSet<BlockId>,
+    ) -> Result<Paths, Failure> {
+        let mut paths = Paths::default();
+        let mut guards = BTreeMap::from([(Bool::TRUE, 0)]);
+        let mut incoming = BTreeMap::<BlockId, BTreeSet<Bool>>::new();
+        for &block in order {
+            if block == self.body.entry || headers.contains(&block) {
+                incoming.entry(block).or_default().insert(Bool::TRUE);
+            }
+            let Some(histories) = incoming.remove(&block) else {
                 continue;
-            }
-            let mut assumptions = vec![self.branches[&block].edges[taken as usize].clone()];
-            for &(id, arm) in history {
-                assumptions.push(self.branches[&id].edges[arm as usize].clone());
-            }
-            if self.branch_queries.check(self.solver, &assumptions) != SatResult::Unsat {
+            };
+            let term = &self.body.blocks[block].terminator.kind;
+            let (
+                TerminatorKind::Branch {
+                    then_block,
+                    else_block,
+                    ..
+                },
+                Some(branch),
+            ) = (term, self.branches.get(&block))
+            else {
+                for target in successors(term) {
+                    if !headers.contains(&target) {
+                        incoming.entry(target).or_default().extend(&histories);
+                    }
+                }
                 continue;
-            }
-            // The unsatisfiable core can omit unrelated branches, including
-            // short-circuit tests. Keep the whole proof if the solver cannot
-            // identify its assumptions.
-            let mut required = history.to_vec();
-            if history.len() > 1 {
-                let core = self.solver.get_unsat_core();
-                if !core.is_empty() && core.iter().all(|term| assumptions.contains(term)) {
-                    if !core.contains(&assumptions[0]) {
+            };
+            let (test, reach, record) = (branch.test, branch.reach, branch.record);
+            for history in histories {
+                let current = guards[&history];
+                let t = &self.terms;
+                let arms = [t.not(test), test];
+                let possible = self.decisions.arms(self.session, t, history, reach, test)?;
+                let mut next = [None; 2];
+                for (i, target) in [*else_block, *then_block].into_iter().enumerate() {
+                    if !possible[i] {
                         continue;
                     }
-                    required.retain(|&(id, arm)| {
-                        core.contains(&self.branches[&id].edges[arm as usize])
-                    });
-                }
-            }
-            paths.exclude((block, taken), &required);
-        }
-    }
-
-    /// Follow shared operands transitively. Two comparisons can be
-    /// related through a third, as in a < b, b < c and c < d.
-    fn related_sources(&self, branch: &Branch) -> Vec<BlockId> {
-        let mut inputs = branch.inputs.clone();
-        let mut related = Vec::new();
-        while related.len() < MAX_HISTORY {
-            let Some(&source) = branch.joined.iter().find(|&id| {
-                !related.contains(id) && !self.branches[id].inputs.is_disjoint(&inputs)
-            }) else {
-                break;
-            };
-            inputs.extend(self.branches[&source].inputs.iter().cloned());
-            related.push(source);
-        }
-        related
-    }
-
-    /// Prefer short proofs. Spend the remaining budget on combinations
-    /// such as i != 0, i != 1 and i <= 1 for an unsigned index.
-    pub(super) fn relate_branches(&mut self, order: &[BlockId]) {
-        for &block in order {
-            let Some(branch) = self.branches.get(&block) else {
-                continue;
-            };
-            for source in branch.joined.clone() {
-                if self.branch_queries.0 == 0 {
-                    return;
-                }
-                if !self.branches[&block]
-                    .inputs
-                    .is_disjoint(&self.branches[&source].inputs)
-                {
-                    for taken in [false, true] {
-                        self.check_history(block, &[(source, taken)]);
+                    let outcome = if record && possible[1 - i] {
+                        t.and(history, arms[i])
+                    } else {
+                        history
+                    };
+                    let index = guards.len();
+                    next[i] = Some(*guards.entry(outcome).or_insert(index));
+                    if !headers.contains(&target) {
+                        incoming.entry(target).or_default().insert(outcome);
                     }
                 }
-            }
-        }
-
-        for &block in order {
-            let Some(branch) = self.branches.get(&block) else {
-                continue;
-            };
-            if branch.joined.len() < 2 || self.branch_queries.0 == 0 {
-                continue;
-            }
-            let related = self.related_sources(branch);
-            if related.len() < 2 {
-                continue;
-            }
-            // Check all assignments to the selected branches. A path that
-            // skipped one of them lacks its bit and cannot match the mask.
-            for bits in 0..1 << related.len() {
-                if self.branch_queries.0 == 0 {
-                    return;
+                if next != [Some(current); 2] {
+                    paths.transitions.insert((block, current), next);
                 }
-                let history: Vec<_> = related
-                    .iter()
-                    .enumerate()
-                    .map(|(index, &id)| (id, bits & (1 << index) != 0))
-                    .collect();
-                self.check_history(block, &history);
             }
         }
+        if guards.len() > 1 {
+            paths.entries = headers;
+            paths.entries.insert(self.body.entry);
+        }
+        Ok(paths)
     }
 }

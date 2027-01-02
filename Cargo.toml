@@ -22,7 +22,6 @@ toml = { version = "1.1", default-features = false, features = ["std", "parse", 
 sha2 = "0.10"
 tempfile = "3"
 unicode-width = "0.2"
-z3 = "0.25"
 
 addr2line = { version = "0.25", features = ["std"], default-features = false, optional = true }
 # Mach-O segments with zero sections can yield an unaligned empty byte slice.

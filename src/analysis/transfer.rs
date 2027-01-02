@@ -398,7 +398,7 @@ pub(super) fn transfer_operation_in_context(
     }
 
     let may_abort = operation_may_abort(shape, body, &operation.kind)
-        && !shape.proofs().safe_arithmetic.contains(&point);
+        && !shape.scalar_facts().safe_arithmetic.contains(&point);
     // Group input entries by the output key they produce. Applying the base
     // transfer to each pre-join state and then merging can lose definite facts
     // because the transfer is monotone but not necessarily distributive. The
@@ -5375,6 +5375,13 @@ pub(super) fn forward_control(
     input: &mut AbstractState,
 ) -> Option<Forwarded> {
     let term = body.terminator_at(point)?;
+    if let Some(locals) = shape.scalar_facts().initialized.get(&point) {
+        for base in input.values_mut() {
+            if let BaseState::Reachable { must, .. } = base {
+                install_initialized_locals(shape, must, locals);
+            }
+        }
+    }
     let (condition, then_block, else_block) = match term.kind {
         TerminatorKind::Goto(target) => {
             return Some(Forwarded {
@@ -5394,10 +5401,10 @@ pub(super) fn forward_control(
     let mut no = AbstractState::new();
     for (mut key, base) in std::mem::take(input).into_entries() {
         let [left, right] = branch_arms(shape, point, condition, &key, &base);
-        if left {
+        if let Some(guard) = left {
             let mut taken = key.clone();
-            taken.guards |= shape.proofs().paths.record(point.block, true);
-            if !right {
+            taken.guards = guard;
+            if right.is_none() {
                 visits += yes.route(taken, base);
                 continue;
             }
@@ -5405,8 +5412,8 @@ pub(super) fn forward_control(
             visits += base.fact_count();
             visits += yes.route(taken, base.clone());
         }
-        if right {
-            key.guards |= shape.proofs().paths.record(point.block, false);
+        if let Some(guard) = right {
+            key.guards = guard;
             visits += no.route(key, base);
         }
     }
@@ -5554,15 +5561,14 @@ fn bool_fact(must: &MustSet, slot: SlotId) -> Option<bool> {
         .find(|value| must.contains(&MustFact::BoolValue(slot, *value)))
 }
 
-/// Evaluate the condition once per partition. Return the feasibility of
-/// the true and false arms, in the same order as the successor edges.
+/// Return the successor history for each feasible arm, true first.
 pub(super) fn branch_arms(
     shape: &ContextShape,
     point: ProgramPoint,
     condition: Operand,
     key: &PartitionKey,
     base: &BaseState,
-) -> [bool; 2] {
+) -> [Option<crate::mir::symbolic::Guard>; 2] {
     let known = shape.known_boolean(condition).or_else(|| {
         bool_fact(
             base.must()?,
@@ -5576,8 +5582,14 @@ pub(super) fn branch_arms(
             .then_some(empty_when)
     });
     [true, false].map(|taken| {
-        known.is_none_or(|value| value == taken)
-            && shape.proofs().paths.allows(point.block, taken, key.guards)
+        if known.is_some_and(|value| value != taken) {
+            None
+        } else {
+            shape
+                .scalar_facts()
+                .paths
+                .branch(point.block, taken, key.guards)
+        }
     })
 }
 
@@ -7379,11 +7391,23 @@ fn constant(
         install_field_full(must, destination);
         return true;
     }
-    must.remove(&MustFact::vacant(destination));
-    must.insert(MustFact::full(destination));
-    must.insert(MustFact::owns(destination));
-    must.insert(MustFact::can_read(destination));
+    install_owned_value(must, destination);
     true
+}
+
+fn install_initialized_locals(shape: &ContextShape, must: &mut MustSet, locals: &[LocalId]) {
+    for &local in locals {
+        if let Some(slot) = shape.direct_local_slot(local) {
+            install_owned_value(must, slot);
+        }
+    }
+}
+
+fn install_owned_value(must: &mut MustSet, slot: SlotId) {
+    must.remove(&MustFact::vacant(slot));
+    must.insert(MustFact::full(slot));
+    must.insert(MustFact::owns(slot));
+    must.insert(MustFact::can_read(slot));
 }
 
 /// Preparation resolves `env.*.i` to the capture's slot. Only projections
@@ -7595,6 +7619,12 @@ fn copy(
         return Err(Rejection::unproven(Requirement::LiveDescriptor));
     };
 
+    // A join can hide a definite assignment under complementary guards.
+    // Only direct, copy-only scalars qualify. The usual read and destination
+    // permission checks still apply.
+    if let Some(locals) = shape.scalar_facts().initialized.get(&point) {
+        install_initialized_locals(shape, must, locals);
+    }
     let source_is_field = slot_is_field(shape, must, source);
     // Reading through a dereference copies the pointee value, not the
     // reference that grants access. The access loan stays with the reference
@@ -7777,10 +7807,7 @@ fn copy(
     if destination_is_field {
         install_field_full(must, destination);
     } else {
-        must.remove(&MustFact::vacant(destination));
-        must.insert(MustFact::full(destination));
-        must.insert(MustFact::owns(destination));
-        must.insert(MustFact::can_read(destination));
+        install_owned_value(must, destination);
     }
 
     // Ordinary copies duplicate holder facts (shared references can have
@@ -8277,10 +8304,7 @@ fn move_value(
                 remove_loan_holder(may, loan, source);
             }
         }
-        must.remove(&MustFact::vacant(destination));
-        must.insert(MustFact::full(destination));
-        must.insert(MustFact::owns(destination));
-        must.insert(MustFact::can_read(destination));
+        install_owned_value(must, destination);
         if must.contains(&MustFact::can_write(source)) {
             must.insert(MustFact::can_write(destination));
         }
@@ -8981,10 +9005,7 @@ fn move_field_value(
             });
         }
     } else {
-        must.remove(&MustFact::vacant(destination));
-        must.insert(MustFact::full(destination));
-        must.insert(MustFact::owns(destination));
-        must.insert(MustFact::can_read(destination));
+        install_owned_value(must, destination);
         if carried_write && !destination_write_through {
             must.insert(MustFact::can_write(destination));
         }
@@ -9107,7 +9128,7 @@ fn family_keys_distinct(
     match (left, right) {
         (FamilyMemberKey::Constant(a), FamilyMemberKey::Constant(b)) => a != b,
         (FamilyMemberKey::Dynamic(index), FamilyMemberKey::Constant(position)) => shape
-            .proofs()
+            .scalar_facts()
             .excluded_positions
             .contains(&(index, position)),
         (FamilyMemberKey::Relative(x, a), FamilyMemberKey::Relative(y, b)) => {
@@ -9135,7 +9156,7 @@ fn family_move_conflict(
         MayFact::FamilyMemberMoved(slot, recorded) if slot == base => {
             let distinct = match recorded {
                 FamilyMemberKey::Dynamic(previous) => shape
-                    .proofs()
+                    .scalar_facts()
                     .distinct_members
                     .contains(&(previous, cursor)),
                 _ => family_keys_distinct(shape, must, key, recorded),
@@ -10308,10 +10329,7 @@ fn move_element(
         install_field_storage(shape, must, destination);
         refresh_ancestors_full(shape, may, must, destination);
     } else if destination_element.is_none() {
-        must.remove(&MustFact::vacant(destination));
-        must.insert(MustFact::full(destination));
-        must.insert(MustFact::owns(destination));
-        must.insert(MustFact::can_read(destination));
+        install_owned_value(must, destination);
         install_result_fields(shape, destination, must);
     }
 

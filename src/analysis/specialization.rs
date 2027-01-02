@@ -171,7 +171,7 @@ impl SpecializationTable {
 /// A finite budget for specialization preparation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SpecializationLimits {
-    /// Maximum number of explored states/edges before reporting incompleteness.
+    /// Maximum number of distinct layouts or specialization states.
     pub max_states: usize,
 }
 
@@ -213,7 +213,7 @@ pub enum SpecializationError {
     },
     /// The finite preparation budget was exhausted before the table stabilized.
     ResourceLimit {
-        /// Observed state or edge count.
+        /// Observed number of distinct states.
         observed: usize,
         /// Configured maximum.
         limit: usize,
@@ -248,7 +248,7 @@ impl fmt::Display for SpecializationError {
             } => {
                 write!(
                     f,
-                    "specialization preparation exceeded its work budget ({observed}/{limit})"
+                    "specialization state limit exceeded ({observed}/{limit})"
                 )?;
                 if let Some(body) = body {
                     write!(f, " in {body}")?;
@@ -383,7 +383,7 @@ pub(crate) fn prepare_with_destructors(
         }
     }
     let reached = reachable_bodies(&graph, roots);
-    detect_expanding_cycles(&graph, &reached, limits)?;
+    detect_expanding_cycles(&graph, &reached)?;
     tabulate_specializations(&graph, roots, limits)
 }
 
@@ -1079,7 +1079,6 @@ fn reachable_bodies(graph: &CallGraph, roots: &[BodyId]) -> BTreeSet<BodyId> {
 fn detect_expanding_cycles(
     graph: &CallGraph,
     reached: &BTreeSet<BodyId>,
-    limits: SpecializationLimits,
 ) -> Result<(), PreparationError> {
     // Each edge carries one caller parameter into one callee parameter. A
     // wrapper can grow repeatedly only if that dependency leads back to itself.
@@ -1105,7 +1104,8 @@ fn detect_expanding_cycles(
         }
     }
 
-    let mut work = 0;
+    // The parameter graph is finite. Repeated visits across call sites
+    // do not allocate any new specialization states.
     for (source, target, edge) in wrapped {
         let mut visited = BTreeSet::new();
         let mut pending = vec![target];
@@ -1113,14 +1113,6 @@ fn detect_expanding_cycles(
             if !visited.insert(node) {
                 continue;
             }
-            work += 1;
-            check_specialization_limit(
-                work,
-                limits,
-                Some(edge.caller),
-                Some(edge.call_site),
-                edge.span,
-            )?;
             if node == source {
                 return Err(PreparationError::Specialization(
                     SpecializationError::ExpandingCycle {

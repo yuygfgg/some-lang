@@ -234,9 +234,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             return;
         }
         let deferred = std::mem::take(&mut self.deferred_matches);
-        let Some(snapshot) = self.inference.solved_snapshot(self.types) else {
-            return;
-        };
+        let snapshot = self.inference.solved_snapshot(self.types);
         for deferred in deferred {
             let ty = snapshot
                 .materialize(&deferred.scrutinee, self.types)

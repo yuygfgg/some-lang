@@ -6,7 +6,14 @@ The program is built in three steps. First compute the contribution of a single 
 
 ## 1.1 Preparing the Compiler
 
-If `some-lang` is already installed, create `main.lang` in an empty directory and start with the next section. Building the compiler from source requires Rust, Cargo, Elan for the pinned Lean toolchain, a C compiler, the Z3 development library (4.13.3 or later) and `pkg-config`. See [Toolchain](../../../docs/cli.md#toolchain) for installation details. With rustup, you can select the toolchain from the repository's `rust-toolchain.toml`. Run the following commands in the repository root.
+Put [cvc5](../../../docs/cli.md#toolchain) on `PATH` for static analysis.
+If `some-lang` is already installed, create `main.lang` in an empty
+directory and start with the next section.
+
+Building the compiler from source requires Rust, Cargo, Git, Elan for the
+pinned Lean toolchain, and a C compiler. With rustup, you can select the
+toolchain from the repository's `rust-toolchain.toml`. Run one of the
+following commands in the repository root.
 
 | Need | Command in the repository root |
 | --- | --- |
@@ -270,6 +277,9 @@ fn main() -> void {
 In the inner `let n = n + 1;`, the `n` on the right still refers to the outer variable. After initialization, the inner `n` is 4 while the outer value remains 3. This is called **shadowing**.
 
 A variable with the same name cannot be declared twice in the same scope. To update an existing variable, declare it with `let @n` and then modify it with `n += 1;`. A parameter can also be written `@n: i64`; in that case the function modifies a copy of the passed integer. `let @answer: i64;` can defer initialization, but on every execution path the variable must be assigned before its first read.
+
+[Chapter 2A](02a-conditions.md#2a1-state-the-requirement-at-the-access)
+shows how the checker decides whether two separate tests cover every path.
 
 ## 1.8 Numeric Types and Conversions
 

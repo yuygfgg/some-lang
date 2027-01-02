@@ -1,6 +1,7 @@
 # some-lang language server
 
-Install the [Z3 development library](../../docs/cli.md#toolchain) and `pkg-config`.
+Put [cvc5](../../docs/cli.md#toolchain) on the `PATH` that the editor
+passes to the language server. The server uses cvc5 for static analysis.
 Install the server separately from the [VS Code extension](../../editors/vscode/README.md).
 Run this command from the repository root.
 

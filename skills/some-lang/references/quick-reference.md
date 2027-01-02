@@ -47,6 +47,7 @@ fn main() -> void {
 
 ## Common Forms
 
+- **[Conditions in ownership checks](02a-conditions.md)** A read needs a value on every path to the read. A test of `i != j` applies to the values at that test. Copy an index before an exclusive borrow if you need its old value. Bind a helper's result once to test both `ok` and `!ok`.
 - **[Local assumptions](03a-selections.md)** In an `unsafe` block, `assume_disjoint(x, &mut a[j])` claims separation from `x`. `assume_initialized(move a[j])` claims that the selected element still holds a value. `assume_target(a, &mut s[j])` identifies the array that backs `s`. Establish the fact on every path before you use the operation.
 
 - **[Strided views](../../../std/slice/README.md)** With `import /slice;`, use `data[..].strided(channel, width)` to read one interleaved channel. Use `strided_mut(&mut data[..], channel, width)` to write one channel. For independent write access, call `split_lanes_mut(&mut data[..], width)` once and take one view per `.take_lane()` call. Each view starts a fresh cursor with `.items()` or `.items_mut()`.

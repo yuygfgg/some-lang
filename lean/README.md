@@ -152,10 +152,16 @@ an unknown result or a failed reconstruction leaves the runtime issue
 available for diagnosis. Use `mir_assert` or `mir_vcg` for a manual proof
 without automatic SMT search.
 
+By default, `some_auto` uses cvc5 for SMT queries. If cvc5 is missing
+from `PATH`, the tactic does not try another solver. You can select a
+backend explicitly with `crush.backend`. This setting applies to Lean
+proof search only. The [scalar checker](../docs/semantics.md#automatic-scalar-analysis)
+always uses cvc5 for its solver queries.
+
 | Lean setting | Effect on `some_auto` |
 | --- | --- |
 | `set_option trace.some_auto true` | Show derived facts, solver attempts and the remaining SMT budget. |
-| `set_option crush.backend "z3"` | Select Z3 explicitly. The default prefers cvc5 on `PATH` and uses Z3 if cvc5 is absent. |
+| `set_option crush.backend "none"` | Disable solver calls. The tactic can still use local proof rules. |
 | `set_option crush.reconstruct "core"` | Use core-guided proof reconstruction. With cvc5, the default `"auto"` tries CPC replay, core reconstruction and then Alethe replay. |
 | `set_option crush.timeout 2` | Set the solver timeout in seconds. The default for automatic search is two seconds. Crush can request a certificate in a separate call. |
 | `set_option someLang.proof.smtBudgetMs 5000` | Set the budget for one `some_auto` invocation in milliseconds. Use zero to disable SMT. |

@@ -3,7 +3,7 @@
 //! Callbacks run in allocation order: blocks by `BlockId`, then operations in
 //! source evaluation order. No visitor mutates MIR.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ids::{BlockId, PlaceId};
 use crate::support::Arena;
@@ -216,6 +216,37 @@ pub fn flow_order(body: &TypedBody) -> (Vec<BlockId>, BTreeSet<BlockId>) {
     }
     order.reverse();
     (order, headers)
+}
+
+/// Return the reachable blocks that can execute more than once. Traverse
+/// the reverse graph in decreasing finish order to find the strongly
+/// connected components. Use the order returned by [`flow_order`].
+pub(crate) fn cyclic_blocks(body: &TypedBody, order: &[BlockId]) -> BTreeSet<BlockId> {
+    let mut predecessors = BTreeMap::<BlockId, Vec<BlockId>>::new();
+    let mut cyclic = BTreeSet::new();
+    for &block in order {
+        for target in successors(&body.blocks[block].terminator.kind) {
+            if target == block {
+                cyclic.insert(block);
+            }
+            predecessors.entry(target).or_default().push(block);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for &root in order {
+        let mut pending = vec![root];
+        let mut component = Vec::new();
+        while let Some(block) = pending.pop() {
+            if seen.insert(block) {
+                component.push(block);
+                pending.extend(predecessors.remove(&block).unwrap_or_default());
+            }
+        }
+        if component.len() > 1 {
+            cyclic.extend(component);
+        }
+    }
+    cyclic
 }
 
 /// Visit every non-terminating operation in block order.

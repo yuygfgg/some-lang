@@ -13,6 +13,7 @@ use some_lang::driver::{
 use some_lang::dump::DumpMode;
 use some_lang::ids::Span;
 use some_lang::source::SourceMap;
+use some_lang::types::{Definitions, InferenceLimits, TypeInference, TypeInterner, TypeTerm};
 
 const EXPANDING: &str = "fn g<T>(x: T) -> void {\n\
      let @a = array();\n\
@@ -293,19 +294,34 @@ fn specialization_diagnostics_do_not_leak_internal_ids() {
 }
 
 #[test]
-fn inference_limit_diagnostics_are_resource_limits() {
-    let elements = vec!["1"; 50_000].join(", ");
-    let source = format!("fn main() -> void {{ let a: Array<i64> = [{elements}]; drop a; }}\n");
-    let diagnostics = compile_source("inference_limit.lang", &source)
-        .expect_err("the default inference budget must be exhausted");
-
-    assert!(diagnostics.iter().any(|diagnostic| matches!(
+fn explicit_inference_limits_report_a_resource_error_at_the_constraint() {
+    let mut sources = SourceMap::new();
+    let file = sources.add_file("inference_limit.lang", "1 + 2").unwrap();
+    let definitions = Definitions::new();
+    let mut types = TypeInterner::new();
+    let mut inference =
+        TypeInference::new(&definitions, &types).with_limits(InferenceLimits::new(1, 100));
+    for offset in [0, 4] {
+        inference.require_numeric(
+            TypeTerm::Resolved(types.i64()),
+            Span::new(file, offset, offset + 1),
+        );
+    }
+    let diagnostics = inference.solve(&mut types).diagnostics;
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one inference limit diagnostic, got {diagnostics:?}");
+    };
+    assert_eq!(
         diagnostic.code,
         DiagnosticCode::ResourceLimit(ResourceLimitCode::Preparation)
-    )));
-    assert!(diagnostics
-        .iter()
-        .all(|diagnostic| !matches!(diagnostic.code, DiagnosticCode::Type(_))));
+    );
+    let rendered = diagnostic.render_plain(&sources);
+    assert!(rendered.contains("error[R001]"), "{rendered}");
+    assert!(rendered.contains("inference_limit.lang:1:5"), "{rendered}");
+    assert!(
+        rendered.contains("constraints: 2 of maximum 1"),
+        "{rendered}"
+    );
     assert_eq!(
         classify_diagnostics(&diagnostics),
         EXIT_USAGE_IO_RESOURCE_LIMIT

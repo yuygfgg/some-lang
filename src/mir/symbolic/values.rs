@@ -5,7 +5,7 @@ use super::*;
 /// Use mathematical integers for checked operations. An overflow or a failed
 /// conversion has no continuing execution. Unsupported expressions get fresh
 /// values, including projected loads and call results.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Value {
     Number(Int),
     Predicate(Bool),
@@ -19,68 +19,64 @@ pub(super) enum Value {
 }
 
 impl Value {
-    pub(super) fn select(&self, choice: &Bool, other: &Self) -> Option<Self> {
-        if self == other {
-            return Some(self.clone());
-        }
+    pub(super) fn select(self, terms: &Terms, choice: Bool, other: Self) -> Option<Self> {
         match (self, other) {
-            (Self::Number(a), Self::Number(b)) => Some(Self::Number(choice.ite(a, b))),
-            (Self::Predicate(a), Self::Predicate(b)) => Some(Self::Predicate(choice.ite(a, b))),
+            (Self::Number(a), Self::Number(b)) => Some(Self::Number(terms.select(choice, a, b))),
+            (Self::Predicate(a), Self::Predicate(b)) => Some(Self::Predicate(
+                terms.or(terms.and(choice, a), terms.and(terms.not(choice), b)),
+            )),
             _ => None,
         }
     }
 
-    fn binary(self, op: BinaryOp, rhs: Self) -> Option<Self> {
+    fn binary(self, terms: &Terms, op: BinaryOp, rhs: Self) -> Option<Self> {
         use BinaryOp::*;
         use Value::*;
         let (a, b) = match (self, rhs) {
             (Number(a), Number(b)) => (a, b),
             (Predicate(a), Predicate(b)) => {
                 return Some(Predicate(match op {
-                    Eq => a.iff(b),
-                    Ne => a.xor(b),
+                    Eq => terms.iff(a, b),
+                    Ne => terms.not(terms.iff(a, b)),
                     _ => return None,
                 }))
             }
             _ => return None,
         };
         Some(match op {
-            Add => Number(a + b),
-            Sub => Number(a - b),
-            Mul if a.as_i128().is_some() || b.as_i128().is_some() => Number(a * b),
-            Eq => Predicate(a.eq(b)),
-            Ne => Predicate(a.ne(b)),
-            Lt => Predicate(a.lt(b)),
-            Le => Predicate(a.le(b)),
-            Gt => Predicate(a.gt(b)),
-            Ge => Predicate(a.ge(b)),
+            Add => Number(terms.add(a, b)),
+            Sub => Number(terms.add(a, terms.scale(-1, b))),
+            Mul => Number(if let Some(c) = terms.literal(a) {
+                terms.scale(c, b)
+            } else {
+                terms.scale(terms.literal(b)?, a)
+            }),
+            Eq => Predicate(terms.equal(a, b)),
+            Ne => Predicate(terms.not(terms.equal(a, b))),
+            Lt => Predicate(terms.less(a, b)),
+            Le => Predicate(terms.le(a, b)),
+            Gt => Predicate(terms.less(b, a)),
+            Ge => Predicate(terms.le(b, a)),
             _ => return None,
         })
     }
 }
 
-impl Proof<'_> {
+impl Analysis<'_> {
     pub(super) fn unknown(&self, local: LocalId) -> Option<Value> {
         match self.types.get(*self.body.local_type(local)?)? {
-            TypeKind::Bool => Some(Value::Predicate(Bool::fresh_const("b"))),
-            TypeKind::Integer(kind) => {
-                let value = Int::fresh_const("i");
-                self.solver.assert(in_range(&value, *kind));
-                Some(Value::Number(value))
-            }
+            TypeKind::Bool => Some(Value::Predicate(self.terms.predicate())),
+            TypeKind::Integer(kind) => Some(Value::Number(self.terms.integer(*kind))),
             _ => None,
         }
     }
 
     pub(super) fn read(&self, state: &mut State, local: LocalId) -> Option<Value> {
-        if self.aliased.contains(&local) {
-            return self.unknown(local);
-        }
-        if let Some(value) = state.values.get(&local) {
-            return Some(value.clone());
+        if let Some(&value) = state.values.get(&local) {
+            return Some(value);
         }
         let value = self.unknown(local)?;
-        state.values.insert(local, value.clone());
+        state.values.insert(local, value);
         Some(value)
     }
 
@@ -88,42 +84,36 @@ impl Proof<'_> {
         match operand {
             Operand::Local(local) => self.read(state, local),
             Operand::Constant(id) => match *self.constants.get(id)? {
-                Constant::Bool(b) => Some(Value::Predicate(Bool::from_bool(b))),
+                Constant::Bool(b) => Some(Value::Predicate(Bool::literal(b))),
                 Constant::Int { ty, bits } => {
                     let TypeKind::Integer(kind) = self.types.get(ty)? else {
                         return None;
                     };
-                    Some(Value::Number(Int::from_i128(kind.decode_bits(bits))))
+                    Some(Value::Number(self.terms.constant(kind.decode_bits(bits))))
                 }
                 _ => None,
             },
         }
     }
 
-    fn unique(&mut self, reach: &Bool, value: &Int) -> Option<u64> {
-        if let Some(n) = value.as_u64() {
-            return Some(n);
-        }
-        // An unconstrained integer input still has its entire type domain.
-        if value.is_const() && !inputs(reach).contains(&value.decl().name()) {
-            return None;
-        }
-        if self.check(std::slice::from_ref(reach)) != SatResult::Sat {
-            return None;
-        }
-        // A model only suggests a candidate. Prove that no other value fits.
-        let n = self.solver.get_model()?.eval(value, true)?.as_u64()?;
-        (self.check(&[reach.clone(), value.ne(n)]) == SatResult::Unsat).then_some(n)
-    }
-
-    pub(super) fn write(&mut self, state: &mut State, local: LocalId, value: Option<Value>) {
+    pub(super) fn write(
+        &mut self,
+        state: &mut State,
+        local: LocalId,
+        value: Option<Value>,
+    ) -> Result<(), Failure> {
         state.forget(local);
-        if self.aliased.contains(&local) {
-            return;
+        if matches!(self.purpose, Purpose::Ownership(_))
+            && self.observations.scalars.contains(&local)
+        {
+            state.present.insert(local, Bool::TRUE);
         }
         if self.indices.contains(&local) {
-            let index = match &value {
-                Some(Value::Number(n)) => self.unique(&state.reach, n),
+            let index = match value {
+                Some(Value::Number(n)) => {
+                    self.decisions
+                        .unique(self.session, &self.terms, state.reach, n)?
+                }
                 _ => None,
             };
             // Prepared places are keyed by their evaluated index temporary.
@@ -138,9 +128,10 @@ impl Proof<'_> {
                 }
             }
         }
-        if let Some(v) = value {
+        if let Some(v) = value.or_else(|| self.unknown(local)) {
             state.values.insert(local, v);
         }
+        Ok(())
     }
 
     pub(super) fn operation(
@@ -149,11 +140,13 @@ impl Proof<'_> {
         point: ProgramPoint,
         op: &OperationKind,
         cyclic: bool,
-    ) {
+    ) -> Result<(), Failure> {
         use OperationKind::*;
         let place = |id| &self.body.places[id];
         if matches!(self.purpose, Purpose::Ownership(_)) {
-            visit_places(op, &mut |id| {
+            let mut places = Vec::new();
+            visit_places(op, &mut |id| places.push(id));
+            for id in places {
                 let record = match *op {
                     Borrow { source, .. } if source == id => Some(RegionSite::Borrow(point)),
                     Move { source, .. }
@@ -169,8 +162,8 @@ impl Proof<'_> {
                     },
                     _ => None,
                 };
-                self.access(state, point, id, record, cyclic);
-            });
+                self.access(state, point, id, record, cyclic)?;
+            }
         }
         let (destination, value) = match *op {
             Constant { value, destination } => {
@@ -187,6 +180,9 @@ impl Proof<'_> {
                 let src = place(source);
                 let mut value = None;
                 if src.is_direct() {
+                    // Decide coverage at the use, without splitting the
+                    // resource state at every possible assignment.
+                    self.check_presence(state, point, src.base)?;
                     value = self.read(state, src.base);
                     if matches!(op, Move { .. }) {
                         state.forget(src.base);
@@ -208,8 +204,7 @@ impl Proof<'_> {
                 if let Operand::Local(local) = incoming {
                     state.values.remove(&local);
                 }
-                self.write(state, destination, value);
-                return;
+                return self.write(state, destination, value);
             }
             Unary {
                 op,
@@ -217,8 +212,12 @@ impl Proof<'_> {
                 destination,
             } => {
                 let value = match (op, self.operand(state, argument)) {
-                    (UnaryOp::Not, Some(Value::Predicate(b))) => Some(Value::Predicate(b.not())),
-                    (UnaryOp::Neg, Some(Value::Number(n))) => Some(Value::Number(n.unary_minus())),
+                    (UnaryOp::Not, Some(Value::Predicate(b))) => {
+                        Some(Value::Predicate(self.terms.not(b)))
+                    }
+                    (UnaryOp::Neg, Some(Value::Number(n))) => {
+                        Some(Value::Number(self.terms.scale(-1, n)))
+                    }
                     (UnaryOp::Plus, n) => n,
                     _ => None,
                 };
@@ -233,7 +232,7 @@ impl Proof<'_> {
                 let value = self
                     .operand(state, left)
                     .zip(self.operand(state, right))
-                    .and_then(|(a, b)| a.binary(op, b));
+                    .and_then(|(a, b)| a.binary(&self.terms, op, b));
                 (destination, value)
             }
             Convert {
@@ -245,6 +244,22 @@ impl Proof<'_> {
                 self.operand(state, argument)
                     .filter(|v| matches!(v, Value::Number(_))),
             ),
+            // Taking an exclusive reference starts a new version at this
+            // point. Earlier evaluations and copies still denote the old value.
+            Borrow {
+                source,
+                mode: RefMode::Exclusive,
+                destination,
+            } if matches!(
+                place(source).projections.as_slice(),
+                [] | [Projection::TupleField(_)]
+            ) =>
+            {
+                let local = place(source).base;
+                state.forget(local);
+                self.read(state, local);
+                (destination, None)
+            }
             Borrow {
                 source,
                 destination,
@@ -273,13 +288,13 @@ impl Proof<'_> {
                 {
                     self.read(state, local);
                 }
-                return;
+                return Ok(());
             }
             Drop { target, .. } => {
                 if place(target).is_direct() {
                     state.forget(place(target).base);
                 }
-                return;
+                return Ok(());
             }
             Cleanup { set, .. } => {
                 if let Some(cleanup) = self.cleanups.get(set) {
@@ -287,9 +302,9 @@ impl Proof<'_> {
                         state.forget(place(root).base);
                     }
                 }
-                return;
+                return Ok(());
             }
-            ProofStart { .. } | ProofAssert { .. } | CheckPlace(_) => return,
+            ProofStart { .. } | ProofAssert { .. } | CheckPlace(_) => return Ok(()),
         };
         let dest = place(destination);
         // A write through another view can fill an old vacancy. Keep
@@ -315,22 +330,24 @@ impl Proof<'_> {
                 if let (Some(Value::Number(n)), Some(TypeKind::Integer(ty))) =
                     (&value, self.types.get(self.body.locals[dest.base].ty))
                 {
-                    let fits = in_range(n, *ty);
+                    let fits = self.terms.fits(*n, *ty);
+                    // Abort summaries distinguish blocks. A second possible
+                    // overflow in the same block cannot change its summary.
                     if matches!(self.purpose, Purpose::Ownership(_))
-                        && self.check(&[state.reach.clone(), fits.not()]) == SatResult::Unsat
+                        && self.may_abort_in != Some(point.block)
                     {
-                        self.result.safe_arithmetic.insert(point);
+                        if self.possible(self.terms.and(state.reach, self.terms.not(fits)))? {
+                            self.may_abort_in = Some(point.block);
+                        } else {
+                            self.result.safe_arithmetic.insert(point);
+                        }
                     }
                     // Arithmetic failure aborts before the next operation.
-                    state.reach = Bool::and(&[&state.reach, &fits]);
+                    state.reach = self.terms.and(state.reach, fits);
                 }
             }
-            self.write(state, dest.base, value);
+            self.write(state, dest.base, value)?;
         }
+        Ok(())
     }
-}
-fn in_range(n: &Int, kind: crate::types::IntType) -> Bool {
-    let bound = 1_i128 << (kind.width() - u32::from(kind.is_signed()));
-    let min = if kind.is_signed() { -bound } else { 0 };
-    Bool::and(&[n.ge(Int::from_i128(min)), n.lt(Int::from_i128(bound))])
 }

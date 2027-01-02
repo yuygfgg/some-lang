@@ -322,7 +322,7 @@ impl Explanation<'_> {
         let place = &self.body.places[id];
         let witness = self
             .shape
-            .proofs()
+            .scalar_facts()
             .vacant_elements
             .get(&(self.point, id))
             .and_then(|&(at, _)| vacancy_origin(self.body, at));

@@ -257,6 +257,23 @@ fn array_backed_recursive_struct_is_regular() {
 }
 
 #[test]
+fn repeated_edges_share_the_same_specialization_state() {
+    let calls = "read(&x);".repeat(128);
+    let program = compile(
+        "repeated.lang",
+        &format!(
+            "fn read<T>(x: T) -> void {{ drop x; }}
+             fn repeat<T>(x: T) -> void {{ {calls} }}
+             fn main() -> void {{ repeat(1); }}"
+        ),
+    );
+    // The limit also covers the prelude's nominal layouts.
+    let table = prepare(&program, SpecializationLimits::new(64)).unwrap();
+    assert_eq!(table.body_count(), 3);
+    assert_eq!(table.states(body_id(&program, "read")).unwrap().len(), 1);
+}
+
+#[test]
 fn preparation_resource_limit_is_incomplete_not_regular() {
     let program = compile(
         "resource_limit.lang",

@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 
 use super::draft::BodyRequests;
-use crate::diagnostic::{Diagnostic, DiagnosticCode, InternalCode, TypeCode};
+use crate::diagnostic::{Diagnostic, DiagnosticCode, InternalCode, ResourceLimitCode, TypeCode};
 use crate::ids::{BodyId, LocalId, PlaceId, ProgramPoint, TypeId, TypeVarId};
 use crate::types::definitions::Definitions;
 use crate::types::infer::{InferenceResult, TypeTerm};
@@ -158,6 +158,17 @@ impl DiagnosticRecorder {
     }
 }
 
+impl super::symbolic::Failure {
+    pub(crate) fn diagnostic(self, span: crate::ids::Span) -> Diagnostic {
+        let code = match self {
+            Self::Unavailable(_) => DiagnosticCode::Internal(InternalCode::Io),
+            Self::Internal(_) => DiagnosticCode::Internal(InternalCode::InvariantViolation),
+            Self::Limit(_) => DiagnosticCode::ResourceLimit(ResourceLimitCode::Preparation),
+        };
+        Diagnostic::new(code, self.to_string(), span)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MaterializeError {
     Unbound(TypeVarId),
@@ -249,16 +260,19 @@ pub fn finalize_program(
     // Liveness reads verified control flow and the declared field layout.
     // It leaves the frame states and scope cleanup sets intact.
     if diagnostics.is_empty() {
-        let proofs = super::symbolic::ProofSession::default();
+        let scalar_session = super::symbolic::Session::default();
         for body in &mut typed_bodies {
-            super::liveness::end_dead_loans(
+            if let Err(error) = super::liveness::end_dead_loans(
                 body,
                 definitions,
                 types,
                 &constants,
                 &cleanup_sets,
-                &proofs,
-            );
+                &scalar_session,
+            ) {
+                diagnostics.push(error.diagnostic(body.locals[body.return_local].source.primary));
+                break;
+            }
         }
     }
 

@@ -6,8 +6,9 @@ calibration function change both readings at once?
 
 Start with the [slice operations in Chapter 3](03-collections.md#33-partitioning-non-overlapping-writable-regions).
 If you have already computed the two indices, test them directly.
-After `if (i == j) { return; }` the checker can usually separate
-`&mut data[i]` and `&mut data[j]`.
+After `if (i == j) { return; }` the continuing path has `i != j`.
+That fact separates `&mut data[i]` and `&mut data[j]` while both
+indices [keep their tested values](02a-conditions.md#2a5-track-changes-between-tests).
 
 Sometimes a library knows a fact that the checker cannot derive.
 An `unsafe` block lets the library author supply that fact at one

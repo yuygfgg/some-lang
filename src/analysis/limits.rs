@@ -117,7 +117,8 @@ impl fmt::Display for AnalysisIncomplete {
 
 impl std::error::Error for AnalysisIncomplete {}
 
-/// Finite analysis budgets.
+/// Limits on retained state and, when requested, cumulative work.
+/// Use `usize::MAX` to leave a count unrestricted.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct AnalysisLimits {
     /// Maximum stored abstract facts.
@@ -145,7 +146,7 @@ impl AnalysisLimits {
             max_facts,
             max_partition_entries,
             max_work_items,
-            max_fact_visits: 8_000_000,
+            max_fact_visits: usize::MAX,
             max_contexts: 1_000_000,
             max_waiters: 1_000_000,
         }
@@ -249,12 +250,9 @@ impl AnalysisLimits {
 
 impl Default for AnalysisLimits {
     fn default() -> Self {
-        // Count logical runs and visits independently of the bitmap layout.
-        // Bound retained state and repeated transfers separately.
-        Self {
-            max_fact_visits: 1_536_000_000,
-            ..Self::new(192_000_000, 65_536, 8_000_000)
-        }
+        // A fixed point can require many visits to the same small state.
+        // Limit storage by default, never the order or number of visits.
+        Self::new(192_000_000, 1_000_000, usize::MAX)
     }
 }
 
@@ -263,12 +261,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_analysis_reports_the_first_excess() {
+    fn default_analysis_limits_storage_but_allows_work_to_converge() {
         let limits = AnalysisLimits::default();
+        for kind in [LimitKind::WorkItems, LimitKind::FactVisits] {
+            limits.check(kind, usize::MAX, None, None).unwrap();
+        }
         for (kind, limit) in [
             (LimitKind::Facts, 192_000_000),
-            (LimitKind::FactVisits, 1_536_000_000),
-            (LimitKind::WorkItems, 8_000_000),
+            (LimitKind::PartitionEntries, 1_000_000),
+            (LimitKind::Contexts, 1_000_000),
+            (LimitKind::Waiters, 1_000_000),
         ] {
             limits.check(kind, limit, None, None).unwrap();
             let error = limits.check(kind, limit + 1, None, None).unwrap_err();

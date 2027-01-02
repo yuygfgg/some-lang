@@ -429,6 +429,27 @@ fn an_expired_intermediate_reference_preserves_the_grandparent_suspension() {
 }
 
 #[test]
+fn a_long_alias_chain_ends_at_its_last_read() {
+    // The direct and transitive aliases exceed the former 8192-link cutoff.
+    let aliases = (1..=90)
+        .map(|i| format!("let r{i} = &r{};\n", i - 1))
+        .collect::<String>();
+    let source = format!(
+        "fn main() -> void {{
+            let @n = 1;
+            let r0 = &n;
+            {aliases}
+            let _ = *r90;
+            n += 1;
+        }}"
+    );
+    run("chain.lang", &source);
+    let early = source.replace("let _ = *r90;", "n += 1; let _ = *r90;");
+    let errors = rejects("live_chain.lang", &early);
+    assert_eq!(errors[0].code.code(), "C008");
+}
+
+#[test]
 fn aliases_of_a_reference_cell_keep_it_alive_until_their_last_use() {
     let source = r#"
         import /fmt/raw as out;

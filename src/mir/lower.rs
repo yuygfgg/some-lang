@@ -37,7 +37,7 @@ use crate::types::definitions::{
 };
 use crate::types::infer::{
     ExpectedSource, InferenceResult, LiteralInfo, RequestKey as InferRequestKey, TypeInference,
-    TypeTerm, MAX_PROBE_WORK,
+    TypeTerm,
 };
 use crate::types::prelude::IntrinsicKind;
 use crate::types::{
@@ -258,13 +258,7 @@ fn lower_selected(
             &mut saved_assignments,
             &mut scope,
         );
-        match lowered {
-            Ok(lowered) => absorb_lowered(lowered, &mut bodies, &mut requests, &mut diagnostics),
-            Err(limit) => {
-                diagnostics.push(limit);
-                break;
-            }
-        }
+        absorb_lowered(lowered, &mut bodies, &mut requests, &mut diagnostics);
     }
 
     bodies.sort_by_key(|body| body.id);
@@ -782,7 +776,7 @@ fn lower_body(
     next_cleanup_set: &mut u32,
     saved_assignments: &mut Vec<crate::mir::draft::SavedAssignment>,
     scope: &mut ScopeStack,
-) -> Result<LoweredBody, Diagnostic> {
+) -> LoweredBody {
     let mut builder = DraftBuilder::new(body_id, signature_id, kind);
     let root_scope = builder.alloc_scope(ScopeData::new(None, None));
     let mut scopes = vec![ScopeFrame {
@@ -937,17 +931,6 @@ fn lower_body(
     context.scopes.clear();
     context.finish_deferred_matches();
 
-    if let Some(span) = context.inference.probe_limit_span {
-        return Err(Diagnostic::new(
-            DiagnosticCode::ResourceLimit(ResourceLimitCode::Preparation),
-            "type inference during MIR lowering exceeded its work limit",
-            span,
-        )
-        .with_note(format!(
-            "speculative type inference allows {MAX_PROBE_WORK} work units per body"
-        )));
-    }
-
     let LoweringContext {
         builder,
         inference,
@@ -1002,12 +985,12 @@ fn lower_body(
         call_type_args,
         generator,
     };
-    Ok(LoweredBody {
+    LoweredBody {
         body,
         requests,
         diagnostics,
         closures,
-    })
+    }
 }
 
 /// Closure bodies follow the declared functions in the program's ID space.
@@ -2276,9 +2259,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         // already apply the referent operation; only the mutation check needs
         // to know that the write passes through a reference. Mark the base
         // prefix without changing the existing projection chain.
-        let Some(snapshot) = self.inference.solved_snapshot(self.types) else {
-            return base;
-        };
+        let snapshot = self.inference.solved_snapshot(self.types);
         let resolved = snapshot.resolve_term(&base.ty);
         if let Some(target) = self.direct_reference_target(&resolved) {
             // The referent operation (index/slice) must run on the target, not
@@ -2350,7 +2331,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         // A local's recorded type may still be a variable equalized to a known
         // nominal through its initializer. Resolve a snapshot so field
         // projections are eager enough for implicit reference dereferences.
-        let snapshot = self.inference.solved_snapshot(self.types)?;
+        let snapshot = self.inference.solved_snapshot(self.types);
         let resolved = snapshot.resolve_term(ty);
         self.direct_concrete_nominal(&resolved)
     }
@@ -2588,9 +2569,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         if !matches!(ty, TypeTerm::Var(_)) {
             return self.type_is_reference(ty);
         }
-        let Some(snapshot) = self.inference.solved_snapshot(self.types) else {
-            return false;
-        };
+        let snapshot = self.inference.solved_snapshot(self.types);
         match snapshot.resolve_term(ty) {
             TypeTerm::Reference { .. } => true,
             TypeTerm::Resolved(id) => {
@@ -2915,24 +2894,31 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     // ------------------------------------------------------------------
 
     fn lower_expr(&mut self, expression: &ast::Expr, expected: TypeTerm) -> Value {
-        self.builder.ensure_open(expression.span);
+        self.with_expression(expression.span, |ctx| {
+            ctx.lower_expr_inner(expression, expected)
+        })
+        .unwrap_or_else(|| self.dummy(expression.span))
+    }
+
+    fn with_expression<T>(&mut self, span: Span, lower: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        self.builder.ensure_open(span);
         if self.depth > self.max_depth {
             self.diagnostics.push(Diagnostic::new(
                 DiagnosticCode::ResourceLimit(ResourceLimitCode::Preparation),
                 "lowering recursion depth exceeded",
-                expression.span,
+                span,
             ));
-            return self.dummy(expression.span);
+            return None;
         }
         self.depth += 1;
         // Operand temporaries belong to this expression until its consumer
         // takes them. Nested expressions leave their enclosing operands live.
         let scope = self.scopes.len() - 1;
         let pending = self.scopes[scope].pending_operands.len();
-        let value = self.lower_expr_inner(expression, expected);
+        let result = lower(self);
         self.scopes[scope].pending_operands.truncate(pending);
         self.depth -= 1;
-        value
+        Some(result)
     }
 
     fn lower_unreachable_expr(&mut self, expression: &ast::Expr) {
@@ -3428,7 +3414,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         // callable through a generic substitution. Solve a snapshot so the
         // vacancy metadata on the resolved signature is not erased by the
         // `TypeTerm::Function` representation (which carries no vacancy bits).
-        let snapshot = self.inference.solved_snapshot(self.types)?;
+        let snapshot = self.inference.solved_snapshot(self.types);
         let resolved = snapshot.resolve_term(expected);
         self.resolved_parameter_vacancies(&resolved)
     }
@@ -5774,9 +5760,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     fn match_source(&mut self, source: &PlaceRef) -> (PatternMode, PlaceRef) {
         let mut ty = self.inference.resolve_term(&source.ty);
         if matches!(ty, TypeTerm::Var(_)) {
-            if let Some(snapshot) = self.inference.solved_snapshot(self.types) {
-                ty = snapshot.resolve_term(&ty);
-            }
+            ty = self.inference.solved_snapshot(self.types).resolve_term(&ty);
         }
         if let TypeTerm::Resolved(id) = ty {
             ty = TypeTerm::from_type(id, self.types);
@@ -6802,9 +6786,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         // only exposed by solving the current constraint set. Solve a snapshot
         // without disturbing the live inference state, mirroring reference
         // detection above.
-        let Some(snapshot) = self.inference.solved_snapshot(self.types) else {
-            return false;
-        };
+        let snapshot = self.inference.solved_snapshot(self.types);
         match snapshot.resolve_term(term) {
             TypeTerm::Resolved(id) => matches!(self.types.get(id), Some(TypeKind::Bool)),
             _ => false,
@@ -7041,8 +7023,13 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     }
 
     fn lower_condition(&mut self, expr: &ast::Expr) -> Option<Operand> {
+        self.with_expression(expr.span, |ctx| ctx.lower_condition_inner(expr))
+            .flatten()
+    }
+
+    fn lower_condition_inner(&mut self, expr: &ast::Expr) -> Option<Operand> {
         let bool_ty = TypeTerm::Resolved(self.types.bool());
-        let condition = self.lower_expr(expr, bool_ty.clone());
+        let condition = self.lower_expr_inner(expr, bool_ty.clone());
         self.inference.equalize(
             condition.ty.clone(),
             bool_ty,
@@ -7054,6 +7041,43 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             None
         } else {
             Some(condition.operand)
+        }
+    }
+
+    /// Send each Boolean test directly to its two continuations. A skipped
+    /// right operand has no effects, just as in a nested conditional.
+    /// Return false if the condition itself diverges before either choice.
+    fn lower_branch(&mut self, expr: &ast::Expr, yes: BlockId, no: BlockId) -> bool {
+        self.with_expression(expr.span, |ctx| ctx.lower_branch_inner(expr, yes, no))
+            .unwrap_or(false)
+    }
+
+    fn lower_branch_inner(&mut self, expr: &ast::Expr, yes: BlockId, no: BlockId) -> bool {
+        match &expr.kind {
+            ast::ExprKind::Binary(binary)
+                if matches!(binary.op, ast::BinOp::And | ast::BinOp::Or) =>
+            {
+                let rhs = self.builder.alloc_block(binary.rhs.span);
+                let (on_true, on_false) = if binary.op == ast::BinOp::And {
+                    (rhs, no)
+                } else {
+                    (yes, rhs)
+                };
+                let continues = self.lower_branch(&binary.lhs, on_true, on_false);
+                // Even an unreachable operand needs type checking and proof sites.
+                self.builder.start_block(rhs);
+                self.lower_branch(&binary.rhs, yes, no);
+                continues
+            }
+            ast::ExprKind::Unary(unary) if unary.op == ast::UnaryOp::Not => {
+                self.lower_branch(&unary.expr, no, yes)
+            }
+            ast::ExprKind::Paren(inner) => self.lower_branch(inner, yes, no),
+            _ => {
+                let value = self.lower_condition_inner(expr);
+                self.builder.branch(expr.span, value, yes, no);
+                value.is_some()
+            }
         }
     }
 
@@ -7082,15 +7106,13 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     }
 
     fn lower_if(&mut self, if_expr: &ast::IfExpr, expected: TypeTerm) -> Value {
-        let condition = self.lower_condition(&if_expr.condition);
         let then_block = self.builder.alloc_block(if_expr.then_branch.span);
 
         if let Some(else_branch) = &if_expr.else_branch {
             let else_block = self.builder.alloc_block(else_branch.span());
             let join_block = self.builder.alloc_block(if_expr.span);
-            self.builder
-                .branch(if_expr.condition.span, condition, then_block, else_block);
-            let expected = if condition.is_some() {
+            let continues = self.lower_branch(&if_expr.condition, then_block, else_block);
+            let expected = if continues {
                 expected
             } else {
                 self.fresh_var(if_expr.span, "unreachable branch result")
@@ -7161,7 +7183,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             };
             self.inference
                 .branch_result(vec![then_ty, else_ty], expected, if_expr.span);
-            if condition.is_none() {
+            if !continues {
                 return self.stop_with_never(if_expr.span);
             }
             Value {
@@ -7170,8 +7192,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             }
         } else {
             let join_block = self.builder.alloc_block(if_expr.span);
-            self.builder
-                .branch(if_expr.condition.span, condition, then_block, join_block);
+            let continues = self.lower_branch(&if_expr.condition, then_block, join_block);
             self.builder.start_block(then_block);
             let void_ty = TypeTerm::Resolved(self.types.void());
             let then_ty = self.lower_block_body(
@@ -7186,7 +7207,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                     .terminate(if_expr.then_branch.span, TerminatorKind::Goto(join_block));
             }
             self.builder.start_block(join_block);
-            if condition.is_none() {
+            if !continues {
                 return self.stop_with_never(if_expr.span);
             }
             self.inference
@@ -7203,9 +7224,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             .terminate(while_expr.span, TerminatorKind::Goto(condition_block));
 
         self.builder.start_block(condition_block);
-        let condition = self.lower_condition(&while_expr.condition);
-        self.builder
-            .branch(while_expr.condition.span, condition, body_block, exit_block);
+        let continues = self.lower_branch(&while_expr.condition, body_block, exit_block);
 
         self.builder.start_block(body_block);
         let base_depth = self.scopes.len();
@@ -7228,7 +7247,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 .terminate(while_expr.body.span, TerminatorKind::Goto(condition_block));
         }
         self.builder.start_block(exit_block);
-        if condition.is_none() {
+        if !continues {
             self.builder.close_unreachable(while_expr.span);
         } else if matches!(
             strip_parens(&while_expr.condition).kind,
@@ -8116,9 +8135,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         });
 
         for (index, statement) in block.stmts.iter().enumerate() {
-            if self.inference.probe_limit_span.is_some() {
-                return TypeTerm::Resolved(self.types.void());
-            }
             if Some(index) == trailing {
                 continue;
             }
@@ -8827,7 +8843,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
 
     /// Resolve a still-variable term against a solved snapshot.
     pub(crate) fn solved_type_id(&mut self, term: &TypeTerm) -> Option<crate::ids::TypeId> {
-        let snapshot = self.inference.solved_snapshot(self.types)?;
+        let snapshot = self.inference.solved_snapshot(self.types);
         match snapshot.resolve_term(term) {
             TypeTerm::Resolved(id) => Some(id),
             _ => snapshot.materialize(term, self.types).ok(),

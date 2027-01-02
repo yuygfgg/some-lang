@@ -1211,10 +1211,8 @@ impl fmt::Display for InferenceError {
 
 impl std::error::Error for InferenceError {}
 
-/// Cumulative cost of speculative solves while lowering one body.
-/// A body with 1,024 live mutable references can use 34 million units.
-pub(crate) const MAX_PROBE_WORK: usize = 40_000_000;
-
+/// Optional work limits for callers that need a bounded inference pass.
+/// By default inference runs until it solves the constraints or stops making progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InferenceLimits {
     pub max_constraints: usize,
@@ -1232,10 +1230,7 @@ impl InferenceLimits {
 
 impl Default for InferenceLimits {
     fn default() -> Self {
-        Self {
-            max_constraints: 100_000,
-            max_iterations: 10_000,
-        }
+        Self::new(usize::MAX, usize::MAX)
     }
 }
 
@@ -1293,8 +1288,6 @@ pub struct TypeInference<'d> {
     literal_vars: BTreeMap<TypeVarId, LiteralVarKind>,
     limits: InferenceLimits,
     scheduled: usize,
-    remaining_probe_work: usize,
-    pub(crate) probe_limit_span: Option<Span>,
     iterations: usize,
     limit_hit: Option<Span>,
     requests: BTreeMap<RequestKey, TypeRequest>,
@@ -1332,8 +1325,6 @@ impl<'d> TypeInference<'d> {
             literal_vars: BTreeMap::new(),
             limits: InferenceLimits::default(),
             scheduled: 0,
-            remaining_probe_work: MAX_PROBE_WORK,
-            probe_limit_span: None,
             iterations: 0,
             limit_hit: None,
             requests: BTreeMap::new(),
@@ -1360,20 +1351,12 @@ impl<'d> TypeInference<'d> {
         &self.limits
     }
 
-    /// Charge the accumulated inference state before asking a speculative
-    /// question. The final solve has its own independent constraint budget.
-    pub(crate) fn solved_snapshot(&mut self, types: &mut TypeInterner) -> Option<Self> {
-        let cost =
-            self.scheduled + self.vars.len() + self.requests.len() + self.type_snapshot.len();
-        let Some(remaining) = self.remaining_probe_work.checked_sub(cost) else {
-            self.probe_limit_span
-                .get_or_insert_with(|| self.vars.last().map_or(Span::synthetic(), |v| v.span));
-            return None;
-        };
-        self.remaining_probe_work = remaining;
+    /// Lowering can inspect a partial solution without committing its defaults.
+    /// The final solve reports errors after lowering supplies all constraints.
+    pub(crate) fn solved_snapshot(&self, types: &mut TypeInterner) -> Self {
         let mut snapshot = self.clone();
         let _ = snapshot.solve(types);
-        Some(snapshot)
+        snapshot
     }
 
     pub fn fresh_var(&mut self, span: Span, origin: impl Into<VarOrigin>) -> TypeVarId {
@@ -4951,16 +4934,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn speculative_solves_can_spend_the_exact_budget() {
+    fn snapshots_leave_the_live_inference_state_available_for_later_constraints() {
         let definitions = Definitions::new();
         let mut types = TypeInterner::new();
         let mut inference = TypeInference::new(&definitions, &types);
-        // This body has only the primitive types in its snapshot.
-        inference.remaining_probe_work = types.len();
-        assert!(inference.solved_snapshot(&mut types).is_some());
-        assert_eq!(inference.remaining_probe_work, 0);
-        assert_eq!(inference.probe_limit_span, None);
-        assert!(inference.solved_snapshot(&mut types).is_none());
-        assert_eq!(inference.probe_limit_span, Some(Span::synthetic()));
+        let span = Span::synthetic();
+        let variable = inference.fresh_var(span, "result");
+        let term = TypeTerm::Var(variable);
+        inference.default_if_unconstrained(variable, types.i64(), span);
+        let snapshot = inference.solved_snapshot(&mut types);
+        assert_eq!(
+            snapshot.resolve_term(&term),
+            TypeTerm::Resolved(types.i64())
+        );
+        assert_eq!(inference.resolve_term(&term), term);
+
+        // Each round solves just one new constraint. Previous rounds and
+        // snapshots must not exhaust a cumulative work allowance.
+        let expected = TypeTerm::Resolved(types.bool());
+        for _ in 0..10_001 {
+            inference.equalize(
+                term.clone(),
+                expected.clone(),
+                span,
+                ExpectedSource::Annotation,
+            );
+            let snapshot = inference.solved_snapshot(&mut types);
+            assert_eq!(snapshot.resolve_term(&term), expected);
+            assert!(inference.solve(&mut types).is_ok());
+        }
     }
 }

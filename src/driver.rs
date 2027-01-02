@@ -204,9 +204,7 @@ pub(crate) struct CompileFailure {
 
 impl CompileFailure {
     fn into_diagnostics(self) -> Vec<Diagnostic> {
-        let mut diagnostics = self.diagnostics;
-        normalize_inference_resource_limits(&mut diagnostics);
-        diagnostics
+        self.diagnostics
     }
 
     fn new(stage: CompileStage, diagnostics: Vec<Diagnostic>) -> Self {
@@ -1025,14 +1023,10 @@ fn analyze_entry(
             .with_evidence(Requirement::Transfer, CheckOutcome::Unsupported)]);
         }
         Err(AnalysisFailure::Preparation { body, error }) => {
-            let span = bodies
-                .get(&body)
-                .and_then(|owner| owner.source_span(ProgramPoint::new(owner.entry, 0)))
-                .unwrap_or(entry_span);
-            return Err(vec![Diagnostic::new(
-                DiagnosticCode::ResourceLimit(ResourceLimitCode::Preparation),
-                error.to_string(),
-                span,
+            return Err(vec![layout_diagnostic(
+                error,
+                bodies.get(&body),
+                entry_span,
             )]);
         }
         Err(AnalysisFailure::Incomplete(incomplete)) => {
@@ -1144,30 +1138,6 @@ fn body_label(program: &CompiledProgram, body: BodyId) -> String {
         .unwrap_or_else(|| "an unnamed function".to_owned())
 }
 
-fn normalize_inference_resource_limits(diagnostics: &mut [Diagnostic]) {
-    for diagnostic in diagnostics {
-        let inference_limit = matches!(diagnostic.code, DiagnosticCode::Type(TypeCode::Mismatch))
-            && diagnostic
-                .message
-                .starts_with("type inference exceeded the ")
-            && diagnostic
-                .notes
-                .iter()
-                .any(|note| note.starts_with("reason: "))
-            && diagnostic
-                .notes
-                .iter()
-                .any(|note| note.starts_with("constraints: "))
-            && diagnostic
-                .notes
-                .iter()
-                .any(|note| note.starts_with("iterations: "));
-        if inference_limit {
-            diagnostic.code = DiagnosticCode::ResourceLimit(ResourceLimitCode::Preparation);
-        }
-    }
-}
-
 fn preparation_diagnostics(program: &CompiledProgram, error: PreparationError) -> Vec<Diagnostic> {
     match error {
         PreparationError::InlineLayoutRecursion {
@@ -1228,7 +1198,7 @@ fn preparation_diagnostics(program: &CompiledProgram, error: PreparationError) -
         }) => {
             let mut diagnostic = Diagnostic::new(
                 DiagnosticCode::ResourceLimit(ResourceLimitCode::Preparation),
-                format!("specialization preparation exceeded its work budget ({observed}/{limit})"),
+                format!("specialization state limit exceeded ({observed}/{limit})"),
                 span,
             )
             .with_note("this is an incomplete preparation result, not a proof of nonregularity");
@@ -1252,6 +1222,37 @@ pub(crate) fn prepare_program(
     prepare_layouts(program, specializations, true)
 }
 
+fn layout_diagnostic(error: PrepareError, body: Option<&TypedBody>, fallback: Span) -> Diagnostic {
+    let span = body
+        .and_then(|owner| owner.source_span(ProgramPoint::new(owner.entry, 0)))
+        .unwrap_or(fallback);
+    match error {
+        // The return local names the function or closure. Its first MIR
+        // operation often belongs to an unrelated parameter.
+        PrepareError::Symbolic(failure) => {
+            let definition = body.and_then(|owner| owner.local(owner.return_local));
+            failure.diagnostic(definition.map_or(span, |local| local.source.primary))
+        }
+        PrepareError::IdOverflow { .. }
+        | PrepareError::InlineArrayTooLarge { .. }
+        | PrepareError::UnresolvedCapture
+        | PrepareError::EnvironmentTooLarge => Diagnostic::new(
+            DiagnosticCode::ResourceLimit(ResourceLimitCode::Preparation),
+            error.to_string(),
+            span,
+        ),
+        PrepareError::MissingReturnLocal { .. }
+        | PrepareError::UnknownPlace { .. }
+        | PrepareError::UnknownLocal { .. }
+        | PrepareError::GenericArityMismatch { .. }
+        | PrepareError::MissingBody { .. } => Diagnostic::new(
+            DiagnosticCode::Internal(InternalCode::InvariantViolation),
+            "cannot prepare malformed finalized MIR",
+            span,
+        ),
+    }
+}
+
 fn prepare_layouts(
     program: &CompiledProgram,
     specializations: &SpecializationTable,
@@ -1259,7 +1260,9 @@ fn prepare_layouts(
 ) -> Result<PreparedBodyShapeTable, Vec<Diagnostic>> {
     let mut allocator = RoleAllocator::new();
     let mut prepared = PreparedBodyShapeTable::new();
+    let mut foreign = BTreeSet::new();
     for (id, binding, declaration) in program.foreign_functions() {
+        foreign.insert(id);
         if declaration
             .params
             .iter()
@@ -1273,7 +1276,7 @@ fn prepare_layouts(
     }
     let bodies: BTreeMap<BodyId, &TypedBody> =
         program.bodies.iter().map(|body| (body.id, body)).collect();
-    let proofs = crate::mir::symbolic::ProofSession::default();
+    let scalar_session = crate::mir::symbolic::Session::default();
     let cleanup = program
         .definitions
         .destructors()
@@ -1285,9 +1288,9 @@ fn prepare_layouts(
         narrow,
         specializations.iter().map(|(id, _)| id).chain(cleanup),
     );
-    // Keep a layout for every imported body. Only run optional index
-    // queries for reachable specializations. A foreign callback can enter
-    // a body outside the ordinary call graph, so include all bodies then.
+    // Keep a layout for every imported body. Analyze counters and indices
+    // only for reachable specializations. A foreign callback can enter a body outside
+    // the ordinary call graph, so include all bodies then.
     let has_callbacks = prepared
         .foreign_callbacks
         .iter()
@@ -1300,40 +1303,22 @@ fn prepare_layouts(
             &program.definitions,
             Some(&program.constants),
             &mut allocator,
-            refine.then_some(&proofs),
+            refine.then_some(&scalar_session),
             closures.clone(),
         ) {
             Ok(shape) => {
                 prepared.insert(shape);
             }
             Err(error) => {
-                let (code, message) = match error {
-                    PrepareError::IdOverflow { .. }
-                    | PrepareError::InlineArrayTooLarge { .. }
-                    | PrepareError::UnresolvedCapture
-                    | PrepareError::EnvironmentTooLarge => (
-                        DiagnosticCode::ResourceLimit(ResourceLimitCode::Preparation),
-                        error.to_string(),
-                    ),
-                    PrepareError::MissingReturnLocal { .. }
-                    | PrepareError::UnknownPlace { .. }
-                    | PrepareError::UnknownLocal { .. }
-                    | PrepareError::GenericArityMismatch { .. }
-                    | PrepareError::MissingBody { .. } => (
-                        DiagnosticCode::Internal(InternalCode::InvariantViolation),
-                        "cannot prepare malformed finalized MIR".to_owned(),
-                    ),
-                };
-                return Err(vec![Diagnostic::new(
-                    code,
-                    message,
-                    body.source_span(ProgramPoint::new(body.entry, 0))
-                        .unwrap_or(Span::synthetic()),
+                return Err(vec![layout_diagnostic(
+                    error,
+                    Some(body),
+                    Span::synthetic(),
                 )]);
             }
         }
     }
-    prepared.prepare_counts(&bodies, &program.constants);
+    prepared.prepare_counts(&bodies, &program.constants, &foreign);
     prepared.set_cleanup_sets(build_cleanup_sets(
         program.bodies.iter(),
         &program.frame_layouts,
@@ -2325,9 +2310,8 @@ fn run_dump_command(
     }
 }
 
-fn rejected(mut diagnostics: Vec<Diagnostic>) -> CliOutcome {
-    normalize_inference_resource_limits(&mut diagnostics);
-    diagnostics = prioritize_diagnostics(diagnostics);
+fn rejected(diagnostics: Vec<Diagnostic>) -> CliOutcome {
+    let diagnostics = prioritize_diagnostics(diagnostics);
     let code = classify_diagnostics(&diagnostics);
     CliOutcome {
         code,

@@ -50,6 +50,7 @@ impl PreparedBodyShapeTable {
         &mut self,
         bodies: &BTreeMap<BodyId, &TypedBody>,
         constants: &ConstantPool,
+        foreign: &BTreeSet<BodyId>,
     ) {
         let mut callers = BTreeMap::<BodyId, Vec<BodyId>>::new();
         let mut pending = BTreeSet::new();
@@ -73,7 +74,9 @@ impl PreparedBodyShapeTable {
             let Some(summary) = analyze(bodies[&id], layout, constants, &summaries) else {
                 continue;
             };
-            if summaries.insert(id, summary) != Some(summary) {
+            // Check the model itself, but never export its observations.
+            // The foreign call marshals the buffer before the callee runs.
+            if !foreign.contains(&id) && summaries.insert(id, summary) != Some(summary) {
                 pending.extend(callers.get(&id).into_iter().flatten().copied());
             }
         }

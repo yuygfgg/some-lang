@@ -399,7 +399,9 @@ An empty subslice does not release the caller from joining the
 Before a function can measure a [partially initialized array](../tests/transfer_holes_and_loans.rs),
 the checker verifies that each use of the shared input reads only the
 length. A function that returns the length can still read an element
-before it returns.
+before it returns. A foreign call marshals the entire buffer view before
+the foreign function runs. A [foreign model](../tests/ffi_models.rs)
+cannot grant a length-only exception to its callers.
 
 The [array access checks](unsafe-assumptions.md) keep the selected
 element separate from the state of the complete array. A move records
@@ -552,30 +554,52 @@ holder that another successor still needs. This pass preserves the cleanup
 of owned resources and values with destructors. The interpreter, the
 capability checker and the native backend use the same MIR.
 
-[Scalar analysis](../src/mir/symbolic.rs) uses Z3 to check Boolean and
-integer expressions. A local holds the expression for its current
-definition. Each call result, unsupported load and read of a scalar
-exposed to mutation can introduce an independent value. Checked integer
-operations use mathematical values. Only an in-range result can reach
-the next operation. An overflow proof checks the range before assuming
-that the operation succeeded.
+[Scalar analysis](../src/mir/symbolic.rs) implements the
+[automatic scalar rules](semantics.md#automatic-scalar-analysis).
+The [expression table](../src/mir/symbolic/terms.rs) gives each input its
+own identity and interns equal expressions. The checker constructs only
+Boolean and linear integer terms. A query includes the definitions and
+integer ranges reachable from its predicate and requested model values.
+The [encoder](../src/mir/symbolic/smtlib.rs) emits each definition once.
+The [cvc5 session](../src/mir/symbolic/cvc5.rs) isolates each query in
+its own assertion scope. Sessions use SMT-LIB 2 and QF_LIA. They run
+independently of the Lean proof pipeline.
 
-The analysis starts each loop header with arbitrary inputs. A branch
-or switch selects a successor. A join selects all incoming values from
-one predecessor. Only an unsatisfiable counterexample query can exclude
-an edge or prove two regions disjoint. A model can suggest a constant
-index. A second query must exclude every other value.
+Only an unsatisfiable counterexample query can exclude an edge or prove
+two regions disjoint. A model can suggest a constant index. A second
+query must exclude every other value. The [decision table](../src/mir/symbolic/query.rs)
+shares results within a body. A small per-thread cache also reuses yes or
+no answers for identical closed queries across compilations. It never
+stores models. No expression or solver process enters the capability state.
 
-The checker keeps a bounded set of branch outcomes in the caller's
-partition key. These outcomes distinguish initialization, surviving loans
-and cleanup on related paths. The checker first compares pairs of branches.
-It can then combine up to four earlier outcomes to rule out a later edge.
-Z3 can identify which assumptions suffice to prove the contradiction.
-A path must contain all the required outcomes before the checker can
-exclude that edge. Calls save the caller's outcomes. A new
-invocation or loop iteration starts with an empty history. When the
-partition budget is tight, the checker can merge the optional histories
-and retain the existing tag, frame and callable labels.
+[Conditional lowering](../src/mir/lower.rs) routes each operand of a
+short-circuit condition directly to its two continuations. The checker
+starts each loop header with arbitrary scalar inputs. Each acyclic region
+collects the tests and the effects controlled by each arm. The
+[path table](../src/mir/symbolic/paths.rs) distinguishes outcomes at a join
+when an arm can affect a resource and a later test shares inputs, directly
+or through other comparisons. An effect on a path that already returned
+does not reach the join. A branch extends only the feasible histories
+that reach it. Each transition maps an incoming history to the successor
+history or excludes that edge. Liveness and ownership use the same rule.
+The caller saves its history across a call. The callee starts a new one.
+
+For a vacant scalar that the program only assigns and copies, the checker
+tracks one initialization condition per binding. At a read or an edge into
+a loop header, it checks whether any path can leave the binding vacant.
+This avoids a separate resource state for each combination of independent
+assignments. A borrow, move or explicit drop requires the full resource state.
+
+The [counter analysis](../src/analysis/guarded_moves.rs) visits eligible
+field moves and element reads together. It skips temporaries that each
+iteration creates anew. Counters initially distinguish zero from positive
+values. If a comparison needs to distinguish two values in the same range,
+the pass discards its tentative results and doubles the threshold up to
+128. At a block with the same counter values, it intersects the initialized
+members. It revisits the block only when this set shrinks. An unknown
+choice, call or repeated state ends the search for an exact generator
+suspension sequence. The ordinary frame analysis still checks every
+possible resume.
 
 Region proofs compare snapshots of half-open intervals at the original
 borrow and the later access. They apply to individual accesses through
@@ -611,17 +635,22 @@ initialization guarantee. A dynamic access beyond the new end fails the
 runtime bounds check. A moved element within the current length still
 needs a write to the same position before a read.
 
-The solver has a per-query work limit. The pass also bounds the number
-of queries and the size of the MIR it processes. An unknown result or
-an exhausted budget provides no new permission. The ordinary ownership
-rules still apply. On rejection, a [separate search](../src/mir/symbolic/counterexample.rs)
+An unavailable solver reports I002. An unknown result, a broken connection
+or an invalid reply reports I004. Resource exhaustion during preparation
+or analysis produces an incomplete result. The checker never discards
+required distinctions to meet a query or partition limit. On rejection,
+a [separate search](../src/mir/symbolic/counterexample.rs)
 can show input values for a possible path in the failing function.
 For a conflict with a local borrow, the search follows the holder past
 the conflicting access to a later use. The model must satisfy the guards
 on that same path. This search cannot affect acceptance.
 
-See the [liveness](../tests/nll.rs), [control-flow](../tests/symbolic_paths.rs)
-and [sequence](../tests/symbolic_ranges.rs) tests. The
+See the [scalar contract](../tests/symbolic_contract.rs),
+[conditional lowering](../tests/structured_conditions.rs),
+[loop counters and suspensions](../tests/counter_flow.rs),
+[solver failures](../tests/symbolic_failures.rs),
+[liveness](../tests/nll.rs), [control flow](../tests/symbolic_paths.rs)
+and [sequences](../tests/symbolic_ranges.rs) tests. The
 [finite input checks](../tools/fuzz/verify_paths.py) also compare reported
 counterexamples with the inputs that trigger each conflict.
 

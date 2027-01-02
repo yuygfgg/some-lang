@@ -241,9 +241,10 @@ to write both sensors through independent views of the same array.
 
 Prefer a direct comparison, `split_at`, or separate lanes when the layout
 permits it. A device can also supply a conversion from a sensor number
-to a physical index. The checker might not know that two calls to the
-conversion select different cells. [Chapter 3A](03a-selections.md) shows
-how to justify one access inside the function that knows the layout.
+to a physical index. Save the two results as `i` and `j`. Test `i != j`
+before borrowing both cells. [Chapter 2A](02a-conditions.md#2a5-track-changes-between-tests)
+explains when that comparison still applies. [Chapter 3A](03a-selections.md)
+shows how to justify one access inside the function that knows the layout.
 
 ## 3.4 Byte Representation of Text
 

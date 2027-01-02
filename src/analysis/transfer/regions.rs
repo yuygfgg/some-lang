@@ -96,7 +96,7 @@ fn separated(
     (point, id): (ProgramPoint, PlaceId),
     current: &Place,
 ) -> bool {
-    let proved = |site| shape.proofs().disjoint.contains(&(site, point, id));
+    let proved = |site| shape.scalar_facts().disjoint.contains(&(site, point, id));
     let Some((origin, source)) = local_borrow_site(shape, body, loan) else {
         // Imported loans can name the same point in a different body.
         // Only trust the output role allocated here for this split.

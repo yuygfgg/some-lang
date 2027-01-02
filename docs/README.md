@@ -7,6 +7,7 @@
 | Task | Where to start |
 | --- | --- |
 | Learn some-lang | [Your first program](../skills/some-lang/references/01-start.md) and [ownership and borrowing](../skills/some-lang/references/02-ownership.md) |
+| Check whether branches cover every input | [Which conditions can the checker use?](../skills/some-lang/references/02a-conditions.md) |
 | Find a library operation | [Standard library](../std/README.md) and [built-in declarations](../std/prelude/builtins/README.md) |
 | Build, run, or debug a program | [Command-line reference](cli.md) and [compiler diagnostics](../skills/some-lang/references/13-projects.md#134-locating-errors-from-diagnostics) |
 | Prove a program property in Lean | [Chapter 15 · Program Proofs with Lean](../skills/some-lang/references/15-proofs.md) |
@@ -23,6 +24,8 @@ Copy the entire directory to keep the chapters and their relative links together
 - [Syntax](syntax.md) defines the source forms, precedence, and typing rules.
 - [Semantics](semantics.md) explains how the checker tracks ownership,
   initialization, and borrows across calls and control flow.
+  See [automatic scalar analysis](semantics.md#automatic-scalar-analysis)
+  for the integer and Boolean relations available at an access.
 - The [implementation notes](implementation-decisions.md) cover native
   targets, the runtime, and analysis algorithms.
 - [Local unsafe assumptions](unsafe-assumptions.md) shows how to justify

@@ -591,8 +591,8 @@ Try `some_auto` first. The [counting example](../../../lean/Tests/assertions/loo
 uses it for two concrete calls. The [independent proof](../../../lean/Tests/assertions/loop.lean)
 applies an induction theorem for all signed 64-bit inputs.
 The tactic reuses proved guards and integer bounds on each path.
-If a local proof fails, the tactic can ask
-[cvc5 or Z3](../../../docs/cli.md#toolchain) for help. Lean checks the
+If the local rules leave a goal open, `some_auto` can ask
+[cvc5](../../../docs/cli.md#toolchain) to solve it. Lean checks the
 reconstructed proof. See [automatic proof search](../../../lean/README.md#automatic-proof-search)
 for solver selection and limits.
 

@@ -205,6 +205,10 @@ The first call reads through `r`. No later operation uses `r`, so the write
 to `n` is valid. If a loop can read through `r` on its next iteration, that
 read keeps the borrow live across the end of the loop body.
 
+If a write and a later read depend on different conditions, check whether
+one path can reach both. [Chapter 2A](02a-conditions.md#2a7-follow-a-borrow-across-branches-and-loops)
+works through an example where the write is safe.
+
 A copy can keep the same borrow live. The following program fails with
 C008 because the last call reads through `other` after the write.
 
@@ -430,4 +434,4 @@ An image-editing program needs three functions: one computes the average brightn
 
 **Approach** The first two functions only need to access a contiguous range of pixels, so they use `&[u8]` and `&mut [u8]`, respectively. The background save must retain the image after the call returns, so the third function takes `Array<u8>`, leaving the caller to decide whether to move the original image or clone it first. If the second function must also append a checksum, it needs `&mut Array<u8>` so that it can change the array length.
 
-[Previous chapter](01-start.md) · [Next chapter · Arrays, Slices, and Text](03-collections.md) · [Contents](../SKILL.md)
+[Previous chapter](01-start.md) · [Optional chapter · Which Conditions Can the Checker Use?](02a-conditions.md) · [Next chapter · Arrays, Slices, and Text](03-collections.md) · [Contents](../SKILL.md)

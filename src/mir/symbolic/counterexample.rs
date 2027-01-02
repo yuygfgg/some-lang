@@ -1,6 +1,7 @@
 //! On rejection, find one path that exhibits the reported conflict.
 //! Never use diagnostic exploration to discharge an ownership requirement.
 
+use super::query::{Answer, ModelValue};
 use super::*;
 use crate::diagnostic::CapabilityCode;
 use crate::ids::Span;
@@ -8,7 +9,6 @@ use crate::mir::{
     visit_operands, visit_terminator_operands, visit_terminator_places, CleanupReason, Operation,
 };
 use crate::source::SourceMap;
-use z3::ast::{Ast, Dynamic};
 
 /// A bounded search keeps the branch choices that a normal join can discard.
 /// Each alternative has its own expressions, including earlier index values.
@@ -74,9 +74,9 @@ impl Path {
         used
     }
 
-    fn observe(&mut self, proof: &Proof<'_>, failure: &Failure<'_>, op: &Operation) {
+    fn observe(&mut self, analysis: &Analysis<'_>, failure: &Failure<'_>, op: &Operation) {
         use OperationKind::*;
-        let place = |id| &proof.body.places[id];
+        let place = |id| &analysis.body.places[id];
         if Some(op.source.primary) == failure.origin
             && matches!(
                 op.kind,
@@ -90,7 +90,7 @@ impl Path {
         {
             self.origin_seen = true;
             if let Some(id) = source(&op.kind) {
-                let region = proof.region(&mut self.state, place(id));
+                let region = analysis.region(&mut self.state, place(id));
                 if region.is_some() {
                     self.selection = region;
                 }
@@ -148,7 +148,7 @@ impl Path {
                     Some((place(target).base, false))
                 }
                 Cleanup { set, .. } => {
-                    if let Some(cleanup) = proof.cleanups.get(set) {
+                    if let Some(cleanup) = analysis.cleanups.get(set) {
                         for &id in &cleanup.roots {
                             self.holders.remove(&place(id).base);
                         }
@@ -200,14 +200,14 @@ impl Path {
 
     fn witness_at(
         &mut self,
-        proof: &mut Proof<'_>,
+        analysis: &mut Analysis<'_>,
         failure: &Failure<'_>,
         point: ProgramPoint,
         sources: &SourceMap,
     ) -> Option<String> {
         if self.awaiting_use {
-            if self.uses_holder(proof.body, point) {
-                return self.model(proof, sources);
+            if self.uses_holder(analysis.body, point) {
+                return self.model(analysis, sources);
             }
             return None;
         }
@@ -220,17 +220,24 @@ impl Path {
         {
             return None;
         }
-        let mut test = self.state.reach.clone();
+        let mut test = self.state.reach;
+        let terms = &analysis.terms;
         if let (Some(first), Some(place)) = (&self.selection, failure.subject) {
             if first.base == place.base {
-                if let Some(second) = proof.region(&mut self.state, place) {
-                    test = Bool::and(&[test, first.overlap(&second)]);
+                if let Some(second) = analysis.region(&mut self.state, place) {
+                    test = terms.and(test, first.overlap(terms, &second));
                     if let Some(TypeKind::InlineArray { length, .. }) =
-                        proof.types.get(proof.body.locals[place.base].ty)
+                        analysis.types.get(analysis.body.locals[place.base].ty)
                     {
                         for region in [first, &second] {
-                            let end = region.end.clone().unwrap_or_else(|| Int::from_u64(*length));
-                            test = Bool::and(&[test, region.start.lt(&end), end.le(*length)]);
+                            let end = region.end.unwrap_or_else(|| terms.constant(*length));
+                            test = terms.and(
+                                test,
+                                terms.and(
+                                    terms.less(region.start, end),
+                                    terms.le(end, terms.constant(*length)),
+                                ),
+                            );
                         }
                     }
                 }
@@ -243,29 +250,23 @@ impl Path {
         if self.awaiting_use {
             return None;
         }
-        self.model(proof, sources)
+        self.model(analysis, sources)
     }
 
-    fn model(&self, proof: &mut Proof<'_>, sources: &SourceMap) -> Option<String> {
-        let test = &self.state.reach;
-        if proof.check(std::slice::from_ref(test)) != SatResult::Sat {
-            return None;
-        }
-        let model = proof.solver.get_model()?;
-        // The solver also knows unrelated type ranges. Show only names used
-        // by the path and the failing predicate, once per symbolic input.
-        let mut seen = inputs(test);
-        let mut bindings = Vec::new();
-        for (&local, value) in &self.inputs {
-            let ast = match value {
-                Value::Number(n) => Dynamic::from_ast(n),
-                Value::Predicate(b) => Dynamic::from_ast(b),
-                Value::Slice(_) | Value::Split(_) | Value::ArrayLength(_) => continue,
+    fn model(&self, analysis: &Analysis<'_>, sources: &SourceMap) -> Option<String> {
+        let test = self.state.reach;
+        let mut seen = analysis.terms.inputs(test.0);
+        let mut names = Vec::new();
+        let mut symbols = Vec::new();
+        for (&local, &value) in &self.inputs {
+            let id = match value {
+                Value::Number(Int(id)) | Value::Predicate(Bool(id)) => id,
+                _ => continue,
             };
-            if !ast.is_const() || !seen.remove(&ast.decl().name()) {
+            if !seen.remove(&id) {
                 continue;
             }
-            let decl = &proof.body.locals[local];
+            let decl = &analysis.body.locals[local];
             let name = sources
                 .span_text(decl.source.primary)?
                 .split(':')
@@ -275,30 +276,35 @@ impl Path {
             if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
                 continue;
             }
-            let text = match value {
-                Value::Number(n) if n.as_i128().is_none() => {
-                    model.eval(n, true)?.as_i128()?.to_string()
-                }
-                Value::Predicate(b) if b.as_bool().is_none() => {
-                    model.eval(b, true)?.as_bool()?.to_string()
-                }
-                _ => continue,
-            };
-            bindings.push(format!("{name} = {text}"));
-            if bindings.len() == 6 {
+            names.push(name);
+            symbols.push(id);
+            if names.len() == 6 {
                 break;
             }
         }
-        (!bindings.is_empty()).then(|| {
-            format!(
-                "Z3 found a possible counterexample in this function with {}",
-                bindings.join(", ")
-            )
-        })
+        if symbols.is_empty() {
+            return None;
+        }
+        let Answer::Sat(values) = analysis.session.ask(&analysis.terms, test, &symbols).ok()?
+        else {
+            return None;
+        };
+        let bindings: Vec<_> = names
+            .into_iter()
+            .zip(values)
+            .map(|(name, value)| match value {
+                ModelValue::Int(n) => format!("{name} = {n}"),
+                ModelValue::Bool(b) => format!("{name} = {b}"),
+            })
+            .collect();
+        Some(format!(
+            "possible counterexample in this function with {}",
+            bindings.join(", ")
+        ))
     }
 }
 
-impl Proof<'_> {
+impl Analysis<'_> {
     fn witness(&mut self, failure: Failure<'_>, sources: &SourceMap) -> Option<String> {
         let body = self.body;
         let mut work = vec![(
@@ -334,7 +340,8 @@ impl Proof<'_> {
                 if path.awaiting_use && path.holders.is_empty() {
                     continue 'paths;
                 }
-                self.operation(&mut path.state, point, &op.kind, false);
+                self.operation(&mut path.state, point, &op.kind, false)
+                    .ok()?;
                 let local = match op.kind {
                     OperationKind::StorageLive(local)
                         if body.locals[local].role == LocalRole::Parameter =>
@@ -348,10 +355,8 @@ impl Proof<'_> {
                     }
                     _ => continue,
                 };
-                if !self.aliased.contains(&local) {
-                    if let Some(v) = self.read(&mut path.state, local) {
-                        path.inputs.entry(local).or_insert(v);
-                    }
+                if let Some(v) = self.read(&mut path.state, local) {
+                    path.inputs.entry(local).or_insert(v);
                 }
             }
             let point = body.terminator_point(id)?;
@@ -372,9 +377,10 @@ impl Proof<'_> {
                     else {
                         continue;
                     };
-                    for (target, guard) in [(else_block, test.not()), (then_block, test)] {
-                        let reach = Bool::and(&[&path.state.reach, &guard]);
-                        if self.check(std::slice::from_ref(&reach)) == SatResult::Sat {
+                    for (target, guard) in [(else_block, self.terms.not(test)), (then_block, test)]
+                    {
+                        let reach = self.terms.and(path.state.reach, guard);
+                        if self.possible(reach).ok()? {
                             let mut edge = path.clone();
                             edge.state.reach = reach;
                             work.push((target, edge));
@@ -420,26 +426,24 @@ pub(crate) fn counterexample(
     reason: (CapabilityCode, Option<Span>),
 ) -> Option<String> {
     let (code, origin) = reason;
-    let session = ProofSession::default();
-    let mut proof = Proof::new(
+    let session = Session::default();
+    let mut analysis = Analysis::new(
         &session,
         body,
         types,
         constants,
         cleanups,
         Purpose::Diagnostic,
-    )?;
+    );
     let operation = body.operation_at(point).map(|op| &op.kind);
     let subject = operation.and_then(source).and_then(|id| body.place(id));
-    let requires_vacancy = subject
-        .filter(|p| p.is_direct() && !proof.aliased.contains(&p.base))
-        .and(match code {
-            CapabilityCode::UninitializedValue
-            | CapabilityCode::UseAfterMove
-            | CapabilityCode::UseAfterDrop => Some(true),
-            CapabilityCode::UnjoinedTask | CapabilityCode::InvalidClaim => Some(false),
-            _ => None,
-        });
+    let requires_vacancy = subject.filter(|p| p.is_direct()).and(match code {
+        CapabilityCode::UninitializedValue
+        | CapabilityCode::UseAfterMove
+        | CapabilityCode::UseAfterDrop => Some(true),
+        CapabilityCode::UnjoinedTask | CapabilityCode::InvalidClaim => Some(false),
+        _ => None,
+    });
     // A declaration span is not a control-flow event.
     let origin = origin.filter(|&span| {
         !body.iter_locals().any(|(_, decl)| {
@@ -458,7 +462,7 @@ pub(crate) fn counterexample(
         ),
         _ => false,
     };
-    proof.witness(
+    analysis.witness(
         Failure {
             point,
             origin,

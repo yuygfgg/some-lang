@@ -85,7 +85,7 @@ pub(super) fn element(
         return Ok(true);
     };
     let taken = shape
-        .proofs()
+        .scalar_facts()
         .vacant_elements
         .get(&(point, source))
         .copied();
@@ -188,7 +188,10 @@ fn anchor(
 
     let left = earlier.sequence_selection()?;
     let right = current.sequence_selection()?;
-    let overlaps = shape.proofs().overlapping.contains(&(origin, point, place))
+    let overlaps = shape
+        .scalar_facts()
+        .overlapping
+        .contains(&(origin, point, place))
         || regions::constant_overlap(shape, left, right) == Some(true);
     Some(Anchor {
         binding: binding(shape, body, holder)?,

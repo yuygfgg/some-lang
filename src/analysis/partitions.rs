@@ -59,10 +59,10 @@ impl fmt::Display for ObservationLabel {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct PartitionKey {
     // Most transfers keep every label intact. A branch changes only its
-    // guard mask, so all of its program points can share the same labels.
+    // branch history, so all of its program points can share the same labels.
     labels: Arc<[ObservationLabel]>,
     // Local branch outcomes. A call keeps these in the suspended caller.
-    pub(super) guards: crate::mir::symbolic::GuardMask,
+    pub(super) guards: crate::mir::symbolic::Guard,
 }
 
 impl PartitionKey {

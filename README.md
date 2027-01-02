@@ -14,10 +14,8 @@ in Lean](skills/some-lang/references/15-proofs.md). The project manifest specifi
 ## Run your first program
 
 Install [Rust](rust-toolchain.toml) with rustup and [Lean](lean-toolchain)
-with [Elan](https://github.com/leanprover/elan). Install Git, Clang,
-`pkg-config` and [Z3 with its development library](docs/cli.md#toolchain).
-For automatic Lean proofs, install [cvc5](docs/cli.md#toolchain) to enable
-CPC and Alethe proof replay.
+with [Elan](https://github.com/leanprover/elan). Install Git and Clang.
+Put [cvc5](docs/cli.md#toolchain) on `PATH` for static analysis.
 
 Run these commands from the repository root.
 

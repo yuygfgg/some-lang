@@ -1,39 +1,66 @@
-//! Scalar path proofs for capability analysis.
+//! Function-local scalar facts for liveness and capability analysis.
 //!
 //! Cut cycles at their headers and start each header with arbitrary values.
-//! Within each acyclic region, a local denotes its current expression. A join
-//! selects one incoming environment, including its reachability predicate.
-//! Only finite, proved facts leave this pass. No solver state enters a shape.
+//! Track direct definitions and the conditions under which each operation
+//! can continue. Only finite decisions leave a body. The expressions and
+//! solver state stay out of capability shapes and function summaries.
 
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
-
-use z3::ast::{Ast, Bool, Dynamic, Int};
-use z3::{Params, SatResult, Solver};
+use std::fmt;
 
 use crate::ids::{BlockId, LocalId, PlaceId, ProgramPoint};
+use crate::mir::visit::cyclic_blocks;
 use crate::mir::{
     flow_order, successors, visit_places, BinaryOp, CleanupSetTable, Constant, ConstantPool,
     LocalRole, NumericType, Operand, OperationKind, Place, Projection, TerminatorKind, TypedBody,
     UnaryOp,
 };
-use crate::types::{prelude::IntrinsicKind, IntTypeExt, RefMode, TypeInterner, TypeKind};
+use crate::types::{prelude::IntrinsicKind, IntType, RefMode, TypeInterner, TypeKind};
 
 mod counterexample;
+mod cvc5;
 mod paths;
+mod query;
 mod regions;
+mod smtlib;
+mod terms;
 mod values;
 
 pub(crate) use counterexample::counterexample;
-use paths::Branch;
-pub(crate) use paths::{GuardMask, Paths};
+use paths::{Branch, Observations, Outcomes};
+pub(crate) use paths::{Guard, Paths};
+use query::Decisions;
+pub(crate) use query::Session;
 use regions::Region;
 pub(crate) use regions::RegionSite;
+use terms::{Bool, Int, Terms};
 use values::Value;
 
+/// A required scalar decision failed. Never treat this as a feasible path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Failure {
+    Unavailable(String),
+    Internal(String),
+    Limit(String),
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(message) | Self::Internal(message) | Self::Limit(message) => {
+                f.write_str(message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for Failure {}
+
 #[derive(Debug, Default, Eq, PartialEq)]
-pub(crate) struct Proofs {
+pub(crate) struct Facts {
     pub paths: Paths,
+    /// Plain unaliased locals assigned on every path to a read or loop edge.
+    pub initialized: BTreeMap<ProgramPoint, Vec<LocalId>>,
     pub safe_arithmetic: BTreeSet<ProgramPoint>,
     pub indices: BTreeMap<LocalId, u64>,
     /// Pairs of single-use evaluated indices into the same owned sequence.
@@ -53,7 +80,10 @@ pub(crate) struct Proofs {
 struct State {
     reach: Bool,
     values: BTreeMap<LocalId, Value>,
-    outcomes: BTreeMap<BlockId, u8>,
+    // The expression under which a conditionally assigned scalar is full.
+    // Absence means that no assignment has established its presence.
+    present: BTreeMap<LocalId, Bool>,
+    outcomes: BTreeMap<BlockId, Outcomes>,
     regions: BTreeMap<RegionSite, Region>,
     unrepaired: BTreeSet<ProgramPoint>,
 }
@@ -61,37 +91,70 @@ struct State {
 impl State {
     fn forget(&mut self, local: LocalId) {
         self.values.remove(&local);
+        self.present.remove(&local);
         self.regions.retain(|_, region| region.base != local);
     }
 
     fn entry() -> Self {
         Self {
-            reach: Bool::from_bool(true),
+            reach: Bool::TRUE,
             values: BTreeMap::new(),
             outcomes: BTreeMap::new(),
+            present: BTreeMap::new(),
             regions: BTreeMap::new(),
             unrepaired: BTreeSet::new(),
         }
     }
 
-    fn merge(&mut self, other: Self) {
-        // Entry selectors and switch choices make incoming paths disjoint.
-        // Select every local with the same incoming predicate.
-        let select = self.reach.clone();
-        self.reach = Bool::or(&[&select, &other.reach]).simplify();
+    fn merge(&mut self, mut other: Self, analysis: &Analysis<'_>) {
+        if other.reach == Bool::FALSE {
+            return;
+        }
+        if self.reach == Bool::FALSE {
+            *self = other;
+            return;
+        }
+        let terms = &analysis.terms;
+        // Keep the common definition of a binding. An expression temporary
+        // (including a materialized short-circuit result) can directly
+        // select its value with the predecessor's predicate.
+        let choice = self.reach;
+        self.reach = terms.or(self.reach, other.reach);
         self.values.retain(|local, value| {
-            let Some(joined) = other
-                .values
-                .get(local)
-                .and_then(|v| value.select(&select, v))
-            else {
+            let Some(&right) = other.values.get(local) else {
                 return false;
             };
-            *value = joined;
-            true
+            if *value == right {
+                return true;
+            }
+            let joined = if analysis.body.locals[*local].role == LocalRole::Temporary {
+                value.select(terms, choice, right)
+            } else {
+                // Different assignments give the local a fresh identity
+                // shared by all reads after this join.
+                analysis.unknown(*local)
+            };
+            match joined {
+                Some(selected) => {
+                    *value = selected;
+                    true
+                }
+                None => false,
+            }
         });
+        // At a join a scalar is present if one predecessor reached this
+        // block with the scalar present. Its numeric value can be unknown.
+        for (&local, guard) in &mut self.present {
+            let right = other.present.remove(&local).unwrap_or(Bool::FALSE);
+            if *guard != right {
+                *guard = terms.or(terms.and(choice, *guard), terms.and(other.reach, right));
+            }
+        }
+        for (local, guard) in other.present {
+            self.present.insert(local, terms.and(other.reach, guard));
+        }
         for (block, outcomes) in other.outcomes {
-            *self.outcomes.entry(block).or_default() |= outcomes;
+            self.outcomes.entry(block).or_default().merge(outcomes);
         }
         // A snapshot must dominate the access in this acyclic region.
         self.regions
@@ -101,118 +164,121 @@ impl State {
     }
 }
 
-/// Keep one incremental solver per compiler pass, local to the compiling
-/// thread. A fresh assertion scope isolates each body, including its inputs.
-#[derive(Default)]
-pub(crate) struct ProofSession {
-    solver: OnceCell<Option<Solver>>,
-}
-
-impl ProofSession {
-    fn scope(&self) -> Option<&Solver> {
-        let solver = self
-            .solver
-            .get_or_init(|| {
-                let mut params = Params::new();
-                params.set_u32("rlimit", 30_000);
-                let solver = Solver::new();
-                solver.set_params(&params).ok()?;
-                Some(solver)
-            })
-            .as_ref()?;
-        solver.push();
-        Some(solver)
-    }
-}
-
-/// Keep branch precision independent of index and arithmetic queries.
-struct Budget(usize);
-
-impl Budget {
-    fn check(&mut self, solver: &Solver, assumptions: &[Bool]) -> SatResult {
-        if self.0 == 0 {
-            return SatResult::Unknown;
-        }
-        self.0 -= 1;
-        solver.check_assumptions(assumptions)
-    }
-}
-
-/// A filter for useful queries. An omitted pair preserves both edges.
-fn inputs(test: &Bool) -> BTreeSet<String> {
-    let mut seen = BTreeSet::new();
-    let mut variables = BTreeSet::new();
-    let mut work = vec![Dynamic::from_ast(test)];
-    while let Some(term) = work.pop() {
-        if !seen.insert(term.get_z3_ast()) {
-            continue;
-        }
-        if term.is_const() {
-            if term.as_bool().is_some_and(|b| b.as_bool().is_none())
-                || term.as_int().is_some_and(|n| n.as_i128().is_none())
-            {
-                variables.insert(term.decl().name());
-            }
-        } else {
-            work.extend(term.children());
-        }
-    }
-    variables
-}
-
-struct Proof<'a> {
+struct Analysis<'a> {
     body: &'a TypedBody,
     types: &'a TypeInterner,
     constants: &'a ConstantPool,
     cleanups: &'a CleanupSetTable,
-    aliased: BTreeSet<LocalId>,
     indices: BTreeSet<LocalId>,
     selections: BTreeSet<LocalId>,
-    solver: &'a Solver,
-    queries: Budget,
-    branch_queries: Budget,
-    conflict_queries: Budget,
+    session: &'a Session,
+    observations: Observations,
+    terms: Terms,
+    decisions: Decisions,
     purpose: Purpose<'a>,
     branches: BTreeMap<BlockId, Branch>,
-    result: Proofs,
+    may_abort_in: Option<BlockId>,
+    result: Facts,
 }
 
-impl Drop for Proof<'_> {
-    fn drop(&mut self) {
-        self.solver.pop(1).expect("one assertion scope per body");
-    }
-}
-
-impl Proof<'_> {
-    fn check(&mut self, assumptions: &[Bool]) -> SatResult {
-        self.queries.check(self.solver, assumptions)
+impl Analysis<'_> {
+    fn possible(&mut self, test: Bool) -> Result<bool, Failure> {
+        self.decisions.possible(self.session, &self.terms, test)
     }
 
-    fn run(mut self) -> Proofs {
+    fn check_presence(
+        &mut self,
+        state: &State,
+        point: ProgramPoint,
+        local: LocalId,
+    ) -> Result<(), Failure> {
+        if let Some(&present) = state.present.get(&local) {
+            if !self.possible(self.terms.and(state.reach, self.terms.not(present)))? {
+                self.result
+                    .initialized
+                    .entry(point)
+                    .or_default()
+                    .push(local);
+            }
+        }
+        Ok(())
+    }
+
+    fn initial_state(&self, id: BlockId, selector: Option<Int>, header: bool) -> State {
+        let mut initial = State::entry();
+        if header {
+            // An input first used on a short-circuited arm must still
+            // denote the same value on the other arm.
+            for (local, decl) in self.body.iter_locals() {
+                if matches!(decl.role, LocalRole::Parameter | LocalRole::Binding) {
+                    self.read(&mut initial, local);
+                }
+            }
+        }
+        if let Some(selector) = selector {
+            initial.reach = self
+                .terms
+                .equal(selector, self.terms.constant(id.raw_u64()));
+        }
+        initial
+    }
+
+    fn call(
+        &mut self,
+        state: &mut State,
+        point: ProgramPoint,
+        destination: PlaceId,
+        arguments: &[crate::mir::CallArgument],
+        cyclic: bool,
+    ) -> Result<(), Failure> {
+        let place = &self.body.places[destination];
+        if !place.is_direct() {
+            state.unrepaired.clear();
+            if matches!(place.projections.as_slice(), [Projection::TupleField(_)]) {
+                state.values.remove(&place.base);
+            }
+            return Ok(());
+        }
+        // An ordinary return has a fresh identity. A split captures the
+        // original view, except where several instances can coexist.
+        let value = match self.purpose {
+            Purpose::Ownership(intrinsics)
+                if !cyclic && intrinsics.get(&point) == Some(&IntrinsicKind::SplitAt) =>
+            {
+                self.split_at(state, point, arguments)
+            }
+            _ => None,
+        };
+        self.write(state, place.base, value)
+    }
+
+    fn run(mut self) -> Result<Facts, Failure> {
         let (order, headers) = flow_order(self.body);
         let cyclic = if !headers.is_empty() && matches!(self.purpose, Purpose::Ownership(_)) {
             cyclic_blocks(self.body, &order)
         } else {
             BTreeSet::new()
         };
+        let track_paths = !matches!(self.purpose, Purpose::Indices);
         let mut incoming = BTreeMap::new();
-        let entry = (!headers.is_empty()).then(|| Int::fresh_const("entry"));
+        // Acyclic regions can converge after different loop exits. Keep
+        // their entry choices exclusive when selecting expression results.
+        let entry = (!headers.is_empty()).then(|| self.terms.integer(IntType::Usize));
         for &id in &order {
             let block = &self.body.blocks[id];
-            let mut state = incoming.remove(&id).unwrap_or_else(|| {
-                let mut initial = State::entry();
-                if let Some(selector) = &entry {
-                    initial.reach = selector.eq(id.raw_u64());
-                }
-                initial
-            });
+            let mut state = incoming
+                .remove(&id)
+                .unwrap_or_else(|| self.initial_state(id, entry, headers.contains(&id)));
+            if track_paths {
+                state.observe(self.observations.blocks.contains(&id), &incoming);
+            }
             for (index, operation) in block.operations.iter().enumerate() {
                 self.operation(
                     &mut state,
                     ProgramPoint::new(id, index as u32),
                     &operation.kind,
                     cyclic.contains(&id),
-                );
+                )?;
             }
             let term = &block.terminator.kind;
             let branch = match *term {
@@ -229,114 +295,120 @@ impl Proof<'_> {
                     destination,
                     ..
                 } => {
-                    let place = &self.body.places[destination];
-                    if !place.is_direct() {
-                        state.unrepaired.clear();
-                    }
-                    if place.is_direct() {
-                        // A cyclic split can have several live instances with
-                        // different boundaries. Do not reuse one snapshot.
-                        let point = ProgramPoint::terminator(id, block.operations.len() as u32);
-                        let value = match self.purpose {
-                            Purpose::Ownership(intrinsics)
-                                if !cyclic.contains(&id)
-                                    && intrinsics.get(&point) == Some(&IntrinsicKind::SplitAt) =>
-                            {
-                                self.split_at(&mut state, point, arguments)
-                            }
-                            _ => self.unknown(place.base),
-                        };
-                        self.write(&mut state, place.base, value);
-                    } else if matches!(place.projections.as_slice(), [Projection::TupleField(_)]) {
-                        state.values.remove(&place.base);
-                    }
+                    let point = ProgramPoint::terminator(id, block.operations.len() as u32);
+                    self.call(
+                        &mut state,
+                        point,
+                        destination,
+                        arguments,
+                        cyclic.contains(&id),
+                    )?;
                     None
                 }
                 _ => None,
             };
-            let arm =
-                matches!(term, TerminatorKind::SwitchTag { .. }).then(|| Int::fresh_const("arm"));
-            for next in successors(term) {
-                if headers.contains(&next) {
-                    continue;
+            let arm = matches!(term, TerminatorKind::SwitchTag { .. })
+                .then(|| self.terms.integer(IntType::Usize));
+            let successors = successors(term);
+            // A loop starts with fresh scalar values. Hand off established
+            // initialization to the ordinary resource fixed point first.
+            if !state.present.is_empty()
+                && matches!(self.purpose, Purpose::Ownership(_))
+                && successors.iter().any(|target| headers.contains(target))
+            {
+                let point = ProgramPoint::terminator(id, block.operations.len() as u32);
+                for &local in state.present.keys() {
+                    self.check_presence(&state, point, local)?;
                 }
-                let mut edge = state.clone();
+            }
+            let mut outgoing = successors
+                .into_iter()
+                .filter(|target| !headers.contains(target));
+            let Some(first) = outgoing.next() else {
+                continue;
+            };
+            let mut send = |next: BlockId, mut edge: State| {
                 if let Some((taken, paths)) = &branch {
                     let arm = (next == *taken) as usize;
-                    edge.reach = paths[arm].clone();
-                    edge.outcomes.insert(id, 1 << arm);
-                } else if let Some(selector) = &arm {
-                    edge.reach = Bool::and(&[&state.reach, &selector.eq(next.raw_u64())]);
+                    edge.reach = paths[arm];
+                    if track_paths {
+                        edge.outcomes.insert(id, Outcomes::one(arm));
+                    }
+                } else if let Some(selector) = arm {
+                    edge.reach = self.terms.and(
+                        edge.reach,
+                        self.terms
+                            .equal(selector, self.terms.constant(next.raw_u64())),
+                    );
                 }
                 match incoming.entry(next) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         entry.insert(edge);
                     }
                     std::collections::btree_map::Entry::Occupied(mut entry) => {
-                        entry.get_mut().merge(edge)
+                        entry.get_mut().merge(edge, &self)
                     }
                 }
+            };
+            // Straight-line continuations can take the incoming environment.
+            for next in outgoing {
+                send(next, state.clone());
             }
+            send(first, state);
         }
-        if self.branches.len() > 1 {
-            self.relate_branches(&order);
+        if !self.branches.is_empty() {
+            self.result.paths = self.paths(&order, headers)?;
         }
-        self.result.paths.set_entries(self.body.entry, headers);
-        std::mem::take(&mut self.result)
+        Ok(self.result)
     }
 }
 
 pub(crate) fn branch_paths(
-    session: &ProofSession,
+    session: &Session,
     body: &TypedBody,
     types: &TypeInterner,
     constants: &ConstantPool,
     cleanups: &CleanupSetTable,
-) -> Paths {
-    Proof::new(session, body, types, constants, cleanups, Purpose::Branches)
-        .map(|proof| proof.run().paths)
-        .unwrap_or_default()
+) -> Result<Paths, Failure> {
+    let analysis = Analysis::new(session, body, types, constants, cleanups, Purpose::Branches);
+    Ok(analysis.run()?.paths)
 }
 
 /// An element layout needs its constant indices before the worklist starts.
 /// Defer every other query until the body is actually reached.
 pub(crate) fn constant_indices(
-    session: &ProofSession,
+    session: &Session,
     body: &TypedBody,
     types: &TypeInterner,
     constants: &ConstantPool,
     cleanups: &CleanupSetTable,
     candidates: BTreeSet<LocalId>,
-) -> BTreeMap<LocalId, u64> {
+) -> Result<BTreeMap<LocalId, u64>, Failure> {
     if candidates.is_empty() {
-        return BTreeMap::new();
+        return Ok(BTreeMap::new());
     }
-    let Some(mut proof) = Proof::new(session, body, types, constants, cleanups, Purpose::Indices)
-    else {
-        return BTreeMap::new();
-    };
-    proof.indices = candidates;
-    proof.run().indices
+    let mut analysis = Analysis::new(session, body, types, constants, cleanups, Purpose::Indices);
+    analysis.indices = candidates;
+    Ok(analysis.run()?.indices)
 }
 
 pub(crate) fn prepare(
-    session: &ProofSession,
+    session: &Session,
     body: &TypedBody,
     types: &TypeInterner,
     constants: &ConstantPool,
     cleanups: &CleanupSetTable,
     intrinsics: &BTreeMap<ProgramPoint, IntrinsicKind>,
-) -> Proofs {
-    Proof::new(
+) -> Result<Facts, Failure> {
+    let analysis = Analysis::new(
         session,
         body,
         types,
         constants,
         cleanups,
         Purpose::Ownership(intrinsics),
-    )
-    .map(Proof::run)
-    .unwrap_or_default()
+    );
+    analysis.run()
 }
 
 enum Purpose<'a> {
@@ -346,33 +418,23 @@ enum Purpose<'a> {
     Diagnostic,
 }
 
-impl<'a> Proof<'a> {
+impl<'a> Analysis<'a> {
     fn new(
-        session: &'a ProofSession,
+        session: &'a Session,
         body: &'a TypedBody,
         types: &'a TypeInterner,
         constants: &'a ConstantPool,
         cleanups: &'a CleanupSetTable,
         purpose: Purpose<'a>,
-    ) -> Option<Self> {
-        // The ordinary checker remains authoritative when an optional refinement
-        // exceeds its budget. Bound both expression construction and solver work.
-        if body.blocks.len() > 160 || body.locals.len() > 1024 {
-            return None;
-        }
-        let mut aliased = BTreeSet::new();
-        let mut has_branch = false;
-        let mut has_borrow = false;
+    ) -> Self {
         let mut selections = BTreeSet::new();
-        let mut repeated = BTreeSet::new();
-        let mut arithmetic = false;
-        let mut operations = 0;
-        for (_, block) in body.iter_blocks() {
-            operations += block.operations.len();
-            has_branch |= matches!(block.terminator.kind, TerminatorKind::Branch { .. });
-            for operation in &block.operations {
-                if matches!(purpose, Purpose::Ownership(_)) {
-                    visit_places(&operation.kind, &mut |id| {
+        if matches!(purpose, Purpose::Ownership(_)) {
+            // Only single-use temporaries can name a specific selection
+            // throughout the ownership analysis.
+            let mut repeated = BTreeSet::new();
+            for (_, block) in body.iter_blocks() {
+                for op in &block.operations {
+                    visit_places(&op.kind, &mut |id| {
                         for step in &body.places[id].projections {
                             if let Projection::Index(index) = *step {
                                 if body.locals[index].role == LocalRole::Temporary
@@ -384,87 +446,33 @@ impl<'a> Proof<'a> {
                         }
                     });
                 }
-                arithmetic |= matches!(
-                    operation.kind,
-                    OperationKind::Binary {
-                        op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul,
-                        ..
-                    } | OperationKind::Unary {
-                        op: UnaryOp::Neg,
-                        ..
-                    } | OperationKind::Convert { .. }
-                );
-                if let OperationKind::Borrow { source, mode, .. } = operation.kind {
-                    let place = &body.places[source];
-                    if matches!(
-                        place.projections.as_slice(),
-                        [] | [Projection::TupleField(_)]
-                    ) && mode == RefMode::Exclusive
-                    {
-                        aliased.insert(place.base);
-                    }
-                    has_borrow |= matches!(
-                        place.projections.last(),
-                        Some(Projection::Subslice { .. } | Projection::Index(_))
-                    );
-                }
             }
+            selections.retain(|index| !repeated.contains(index));
         }
-        selections.retain(|index| !repeated.contains(index));
-        let useful = match purpose {
-            Purpose::Branches => has_branch,
-            Purpose::Ownership(_) => has_branch || has_borrow || arithmetic || selections.len() > 1,
-            Purpose::Indices | Purpose::Diagnostic => true,
-        };
-        if operations > 4096 || !useful {
-            return None;
-        }
-        Some(Proof {
+        let has_branch = body
+            .iter_blocks()
+            .any(|(_, block)| matches!(block.terminator.kind, TerminatorKind::Branch { .. }));
+        Self {
             body,
             types,
             constants,
             cleanups,
-            aliased,
             indices: BTreeSet::new(),
             selections,
-            solver: session.scope()?,
-            queries: Budget(128),
-            branch_queries: Budget(128),
-            conflict_queries: Budget(32),
+            session,
+            observations: if has_branch
+                && matches!(purpose, Purpose::Ownership(_) | Purpose::Branches)
+            {
+                Observations::collect(body, types)
+            } else {
+                Observations::default()
+            },
+            terms: Terms::default(),
+            decisions: Decisions::default(),
             purpose,
             branches: BTreeMap::new(),
-            result: Proofs::default(),
-        })
-    }
-}
-
-/// A snapshot taken before a loop is unique. One taken in the loop may
-/// have several live instances. Traverse the reverse graph in decreasing
-/// finish order to find exactly the strongly connected components.
-fn cyclic_blocks(body: &TypedBody, order: &[BlockId]) -> BTreeSet<BlockId> {
-    let mut predecessors = BTreeMap::<BlockId, Vec<BlockId>>::new();
-    let mut cyclic = BTreeSet::new();
-    for &block in order {
-        for target in successors(&body.blocks[block].terminator.kind) {
-            if target == block {
-                cyclic.insert(block);
-            }
-            predecessors.entry(target).or_default().push(block);
+            may_abort_in: None,
+            result: Facts::default(),
         }
     }
-    let mut seen = BTreeSet::new();
-    for &root in order {
-        let mut pending = vec![root];
-        let mut component = Vec::new();
-        while let Some(block) = pending.pop() {
-            if seen.insert(block) {
-                component.push(block);
-                pending.extend(predecessors.remove(&block).unwrap_or_default());
-            }
-        }
-        if component.len() > 1 {
-            cyclic.extend(component);
-        }
-    }
-    cyclic
 }
